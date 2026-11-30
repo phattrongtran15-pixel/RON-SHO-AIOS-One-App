@@ -1,0 +1,225 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --bg-chrome: #f3f3f3;
+  --bg-canvas: #ffffff;
+  --bg-elevated: #f7f7f7;
+  --bg-hover: rgba(0, 0, 0, 0.045);
+  --bg-active: rgba(0, 0, 0, 0.075);
+  --border-hairline: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.16);
+  --text-primary: #171717;
+  --text-secondary: #525252;
+  --text-muted: #737373;
+  --btn-primary-bg: #171717;
+  --btn-primary-fg: #ffffff;
+  --code-bg: #f4f4f5;
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.09), 0 1px 2px rgba(0, 0, 0, 0.05);
+}
+
+.dark {
+  color-scheme: dark;
+  --bg-chrome: #141414;
+  --bg-canvas: #1c1c1c;
+  --bg-elevated: #242424;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.095);
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #f4f4f4;
+  --text-secondary: #a3a3a3;
+  --text-muted: #737373;
+  --btn-primary-bg: #ffffff;
+  --btn-primary-fg: #111111;
+  --code-bg: #161616;
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: var(--bg-chrome);
+  color: var(--text-primary);
+  overscroll-behavior: contain;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.dark body {
+  letter-spacing: 0.005em;
+}
+
+code,
+pre,
+kbd,
+.font-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+*:focus-visible {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+}
+
+/* Custom minimal scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Streaming 3-dot pulse */
+@keyframes ronPulse {
+  0%, 80%, 100% {
+    opacity: 0.25;
+    transform: scale(0.85);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.ron-dot {
+  animation: ronPulse 1.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.ron-dot-2 {
+  animation-delay: 0.16s;
+}
+
+.ron-dot-3 {
+  animation-delay: 0.32s;
+}
+
+/* Markdown Typography inside Assistant replies */
+.ron-markdown {
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.ron-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.ron-markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.ron-markdown p {
+  margin: 0.75rem 0;
+}
+
+.ron-markdown h1,
+.ron-markdown h2,
+.ron-markdown h3,
+.ron-markdown h4 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin: 1.25rem 0 0.5rem;
+  line-height: 1.35;
+}
+
+.ron-markdown h1 { font-size: 1.25rem; }
+.ron-markdown h2 { font-size: 1.1rem; }
+.ron-markdown h3 { font-size: 1rem; }
+
+.ron-markdown ul,
+.ron-markdown ol {
+  margin: 0.65rem 0;
+  padding-left: 1.35rem;
+}
+
+.ron-markdown ul { list-style-type: disc; }
+.ron-markdown ol { list-style-type: decimal; }
+
+.ron-markdown li {
+  margin: 0.25rem 0;
+}
+
+.ron-markdown blockquote {
+  margin: 0.85rem 0;
+  padding: 0.625rem 0.875rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.ron-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.85rem 0;
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ron-markdown th,
+.ron-markdown td {
+  border: 1px solid var(--border-hairline);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+
+.ron-markdown th {
+  background-color: var(--bg-elevated);
+  font-weight: 600;
+}
+
+.ron-markdown hr {
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+  margin: 1.25rem 0;
+}
+
+.ron-markdown a {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--border-strong);
+  transition: text-decoration-color 150ms ease;
+}
+
+.ron-markdown a:hover {
+  text-decoration-color: var(--text-primary);
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.safe-pb {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}

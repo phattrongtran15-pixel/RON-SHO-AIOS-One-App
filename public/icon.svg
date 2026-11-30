@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#141414"/>
+  <rect x="24" y="24" width="464" height="464" rx="92" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="4"/>
+  <text x="256" y="302" text-anchor="middle" fill="#FFFFFF" font-family="system-ui, -apple-system, sans-serif" font-size="184" font-weight="700" letter-spacing="-8">RS</text>
+</svg>

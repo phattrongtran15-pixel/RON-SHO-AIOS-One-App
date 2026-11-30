@@ -1,0 +1,6 @@
+{
+  "name": "RON-SHO — AIOS One App",
+  "description": "Không gian làm việc AI cá nhân tối giản hợp nhất AI Chat, Split Canvas, Tìm kiếm Web, Notebook tài liệu, Tự động hóa và Live Voice.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

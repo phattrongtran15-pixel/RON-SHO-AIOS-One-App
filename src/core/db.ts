@@ -1,0 +1,541 @@
+import Dexie, { type Table } from 'dexie';
+import { findDuplicateEmptySessionIds } from './logic';
+import type {
+  AiRole,
+  AppSettings,
+  ArtifactItem,
+  AuditLog,
+  ContextBlock,
+  Pipeline,
+  PipelineRun,
+  Project,
+  Session,
+  SlashCommand,
+  SourceDoc,
+  TriggerItem,
+  WorkspacePage,
+} from './types';
+
+export class RonShoDB extends Dexie {
+  pages!: Table<WorkspacePage, string>;
+  sessions!: Table<Session, string>;
+  projects!: Table<Project, string>;
+  artifacts!: Table<ArtifactItem, string>;
+  sources!: Table<SourceDoc, string>;
+  roles!: Table<AiRole, string>;
+  contexts!: Table<ContextBlock, string>;
+  commands!: Table<SlashCommand, string>;
+  pipelines!: Table<Pipeline, string>;
+  pipeline_runs!: Table<PipelineRun, string>;
+  triggers!: Table<TriggerItem, string>;
+  audit_logs!: Table<AuditLog, string>;
+  settings!: Table<AppSettings, string>;
+
+  constructor() {
+    super('RON_SHO_ONE_APP_DB');
+    this.version(1).stores({
+      sessions: 'id, projectId, pinned, updatedAt, createdAt',
+      projects: 'id, name, updatedAt, createdAt',
+      artifacts: 'id, sessionId, messageId, updatedAt',
+      sources: 'id, projectId, enabled, createdAt',
+      roles: 'id, name, isDefault, createdAt',
+      contexts: 'id, title, enabledByDefault, createdAt',
+      commands: 'id, trigger, createdAt',
+      pipelines: 'id, name, updatedAt',
+      pipeline_runs: 'id, pipelineId, createdAt',
+      triggers: 'id, name, createdAt',
+      audit_logs: 'id, decision, timestamp',
+      settings: 'id',
+    });
+    this.version(2).stores({
+      pages: 'id, projectId, pinned, updatedAt, createdAt',
+      sessions: 'id, projectId, pinned, updatedAt, createdAt',
+      projects: 'id, name, updatedAt, createdAt',
+      artifacts: 'id, sessionId, messageId, updatedAt',
+      sources: 'id, projectId, enabled, createdAt',
+      roles: 'id, name, isDefault, createdAt',
+      contexts: 'id, title, enabledByDefault, createdAt',
+      commands: 'id, trigger, createdAt',
+      pipelines: 'id, name, updatedAt',
+      pipeline_runs: 'id, pipelineId, createdAt',
+      triggers: 'id, name, createdAt',
+      audit_logs: 'id, decision, timestamp',
+      settings: 'id',
+    });
+  }
+}
+
+export const db = new RonShoDB();
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  id: 'primary',
+  theme: 'dark',
+  activeProvider: 'gemini',
+  defaultModel: 'gemini-2.5-flash',
+  geminiApiKey: '',
+  bridgeBaseUrl: '',
+  bridgeToken: '',
+  ollamaBaseUrl: 'http://localhost:11434',
+  ollamaModel: 'llama3.2',
+  enableAgentTools: true,
+  liveVoiceName: 'Zephyr',
+};
+
+export function createId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().slice(0, 12)}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+let bootPromise: Promise<void> | null = null;
+
+export function initializeDatabase(): Promise<void> {
+  if (!bootPromise) {
+    bootPromise = seedAndNormalizeDatabase();
+  }
+  return bootPromise;
+}
+
+const STARTER_DEC_PLAN_CONTENT = `## Mục tiêu trọng tâm
+
+Tập trung hoàn thiện hệ thống vận hành cá nhân, rà soát các hạng mục ưu tiên cuối năm và chuẩn bị nền tảng cho Q1/2027.
+
+## Danh sách công việc tuần này
+
+- [x] Khóa cấu trúc không gian làm việc Document-First + AI Co-Pilot
+- [ ] Rà soát KPI vận hành và ngân sách tháng 12
+- [ ] Chuẩn hóa tài liệu nguồn cho nhóm Dự án & Sự nghiệp Q1/2027
+- [ ] Kiểm thử kết nối RON-SHO Bridge PC và quy trình duyệt lệnh tự động
+
+## Bảng theo dõi ưu tiên
+
+| Hạng mục | Nhóm | Mục tiêu hoàn thành | Trạng thái |
+| :--- | :--- | :--- | :--- |
+| Chuẩn hóa quy trình vận hành | Vận hành Tháng 12 | 10/12 | Đang thực hiện |
+| Bản đồ năng lực Q1/2027 | Sự nghiệp Q1/2027 | 18/12 | Chuẩn bị |
+| Đồng bộ dữ liệu & Sao lưu JSON | RON-SHO Build | 22/12 | Đã sẵn sàng |
+
+## Ghi chú làm việc với AI Co-Pilot
+
+Mở bảng AI Co-Pilot bên phải để phản biện kế hoạch, tra cứu Web hoặc soạn thảo thêm phần mới, sau đó nhấn **+ Thêm vào tài liệu** để chèn trực tiếp vào trang này.`;
+
+async function seedAndNormalizeDatabase(): Promise<void> {
+  const now = Date.now();
+
+  // 1. Settings
+  const existingSettings = await db.settings.get('primary');
+  if (!existingSettings) {
+    await db.settings.put(DEFAULT_SETTINGS);
+  }
+
+  // 2. Seed Projects (if empty)
+  const projectCount = await db.projects.count();
+  if (projectCount === 0) {
+    const seedProjects: Project[] = [
+      {
+        id: 'proj_ops_dec',
+        name: 'Vận hành Tháng 12',
+        description: 'Kế hoạch vận hành, KPI và ưu tiên thực thi tháng 12',
+        createdAt: now - 3000,
+        updatedAt: now - 3000,
+      },
+      {
+        id: 'proj_career_q1',
+        name: 'Sự nghiệp Q1/2027',
+        description: 'Định vị cá nhân, năng lực cốt lõi và lộ trình Q1/2027',
+        createdAt: now - 2000,
+        updatedAt: now - 2000,
+      },
+      {
+        id: 'proj_ronsho_build',
+        name: 'RON-SHO Build',
+        description: 'Kiến trúc, phát triển và tối ưu hệ thống AIOS One App',
+        createdAt: now - 1000,
+        updatedAt: now - 1000,
+      },
+    ];
+    await db.projects.bulkPut(seedProjects);
+  }
+
+  // 3. Seed Starter Pages (if empty)
+  const pageCount = await db.pages.count();
+  if (pageCount === 0) {
+    const starterPages: WorkspacePage[] = [
+      {
+        id: 'page_plan_dec',
+        projectId: 'proj_ops_dec',
+        title: 'Kế hoạch Tháng 12',
+        content: STARTER_DEC_PLAN_CONTENT,
+        pinned: true,
+        versions: [
+          {
+            version: 1,
+            title: 'Kế hoạch Tháng 12',
+            content: STARTER_DEC_PLAN_CONTENT,
+            note: 'Bản khởi tạo ban đầu',
+            createdAt: now - 1200,
+          },
+        ],
+        createdAt: now - 1200,
+        updatedAt: now - 1200,
+      },
+      {
+        id: 'page_career_roadmap',
+        projectId: 'proj_career_q1',
+        title: 'Định vị & Mục tiêu Q1/2027',
+        content:
+          '## Định hướng cốt lõi\n\n- Xác định 3 năng lực đòn bẩy cao nhất trong 90 ngày đầu năm.\n- Xây dựng hồ sơ dự án thực chiến có thể đo lường kết quả.\n\n## Việc cần làm\n\n- [ ] Tổng hợp 5 thành tựu nổi bật năm 2026\n- [ ] Chốt danh sách mentor và đối tác chiến lược',
+        pinned: false,
+        versions: [],
+        createdAt: now - 800,
+        updatedAt: now - 800,
+      },
+      {
+        id: 'page_ronsho_arch',
+        projectId: 'proj_ronsho_build',
+        title: 'Kiến trúc RON-SHO AIOS',
+        content:
+          '## Nguyên tắc thiết kế\n\n1. Lưu trữ cục bộ ưu tiên IndexedDB (Dexie.js), sao lưu JSON 1 chạm.\n2. Tách bạch rõ Dữ liệu và Thẩm quyền (Data vs. Authority).\n3. Mọi lệnh kết nối Bridge PC hoặc Webhook đều yêu cầu phê duyệt thủ công.',
+        pinned: false,
+        versions: [],
+        createdAt: now - 400,
+        updatedAt: now - 400,
+      },
+    ];
+    await db.pages.bulkPut(starterPages);
+  }
+
+  // 4. Seed Roles (if empty)
+  const roleCount = await db.roles.count();
+  if (roleCount === 0) {
+    const seedRoles: AiRole[] = [
+      {
+        id: 'role_ronsho',
+        name: 'Trợ lý RON-SHO',
+        description: 'Trợ lý tổng hợp tối giản, chính xác, thẳng vào vấn đề.',
+        systemPrompt:
+          'Bạn là Trợ lý RON-SHO của anh Ron. Trình bày ngắn gọn, rõ cấu trúc, đi thẳng vào giải pháp thực tế. Không nói vòng vo, không tâng bốc sáo rỗng, luôn tách bạch rõ dữ kiện và giả định.',
+        isDefault: true,
+        createdAt: now - 3000,
+      },
+      {
+        id: 'role_gp07',
+        name: 'Phản biện GP-07',
+        description: 'Phản biện sắc bén, soi lỗ hổng logic, rủi ro và giả định ẩn.',
+        systemPrompt:
+          'Bạn đóng vai chuyên gia Phản biện GP-07. Nhiệm vụ của bạn là phản biện nghiêm khắc ý tưởng hoặc kế hoạch của người dùng theo 4 trụ cột: (1) Giả định ngầm chưa được kiểm chứng, (2) Lỗ hổng logic hoặc điểm nghẽn vận hành, (3) Kịch bản thất bại nghiêm trọng nhất, (4) Đề xuất phương án thay thế thực dụng hơn.',
+        isDefault: false,
+        createdAt: now - 2000,
+      },
+      {
+        id: 'role_ops_career',
+        name: 'Cố vấn Vận hành & Sự nghiệp',
+        description: 'Tư duy hệ thống, ưu tiên tác động cao, ra quyết định dài hạn.',
+        systemPrompt:
+          'Bạn là Cố vấn Vận hành & Sự nghiệp. Phân tích mọi vấn đề theo tư duy đòn bẩy (leverage), chi phí cơ hội, độ rõ mục tiêu và kế hoạch hành động cụ thể theo tuần/quý. Luôn đề xuất các bước kiểm chứng nhanh trong 7 ngày.',
+        isDefault: false,
+        createdAt: now - 1000,
+      },
+    ];
+    await db.roles.bulkPut(seedRoles);
+  }
+
+  // 5. Seed Persistent Contexts (if empty)
+  const ctxCount = await db.contexts.count();
+  if (ctxCount === 0) {
+    await db.contexts.put({
+      id: 'ctx_ron_profile',
+      title: 'Nguyên tắc làm việc của Ron',
+      content:
+        'Ưu tiên tối giản, tốc độ thực thi, trung thực với dữ liệu thực tế. Tránh giải pháp cồng kềnh khi có cách đơn giản và tin cậy hơn.',
+      enabledByDefault: false,
+      createdAt: now,
+    });
+  }
+
+  // 6. Seed Slash Commands (if empty)
+  const cmdCount = await db.commands.count();
+  if (cmdCount === 0) {
+    const seedCommands: SlashCommand[] = [
+      {
+        id: 'cmd_brief',
+        trigger: '/brief',
+        label: 'Tóm tắt điều hành',
+        description: 'Tạo bản brief 1 trang gồm bối cảnh, mục tiêu và bước tiếp theo',
+        template:
+          'Hãy viết bản tóm tắt điều hành (Executive Brief) ngắn gọn gồm: Mục tiêu cốt lõi, 3 điểm chính, Rủi ro cần lưu ý, và 3 việc cần làm ngay cho chủ đề sau:\n\n',
+        createdAt: now - 4000,
+      },
+      {
+        id: 'cmd_phanbien',
+        trigger: '/phanbien',
+        label: 'Phản biện GP-07',
+        description: 'Kiểm tra lỗ hổng logic, giả định ẩn và rủi ro thực thi',
+        template:
+          'Áp dụng góc nhìn Phản biện GP-07: chỉ ra 5 lỗ hổng lớn nhất, các giả định ẩn rủi ro và phương án khắc phục thực tế cho đề xuất sau:\n\n',
+        createdAt: now - 3000,
+      },
+      {
+        id: 'cmd_outreach',
+        trigger: '/outreach',
+        label: 'Soạn tin nhắn kết nối',
+        description: 'Soạn email/tin nhắn ngắn gọn, lịch sự, rõ giá trị đề xuất',
+        template:
+          'Soạn 2 phiên bản tin nhắn kết nối (1 ngắn gọn gửi trực tiếp, 1 trang trọng qua email) không sáo rỗng, đi thẳng vào giá trị hợp tác cho bối cảnh sau:\n\n',
+        createdAt: now - 2000,
+      },
+      {
+        id: 'cmd_tomtat',
+        trigger: '/tomtat',
+        label: 'Tóm tắt cấu trúc',
+        description: 'Chắt lọc ý chính, số liệu quan trọng và hành động từ văn bản dài',
+        template:
+          'Tóm tắt nội dung dưới đây thành bảng ý chính, các con số quan trọng (nếu có) và danh sách việc cần hành động:\n\n',
+        createdAt: now - 1000,
+      },
+    ];
+    await db.commands.bulkPut(seedCommands);
+  }
+
+  // 7. Seed 1 starter Pipeline (if empty)
+  const pipeCount = await db.pipelines.count();
+  if (pipeCount === 0) {
+    await db.pipelines.put({
+      id: 'pipe_decision_review',
+      name: 'Đề xuất → Phản biện → Kế hoạch 7 ngày',
+      description: 'Chuỗi 3 bước kiểm định ý tưởng và chuyển thành kế hoạch hành động.',
+      steps: [
+        {
+          id: 'step_1',
+          name: 'Cấu trúc hóa đề xuất',
+          roleId: 'role_ronsho',
+          promptTemplate:
+            'Tóm gọn đề xuất sau thành mục tiêu, phạm vi và tiêu chí đo lường thành công:\n\n{{input}}',
+        },
+        {
+          id: 'step_2',
+          name: 'Phản biện lỗ hổng GP-07',
+          roleId: 'role_gp07',
+          promptTemplate:
+            'Phản biện sắc bén bản cấu trúc sau, chỉ ra 3 rủi ro lớn nhất và điều kiện cần kiểm chứng:\n\n{{prev}}',
+        },
+        {
+          id: 'step_3',
+          name: 'Chốt kế hoạch 7 ngày',
+          roleId: 'role_ops_career',
+          promptTemplate:
+            'Dựa trên yêu cầu ban đầu:\n{{input}}\n\nVà phân tích rủi ro:\n{{prev}}\n\nHãy lập kế hoạch hành động cụ thể trong 7 ngày tới.',
+        },
+      ],
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  // 8. Seed 1 starter Trigger (if empty)
+  const triggerCount = await db.triggers.count();
+  if (triggerCount === 0) {
+    await db.triggers.put({
+      id: 'trig_bridge_health',
+      name: 'Kiểm tra sức khỏe Bridge PC',
+      method: 'GET',
+      url: 'http://localhost:8080/api/v2/chatbot/health',
+      headersJson: '{\n  "X-RON-BRIDGE-TOKEN": ""\n}',
+      bodyJson: '',
+      createdAt: now,
+    });
+  }
+
+  // 9. Auto-dedupe empty unpinned sessions on boot
+  const allSessions = await db.sessions.toArray();
+  const duplicateIds = findDuplicateEmptySessionIds(allSessions);
+  if (duplicateIds.length > 0) {
+    await db.sessions.bulkDelete(duplicateIds);
+  }
+}
+
+export async function logAudit(entry: Omit<AuditLog, 'id' | 'timestamp'>): Promise<void> {
+  await db.audit_logs.put({
+    id: createId('audit'),
+    ...entry,
+    timestamp: Date.now(),
+  });
+}
+
+export async function persistSessionDraft(sessionId: string, draft: string): Promise<void> {
+  await db.sessions.update(sessionId, {
+    draft,
+    updatedAt: Date.now(),
+  });
+}
+
+export async function persistSessionUpdate(
+  sessionId: string,
+  patch: Partial<Session>,
+): Promise<void> {
+  await db.sessions.update(sessionId, {
+    ...patch,
+    updatedAt: Date.now(),
+  });
+}
+
+const UI_STATE_KEY = 'ron_sho_active_ui_state_v1';
+
+export interface ActiveUiState {
+  activePageId?: string | null;
+  activeSessionId?: string | null;
+  activeProjectId?: string | null;
+}
+
+export function loadLastUiState(): ActiveUiState {
+  try {
+    const raw = localStorage.getItem(UI_STATE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as ActiveUiState;
+  } catch {
+    return {};
+  }
+}
+
+export function saveLastUiState(patch: ActiveUiState): void {
+  try {
+    const current = loadLastUiState();
+    localStorage.setItem(UI_STATE_KEY, JSON.stringify({ ...current, ...patch }));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export interface FullBackupPayload {
+  schemaVersion: number;
+  exportedAt: string;
+  tables: {
+    pages?: WorkspacePage[];
+    sessions: Session[];
+    projects: Project[];
+    artifacts: ArtifactItem[];
+    sources: SourceDoc[];
+    roles: AiRole[];
+    contexts: ContextBlock[];
+    commands: SlashCommand[];
+    pipelines: Pipeline[];
+    pipeline_runs: PipelineRun[];
+    triggers: TriggerItem[];
+    audit_logs: AuditLog[];
+    settings: AppSettings[];
+  };
+}
+
+export async function exportAllData(): Promise<FullBackupPayload> {
+  const [
+    pages,
+    sessions,
+    projects,
+    artifacts,
+    sources,
+    roles,
+    contexts,
+    commands,
+    pipelines,
+    pipeline_runs,
+    triggers,
+    audit_logs,
+    settings,
+  ] = await Promise.all([
+    db.pages.toArray(),
+    db.sessions.toArray(),
+    db.projects.toArray(),
+    db.artifacts.toArray(),
+    db.sources.toArray(),
+    db.roles.toArray(),
+    db.contexts.toArray(),
+    db.commands.toArray(),
+    db.pipelines.toArray(),
+    db.pipeline_runs.toArray(),
+    db.triggers.toArray(),
+    db.audit_logs.toArray(),
+    db.settings.toArray(),
+  ]);
+
+  return {
+    schemaVersion: 2,
+    exportedAt: new Date().toISOString(),
+    tables: {
+      pages,
+      sessions,
+      projects,
+      artifacts,
+      sources,
+      roles,
+      contexts,
+      commands,
+      pipelines,
+      pipeline_runs,
+      triggers,
+      audit_logs,
+      settings,
+    },
+  };
+}
+
+export async function importAllData(payload: FullBackupPayload): Promise<void> {
+  if (!payload || typeof payload !== 'object' || !payload.tables) {
+    throw new Error('Tệp sao lưu không đúng định dạng RON-SHO JSON.');
+  }
+
+  const t = payload.tables;
+  await db.transaction(
+    'rw',
+    [
+      db.pages,
+      db.sessions,
+      db.projects,
+      db.artifacts,
+      db.sources,
+      db.roles,
+      db.contexts,
+      db.commands,
+      db.pipelines,
+      db.pipeline_runs,
+      db.triggers,
+      db.audit_logs,
+      db.settings,
+    ],
+    async () => {
+      await Promise.all([
+        db.pages.clear(),
+        db.sessions.clear(),
+        db.projects.clear(),
+        db.artifacts.clear(),
+        db.sources.clear(),
+        db.roles.clear(),
+        db.contexts.clear(),
+        db.commands.clear(),
+        db.pipelines.clear(),
+        db.pipeline_runs.clear(),
+        db.triggers.clear(),
+        db.audit_logs.clear(),
+        db.settings.clear(),
+      ]);
+
+      if (Array.isArray(t.pages)) await db.pages.bulkPut(t.pages);
+      if (Array.isArray(t.sessions)) await db.sessions.bulkPut(t.sessions);
+      if (Array.isArray(t.projects)) await db.projects.bulkPut(t.projects);
+      if (Array.isArray(t.artifacts)) await db.artifacts.bulkPut(t.artifacts);
+      if (Array.isArray(t.sources)) await db.sources.bulkPut(t.sources);
+      if (Array.isArray(t.roles)) await db.roles.bulkPut(t.roles);
+      if (Array.isArray(t.contexts)) await db.contexts.bulkPut(t.contexts);
+      if (Array.isArray(t.commands)) await db.commands.bulkPut(t.commands);
+      if (Array.isArray(t.pipelines)) await db.pipelines.bulkPut(t.pipelines);
+      if (Array.isArray(t.pipeline_runs)) await db.pipeline_runs.bulkPut(t.pipeline_runs);
+      if (Array.isArray(t.triggers)) await db.triggers.bulkPut(t.triggers);
+      if (Array.isArray(t.audit_logs)) await db.audit_logs.bulkPut(t.audit_logs);
+      if (Array.isArray(t.settings) && t.settings.length > 0) {
+        await db.settings.bulkPut(t.settings);
+      } else {
+        await db.settings.put(DEFAULT_SETTINGS);
+      }
+    },
+  );
+}
