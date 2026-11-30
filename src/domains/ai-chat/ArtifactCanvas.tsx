@@ -1,13 +1,20 @@
 import React, { useMemo, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
   Code2,
   Copy,
   Download,
   Eye,
+  FilePlus2,
+  GitCompare,
+  RotateCcw,
+  ShieldCheck,
   Wand2,
   X,
 } from 'lucide-react';
+import { buildSandboxedArtifactHtml } from '../../core/securityPolicy';
+import { computeLineDiff } from '../../core/workspaceV3';
 import type { ArtifactItem } from '../../core/types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
@@ -16,6 +23,10 @@ interface ArtifactCanvasProps {
   widthPercent: number;
   onResizeStart: (e: React.MouseEvent) => void;
   onSelectVersion: (artifactId: string, version: number) => void;
+  onVerifyArtifact?: (artifactId: string) => void;
+  onAcceptArtifact?: (artifactId: string) => void;
+  onRequestRework?: (artifact: ArtifactItem, content: string, reason: string) => void;
+  onSaveAsPage?: (artifact: ArtifactItem, content: string) => void;
   onRequestAiEdit: (artifact: ArtifactItem, content: string) => void;
   onClose: () => void;
 }
@@ -25,13 +36,19 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
   widthPercent,
   onResizeStart,
   onSelectVersion,
+  onVerifyArtifact,
+  onAcceptArtifact,
+  onRequestRework,
+  onSaveAsPage,
   onRequestAiEdit,
   onClose,
 }) => {
-  const [viewMode, setViewMode] = useState<'preview' | 'code'>(
+  const [viewMode, setViewMode] = useState<'preview' | 'code' | 'compare'>(
     artifact.kind === 'code' ? 'code' : 'preview',
   );
   const [copied, setCopied] = useState(false);
+  const [showReworkBox, setShowReworkBox] = useState(false);
+  const [reworkNote, setReworkNote] = useState('');
 
   const activeVersionObj = useMemo(() => {
     return (
@@ -40,7 +57,20 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
     );
   }, [artifact]);
 
+  const previousVersionObj = useMemo(() => {
+    if (artifact.versions.length < 2) return null;
+    const idx = artifact.versions.findIndex((v) => v.version === activeVersionObj?.version);
+    if (idx > 0) return artifact.versions[idx - 1];
+    return artifact.versions[0];
+  }, [artifact.versions, activeVersionObj]);
+
   const content = activeVersionObj?.content ?? '';
+  const verificationState = artifact.verificationState ?? 'UNKNOWN';
+
+  const lineDiff = useMemo(() => {
+    if (!previousVersionObj) return null;
+    return computeLineDiff(previousVersionObj.content, content);
+  }, [previousVersionObj, content]);
 
   const handleCopy = async () => {
     try {
@@ -72,13 +102,29 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
 
   const wrappedHtml = useMemo(() => {
     if (artifact.language === 'svg' && !/<html/i.test(content)) {
-      return `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#ffffff;">${content}</body></html>`;
+      return buildSandboxedArtifactHtml(
+        `<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#ffffff;">${content}</div>`,
+      );
     }
-    return content;
+    return buildSandboxedArtifactHtml(content);
   }, [artifact.language, content]);
 
+  const submitRework = () => {
+    const reason = reworkNote.trim() || 'Cần chỉnh sửa lại nội dung cho chính xác và đầy đủ hơn.';
+    if (onRequestRework) {
+      onRequestRework(artifact, content, reason);
+    } else {
+      onRequestAiEdit(artifact, content);
+    }
+    setReworkNote('');
+    setShowReworkBox(false);
+  };
+
   const panelBody = (
-    <div className="flex h-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div
+      data-testid="artifact-canvas-panel"
+      className="flex h-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+    >
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -131,6 +177,27 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
             </div>
           )}
 
+          {artifact.versions.length >= 2 && (
+            <button
+              type="button"
+              data-testid="artifact-compare-btn"
+              onClick={() =>
+                setViewMode((m) =>
+                  m === 'compare' ? (artifact.kind === 'code' ? 'code' : 'preview') : 'compare',
+                )
+              }
+              title="So sánh thay đổi từng dòng với phiên bản trước"
+              className={`mr-1 inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                viewMode === 'compare'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <GitCompare className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>So sánh</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleCopy}
@@ -169,10 +236,151 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
         </div>
       </div>
 
+      {/* Provenance & Governance Strip (DONE != VERIFIED != ACCEPTED + Request Rework) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-chrome)]/40 px-4 py-1.5 text-[11px]">
+        <div className="flex flex-wrap items-center gap-2 font-mono text-[var(--text-muted)]">
+          {artifact.workId && <span className="text-[var(--accent-rust)]">{artifact.workId}</span>}
+          {artifact.sourceModel && <span>{artifact.sourceModel}</span>}
+          <span>
+            Trạng thái:{' '}
+            <strong
+              className={
+                verificationState === 'VERIFIED'
+                  ? 'text-[var(--accent-primary)]'
+                  : verificationState === 'HOLD'
+                    ? 'text-[var(--accent-rust)]'
+                    : 'text-[var(--text-primary)]'
+              }
+            >
+              {verificationState}
+            </strong>
+          </span>
+          {artifact.acceptedByHuman && (
+            <span className="font-semibold text-[var(--accent-primary)]">· ACCEPTED</span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="artifact-rework-toggle"
+            onClick={() => setShowReworkBox((v) => !v)}
+            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <RotateCcw className="h-3 w-3 text-[var(--accent-rust)]" strokeWidth={1.75} />
+            <span>Yêu cầu làm lại</span>
+          </button>
+          {onVerifyArtifact && verificationState !== 'VERIFIED' && (
+            <button
+              type="button"
+              data-testid="artifact-verify-btn"
+              onClick={() => onVerifyArtifact(artifact.id)}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ShieldCheck className="h-3 w-3 text-[var(--accent-primary)]" strokeWidth={1.75} />
+              <span>Xác minh</span>
+            </button>
+          )}
+          {onAcceptArtifact && !artifact.acceptedByHuman && (
+            <button
+              type="button"
+              data-testid="artifact-accept-btn"
+              onClick={() => onAcceptArtifact(artifact.id)}
+              className="inline-flex items-center gap-1 rounded bg-[var(--btn-primary-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--btn-primary-fg)] hover:opacity-90"
+            >
+              <CheckCircle2 className="h-3 w-3" strokeWidth={1.75} />
+              <span>Chấp nhận</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Inline Rework Feedback Box */}
+      {showReworkBox && (
+        <div
+          data-testid="artifact-rework-box"
+          className="flex items-center gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-2"
+        >
+          <input
+            type="text"
+            value={reworkNote}
+            onChange={(e) => setReworkNote(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') submitRework();
+            }}
+            placeholder="Nhập điểm cần làm lại để chuyển thẳng sang AI Co-Pilot…"
+            aria-label="Ghi chú yêu cầu làm lại"
+            className="min-w-0 flex-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none"
+          />
+          <button
+            type="button"
+            data-testid="artifact-rework-submit"
+            onClick={submitRework}
+            className="shrink-0 rounded-md bg-[var(--accent-rust)] px-2.5 py-1 text-xs font-medium text-white hover:opacity-90 whitespace-nowrap"
+          >
+            Gửi yêu cầu
+          </button>
+        </div>
+      )}
+
+      {artifact.reworkRequestedNote && !showReworkBox && (
+        <div className="border-b border-[var(--border-hairline)] bg-[var(--accent-rust)]/10 px-4 py-1.5 text-[11px] text-[var(--text-secondary)]">
+          <span className="font-medium text-[var(--accent-rust)]">Yêu cầu làm lại:</span>{' '}
+          {artifact.reworkRequestedNote}
+        </div>
+      )}
+
       {/* Content Viewport */}
       <div className="min-h-0 flex-1 overflow-auto">
-        {viewMode === 'preview' && artifact.kind === 'html' ? (
+        {viewMode === 'compare' && previousVersionObj && lineDiff ? (
+          <div data-testid="artifact-line-diff" className="flex h-full flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-chrome)]/40 px-4 py-2 font-mono text-[11px]">
+              <span className="text-[var(--text-secondary)]">
+                So sánh v{previousVersionObj.version} → v{artifact.currentVersion}
+              </span>
+              <div className="flex items-center gap-3 tabular-nums">
+                <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                  +{lineDiff.addedCount} dòng thêm
+                </span>
+                <span className="font-semibold text-red-600 dark:text-red-400">
+                  -{lineDiff.removedCount} dòng xóa
+                </span>
+                <span className="text-[var(--text-muted)]">
+                  {lineDiff.unchangedCount} dòng giữ nguyên
+                </span>
+              </div>
+            </div>
+            <div className="min-h-0 flex-1 overflow-auto bg-[var(--code-bg)] font-mono text-[12px] leading-relaxed">
+              {lineDiff.entries.map((entry, idx) => (
+                <div
+                  key={`${entry.type}-${idx}`}
+                  className={`flex gap-3 px-3 py-0.5 ${
+                    entry.type === 'added'
+                      ? 'bg-emerald-500/12 text-emerald-800 dark:text-emerald-200'
+                      : entry.type === 'removed'
+                        ? 'bg-red-500/12 text-red-800 dark:text-red-200'
+                        : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <span className="w-8 shrink-0 select-none text-right text-[10px] text-[var(--text-muted)] tabular-nums">
+                    {entry.oldLineNo ?? ''}
+                  </span>
+                  <span className="w-8 shrink-0 select-none text-right text-[10px] text-[var(--text-muted)] tabular-nums">
+                    {entry.newLineNo ?? ''}
+                  </span>
+                  <span className="w-3 shrink-0 select-none font-bold">
+                    {entry.type === 'added' ? '+' : entry.type === 'removed' ? '-' : ' '}
+                  </span>
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                    {entry.text || ' '}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : viewMode === 'preview' && artifact.kind === 'html' ? (
           <iframe
+            data-testid="artifact-html-preview"
             title={`Xem trước ${artifact.title}`}
             srcDoc={wrappedHtml}
             sandbox="allow-scripts"
@@ -190,18 +398,31 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
       </div>
 
       {/* Footer action */}
-      <div className="flex items-center justify-between border-t border-[var(--border-hairline)] px-4 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] px-4 py-2.5">
         <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
           {artifact.language || artifact.kind} · {content.length.toLocaleString('vi-VN')} ký tự
+          {artifact.kind === 'html' ? ' · CSP cô lập' : ''}
         </span>
-        <button
-          type="button"
-          onClick={() => onRequestAiEdit(artifact, content)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] whitespace-nowrap"
-        >
-          <Wand2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-          <span>Yêu cầu AI sửa bản này</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          {onSaveAsPage && (
+            <button
+              type="button"
+              onClick={() => onSaveAsPage(artifact, content)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+            >
+              <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>Lưu thành trang</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onRequestAiEdit(artifact, content)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] whitespace-nowrap"
+          >
+            <Wand2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <span>Yêu cầu AI sửa bản này</span>
+          </button>
+        </div>
       </div>
     </div>
   );

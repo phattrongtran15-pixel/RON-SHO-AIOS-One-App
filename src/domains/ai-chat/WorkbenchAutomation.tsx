@@ -9,7 +9,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { executeHttpViaProxy, streamAiResponse } from '../../core/aiGateway';
+import {
+  executeHttpViaProxy,
+  issueServerApprovalReceipt,
+  streamAiResponse,
+} from '../../core/aiGateway';
 import { createId, db, logAudit } from '../../core/db';
 import { formatViDateTime, resolvePipelineTemplate } from '../../core/logic';
 import type {
@@ -257,11 +261,30 @@ export const WorkbenchAutomation: React.FC<WorkbenchAutomationProps> = ({
       }
     }
 
+    const approval = await issueServerApprovalReceipt({
+      url: trig.url.trim(),
+      method: trig.method,
+      targetKind: 'webhook',
+    });
+    if (!approval.ok || !approval.receipt) {
+      setTriggerRunning(false);
+      await logAudit({
+        action: `Trigger ${trig.method} (${trig.name})`,
+        target: trig.url.trim(),
+        decision: 'error',
+        detail: approval.error || 'Không thể cấp biên nhận phê duyệt.',
+      });
+      onNotify(`Bị chặn bởi bảo vệ đích: ${approval.error || 'Địa chỉ không hợp lệ.'}`);
+      return;
+    }
+
     const res = await executeHttpViaProxy({
       url: trig.url.trim(),
       method: trig.method,
       headers: parsedHeaders,
       body: trig.method === 'POST' ? trig.bodyJson : undefined,
+      targetKind: 'webhook',
+      approvalReceipt: approval.receipt,
     });
 
     await db.triggers.update(trig.id, {

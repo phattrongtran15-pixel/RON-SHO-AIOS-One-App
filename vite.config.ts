@@ -6,8 +6,7 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
-  const rawBase = process.env.VITE_BASE_PATH || '/';
-  const base = rawBase.endsWith('/') ? rawBase : rawBase + '/';
+  const base = process.env.VITE_BASE_PATH || '/';
   return {
     base,
     plugins: [
@@ -15,32 +14,39 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: [
+          'icon.svg',
+          'apple-touch-icon.png',
+          'pwa-192x192.png',
+          'pwa-512x512.png',
+          'pwa-maskable-512x512.png',
+        ],
         manifest: {
-          id: base,
+          id: './',
           name: 'RON-SHO — AIOS One App',
           short_name: 'RON-SHO',
-          description: 'Không gian làm việc AI cá nhân tối giản hợp nhất Chat, Canvas, Tìm kiếm Web, Notebook và Tự động hóa.',
+          description:
+            'Không gian làm việc AI cá nhân tối giản hợp nhất Chat, Canvas, Tìm kiếm Web, Notebook và Tự động hóa.',
           theme_color: '#141414',
           background_color: '#141414',
           display: 'standalone',
-          start_url: base,
-          scope: base,
+          start_url: './',
+          scope: './',
           icons: [
             {
-              src: 'pwa-192x192.png',
+              src: './pwa-192x192.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: 'pwa-512x512.png',
+              src: './pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: 'pwa-maskable-512x512.png',
+              src: './pwa-maskable-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -48,6 +54,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
@@ -121,6 +128,8 @@ export default defineConfig(() => {
         'lucide-react',
         'react-markdown',
         'remark-gfm',
+        'firebase/app',
+        'firebase/auth',
       ],
     },
     server: {

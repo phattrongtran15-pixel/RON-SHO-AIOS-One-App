@@ -1,11 +1,13 @@
 import Dexie, { type Table } from 'dexie';
 import { findDuplicateEmptySessionIds } from './logic';
+import { mergeImportedSettings, sanitizeBackupSettings } from './securityPolicy';
 import type {
   AiRole,
   AppSettings,
   ArtifactItem,
   AuditLog,
   ContextBlock,
+  MediaAsset,
   Pipeline,
   PipelineRun,
   Project,
@@ -30,6 +32,7 @@ export class RonShoDB extends Dexie {
   triggers!: Table<TriggerItem, string>;
   audit_logs!: Table<AuditLog, string>;
   settings!: Table<AppSettings, string>;
+  media_assets!: Table<MediaAsset, string>;
 
   constructor() {
     super('RON_SHO_ONE_APP_DB');
@@ -62,6 +65,22 @@ export class RonShoDB extends Dexie {
       audit_logs: 'id, decision, timestamp',
       settings: 'id',
     });
+    this.version(3).stores({
+      pages: 'id, projectId, pinned, updatedAt, createdAt',
+      sessions: 'id, projectId, pinned, updatedAt, createdAt',
+      projects: 'id, name, updatedAt, createdAt',
+      artifacts: 'id, sessionId, messageId, updatedAt',
+      sources: 'id, projectId, enabled, createdAt',
+      roles: 'id, name, isDefault, createdAt',
+      contexts: 'id, title, enabledByDefault, createdAt',
+      commands: 'id, trigger, createdAt',
+      pipelines: 'id, name, updatedAt',
+      pipeline_runs: 'id, pipelineId, createdAt',
+      triggers: 'id, name, createdAt',
+      audit_logs: 'id, decision, timestamp',
+      settings: 'id',
+      media_assets: 'id, kind, createdAt',
+    });
   }
 }
 
@@ -71,7 +90,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   id: 'primary',
   theme: 'dark',
   activeProvider: 'gemini',
-  defaultModel: 'gemini-2.5-flash',
+  defaultModel: 'auto',
   geminiApiKey: '',
   bridgeBaseUrl: '',
   bridgeToken: '',
@@ -118,15 +137,33 @@ Tập trung hoàn thiện hệ thống vận hành cá nhân, rà soát các h�
 
 ## Ghi chú làm việc với AI Co-Pilot
 
-Mở bảng AI Co-Pilot bên phải để phản biện kế hoạch, tra cứu Web hoặc soạn thảo thêm phần mới, sau đó nhấn **+ Thêm vào tài liệu** để chèn trực tiếp vào trang này.`;
+Mở bảng AI Co-Pilot bên phải để phản biện kế hoạch, tra cứu Web hoặc soạn thảo thêm phần mới, sau đó nhấn **+ Thêm vào tài liệu** để chèn trực tiếp vào trang này.
+
+<!-- ai:start -->
+### Đề xuất tối ưu từ AI Co-Pilot
+
+- Ưu tiên khóa sớm 2 chỉ số KPI cốt lõi trước ngày 10/12 để tránh dồn việc cuối tháng.
+- Tự động sao lưu JSON cuối tuần sau khi hoàn tất rà soát nhóm Dự án & Sự nghiệp Q1/2027.
+<!-- ai:end -->`;
 
 async function seedAndNormalizeDatabase(): Promise<void> {
   const now = Date.now();
 
-  // 1. Settings
+  // 1. Settings (and migrate legacy model names to gemini-4-hydrogen)
   const existingSettings = await db.settings.get('primary');
   if (!existingSettings) {
     await db.settings.put(DEFAULT_SETTINGS);
+  } else {
+    const validModels = new Set([
+      'auto',
+      'gemini-4-hydrogen',
+      'gemini-3.1-flash-lite',
+      'gemini-4-neon',
+      'gemini-4-carbon',
+    ]);
+    if (!validModels.has(existingSettings.defaultModel)) {
+      await db.settings.update('primary', { defaultModel: 'auto' });
+    }
   }
 
   // 2. Seed Projects (if empty)
@@ -167,7 +204,9 @@ async function seedAndNormalizeDatabase(): Promise<void> {
         projectId: 'proj_ops_dec',
         title: 'Kế hoạch Tháng 12',
         content: STARTER_DEC_PLAN_CONTENT,
+        tags: ['Kế hoạch', 'Vận hành'],
         pinned: true,
+        highPriority: true,
         versions: [
           {
             version: 1,
@@ -187,6 +226,7 @@ async function seedAndNormalizeDatabase(): Promise<void> {
         content:
           '## Định hướng cốt lõi\n\n- Xác định 3 năng lực đòn bẩy cao nhất trong 90 ngày đầu năm.\n- Xây dựng hồ sơ dự án thực chiến có thể đo lường kết quả.\n\n## Việc cần làm\n\n- [ ] Tổng hợp 5 thành tựu nổi bật năm 2026\n- [ ] Chốt danh sách mentor và đối tác chiến lược',
         pinned: false,
+        highPriority: false,
         versions: [],
         createdAt: now - 800,
         updatedAt: now - 800,
@@ -198,6 +238,7 @@ async function seedAndNormalizeDatabase(): Promise<void> {
         content:
           '## Nguyên tắc thiết kế\n\n1. Lưu trữ cục bộ ưu tiên IndexedDB (Dexie.js), sao lưu JSON 1 chạm.\n2. Tách bạch rõ Dữ liệu và Thẩm quyền (Data vs. Authority).\n3. Mọi lệnh kết nối Bridge PC hoặc Webhook đều yêu cầu phê duyệt thủ công.',
         pinned: false,
+        highPriority: false,
         versions: [],
         createdAt: now - 400,
         updatedAt: now - 400,
@@ -410,6 +451,7 @@ export function saveLastUiState(patch: ActiveUiState): void {
 export interface FullBackupPayload {
   schemaVersion: number;
   exportedAt: string;
+  credentialsRedacted?: boolean;
   tables: {
     pages?: WorkspacePage[];
     sessions: Session[];
@@ -427,7 +469,8 @@ export interface FullBackupPayload {
   };
 }
 
-export async function exportAllData(): Promise<FullBackupPayload> {
+export async function exportAllData(options?: { includeSecrets?: boolean }): Promise<FullBackupPayload> {
+  const includeSecrets = Boolean(options?.includeSecrets);
   const [
     pages,
     sessions,
@@ -461,6 +504,7 @@ export async function exportAllData(): Promise<FullBackupPayload> {
   return {
     schemaVersion: 2,
     exportedAt: new Date().toISOString(),
+    credentialsRedacted: !includeSecrets,
     tables: {
       pages,
       sessions,
@@ -474,7 +518,7 @@ export async function exportAllData(): Promise<FullBackupPayload> {
       pipeline_runs,
       triggers,
       audit_logs,
-      settings,
+      settings: sanitizeBackupSettings(settings, includeSecrets),
     },
   };
 }
@@ -484,6 +528,7 @@ export async function importAllData(payload: FullBackupPayload): Promise<void> {
     throw new Error('Tệp sao lưu không đúng định dạng RON-SHO JSON.');
   }
 
+  const existingLocalSettings = await db.settings.get('primary');
   const t = payload.tables;
   await db.transaction(
     'rw',
@@ -532,9 +577,12 @@ export async function importAllData(payload: FullBackupPayload): Promise<void> {
       if (Array.isArray(t.triggers)) await db.triggers.bulkPut(t.triggers);
       if (Array.isArray(t.audit_logs)) await db.audit_logs.bulkPut(t.audit_logs);
       if (Array.isArray(t.settings) && t.settings.length > 0) {
-        await db.settings.bulkPut(t.settings);
+        const mergedSettings = t.settings.map((s) =>
+          s.id === 'primary' ? mergeImportedSettings(s, existingLocalSettings) : s,
+        );
+        await db.settings.bulkPut(mergedSettings);
       } else {
-        await db.settings.put(DEFAULT_SETTINGS);
+        await db.settings.put(existingLocalSettings ?? DEFAULT_SETTINGS);
       }
     },
   );

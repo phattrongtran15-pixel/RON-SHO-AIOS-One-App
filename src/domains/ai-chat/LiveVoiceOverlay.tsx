@@ -144,7 +144,6 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
           ws.send(
             JSON.stringify({
               type: 'init',
-              apiKey: settings.geminiApiKey.trim() || undefined,
               voiceName: settings.liveVoiceName || 'Zephyr',
               systemInstruction,
             }),

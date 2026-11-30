@@ -1,6 +1,95 @@
 export type DomainId = 'workspace' | 'system' | 'sites';
 
-export type ChatWorkspaceView = 'document' | 'automation' | 'customize';
+export type ChatWorkspaceView = 'document' | 'studio' | 'automation' | 'customize' | 'skills';
+
+export type AiExperienceMode =
+  | 'auto'
+  | 'ask'
+  | 'research'
+  | 'create'
+  | 'execute'
+  | 'review'
+  | 'agent'
+  | 'ron';
+
+export type SkillGroupId = '01' | '02' | '03' | '04' | '05' | '06' | '07';
+
+export type ExecutionVerificationState =
+  | 'PENDING'
+  | 'IN_PROCESS'
+  | 'DONE'
+  | 'VERIFIED'
+  | 'HOLD'
+  | 'BLOCKED'
+  | 'UNKNOWN';
+
+export type ContextItemKind =
+  | 'user_instruction'
+  | 'active_page'
+  | 'historical_memory'
+  | 'retrieved_evidence'
+  | 'runtime_observation'
+  | 'uploaded_file'
+  | 'active_skill'
+  | 'mission_checkpoint';
+
+export interface MissionStageRecord {
+  id: string;
+  label: string;
+  expectedOutcome: string;
+  state: ExecutionVerificationState;
+  skillId?: string;
+  executor?: string;
+  evidence?: string;
+  blocker?: string;
+  nextAction?: string;
+  updatedAt: number;
+}
+
+export interface MissionExecutionReceipt {
+  id: string;
+  action: string;
+  executor: string;
+  status: 'completed' | 'blocked' | 'denied' | 'error';
+  summary: string;
+  timestamp: number;
+}
+
+export interface CapabilityCandidate {
+  id: string;
+  trigger: string;
+  label: string;
+  description: string;
+  template: string;
+  status: 'CANDIDATE';
+  duplicateOf?: string | null;
+  sourceWorkId: string;
+  savedCommandId?: string;
+  createdAt: number;
+}
+
+export interface MissionRecord {
+  workId: string;
+  sessionId: string;
+  title: string;
+  mode: AiExperienceMode;
+  state: ExecutionVerificationState;
+  acceptedByHuman: boolean;
+  acceptedAt?: number;
+  selectedSkillIds: string[];
+  stages: MissionStageRecord[];
+  activePageId?: string | null;
+  linkedPageIds?: string[];
+  linkedArtifactIds?: string[];
+  linkedSourceNames?: string[];
+  executionReceipts?: MissionExecutionReceipt[];
+  blocker?: string;
+  nextAction?: string;
+  capabilityCandidate?: CapabilityCandidate | null;
+  handoffNote?: string;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface PageVersion {
   version: number;
@@ -15,7 +104,9 @@ export interface WorkspacePage {
   projectId: string | null;
   title: string;
   content: string;
+  tags?: string[];
   pinned: boolean;
+  highPriority?: boolean;
   versions: PageVersion[];
   createdAt: number;
   updatedAt: number;
@@ -23,7 +114,23 @@ export interface WorkspacePage {
 
 export type ProviderId = 'gemini' | 'bridge' | 'ollama';
 
-export type GeminiModelId = 'gemini-2.5-flash' | 'gemini-2.5-pro' | 'gemini-3.5-flash-lite';
+export type GeminiModelId =
+  | 'auto'
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.1-flash-lite'
+  | 'gemini-4-neon'
+  | 'gemini-4-carbon';
+
+export interface MediaAsset {
+  id: string;
+  kind: 'image' | 'video' | 'transcript';
+  prompt: string;
+  model: string;
+  aspectRatio?: string | null;
+  mimeType?: string | null;
+  contentUrl: string;
+  createdAt: number;
+}
 
 export interface Attachment {
   id: string;
@@ -89,6 +196,9 @@ export interface Session {
   webSearchEnabled: boolean;
   strictSourcesOnly: boolean;
   activeContextIds: string[];
+  experienceMode?: AiExperienceMode;
+  activeSkillId?: string | null;
+  includeActivePageContext?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -117,6 +227,11 @@ export interface ArtifactItem {
   language: string;
   versions: ArtifactVersion[];
   currentVersion: number;
+  verificationState?: ExecutionVerificationState;
+  acceptedByHuman?: boolean;
+  reworkRequestedNote?: string;
+  workId?: string;
+  sourceModel?: string;
   updatedAt: number;
 }
 

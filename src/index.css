@@ -3,38 +3,52 @@
 
 :root {
   color-scheme: light;
-  --bg-chrome: #f3f3f3;
-  --bg-canvas: #ffffff;
-  --bg-elevated: #f7f7f7;
-  --bg-hover: rgba(0, 0, 0, 0.045);
-  --bg-active: rgba(0, 0, 0, 0.075);
-  --border-hairline: rgba(0, 0, 0, 0.08);
-  --border-strong: rgba(0, 0, 0, 0.16);
-  --text-primary: #171717;
-  --text-secondary: #525252;
-  --text-muted: #737373;
-  --btn-primary-bg: #171717;
-  --btn-primary-fg: #ffffff;
-  --code-bg: #f4f4f5;
-  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.09), 0 1px 2px rgba(0, 0, 0, 0.05);
+  --bg-chrome: #f0ede5;
+  --bg-canvas: #faf8f3;
+  --bg-elevated: #f3f0e8;
+  --bg-hover: rgba(24, 54, 41, 0.055);
+  --bg-active: rgba(24, 54, 41, 0.1);
+  --border-hairline: rgba(24, 44, 34, 0.1);
+  --border-strong: rgba(24, 44, 34, 0.2);
+  --text-primary: #18221d;
+  --text-secondary: #4a5750;
+  --text-muted: #6c7771;
+  --btn-primary-bg: #1b4332;
+  --btn-primary-fg: #faf8f3;
+  --accent-forest: #1b4332;
+  --accent-forest-soft: rgba(27, 67, 50, 0.1);
+  --accent-rust: #b4532a;
+  --accent-rust-soft: rgba(180, 83, 42, 0.1);
+  --code-bg: #ece8de;
+  --ai-highlight-bg: rgba(27, 67, 50, 0.055);
+  --ai-highlight-border: rgba(27, 67, 50, 0.24);
+  --ai-highlight-label: #1b4332;
+  --shadow-popover: 0 12px 32px rgba(18, 28, 22, 0.09), 0 1px 2px rgba(18, 28, 22, 0.05);
 }
 
 .dark {
   color-scheme: dark;
-  --bg-chrome: #141414;
-  --bg-canvas: #1c1c1c;
-  --bg-elevated: #242424;
-  --bg-hover: rgba(255, 255, 255, 0.055);
-  --bg-active: rgba(255, 255, 255, 0.095);
-  --border-hairline: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --text-primary: #f4f4f4;
-  --text-secondary: #a3a3a3;
-  --text-muted: #737373;
-  --btn-primary-bg: #ffffff;
-  --btn-primary-fg: #111111;
-  --code-bg: #161616;
-  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --bg-chrome: #111513;
+  --bg-canvas: #171c19;
+  --bg-elevated: #1f2622;
+  --bg-hover: rgba(236, 232, 222, 0.055);
+  --bg-active: rgba(236, 232, 222, 0.1);
+  --border-hairline: rgba(236, 232, 222, 0.09);
+  --border-strong: rgba(236, 232, 222, 0.18);
+  --text-primary: #f1efea;
+  --text-secondary: #adb5ae;
+  --text-muted: #7a857d;
+  --btn-primary-bg: #e9e4d8;
+  --btn-primary-fg: #111513;
+  --accent-forest: #52b788;
+  --accent-forest-soft: rgba(82, 183, 136, 0.14);
+  --accent-rust: #d97745;
+  --accent-rust-soft: rgba(217, 119, 69, 0.14);
+  --code-bg: #121714;
+  --ai-highlight-bg: rgba(82, 183, 136, 0.08);
+  --ai-highlight-border: rgba(82, 183, 136, 0.26);
+  --ai-highlight-label: #74c69d;
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.32);
 }
 
 html,
@@ -55,6 +69,11 @@ body,
   letter-spacing: 0.005em;
 }
 
+.font-editorial {
+  font-family: 'Fraunces', Georgia, serif;
+  font-variation-settings: 'opsz' 32;
+}
+
 code,
 pre,
 kbd,
@@ -66,9 +85,11 @@ kbd,
   font-variant-numeric: tabular-nums;
 }
 
-*:focus-visible {
-  outline: 2px solid var(--text-primary);
-  outline-offset: 2px;
+@layer base {
+  *:focus-visible {
+    outline: 2px solid var(--text-primary);
+    outline-offset: 2px;
+  }
 }
 
 /* Custom minimal scrollbar */
@@ -114,7 +135,7 @@ kbd,
   animation-delay: 0.32s;
 }
 
-/* Markdown Typography inside Assistant replies */
+/* Markdown Typography inside Assistant replies & Documents */
 .ron-markdown {
   font-size: 0.9375rem;
   line-height: 1.65;
@@ -122,16 +143,32 @@ kbd,
   word-break: break-word;
 }
 
-.ron-markdown > *:first-child {
+/* Notion-calibrated 4-step Document Reading Typography */
+.ron-doc-prose {
+  font-size: 16px;
+  line-height: 1.6;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.ron-markdown > *:first-child,
+.ron-doc-prose > *:first-child {
   margin-top: 0;
 }
 
-.ron-markdown > *:last-child {
+.ron-markdown > *:last-child,
+.ron-doc-prose > *:last-child {
   margin-bottom: 0;
 }
 
 .ron-markdown p {
   margin: 0.75rem 0;
+}
+
+.ron-doc-prose p {
+  margin: 0.85rem 0;
+  font-size: 16px;
+  line-height: 1.6;
 }
 
 .ron-markdown h1,
@@ -148,17 +185,150 @@ kbd,
 .ron-markdown h2 { font-size: 1.1rem; }
 .ron-markdown h3 { font-size: 1rem; }
 
+.ron-doc-prose h1 {
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+  margin: 1.75rem 0 0.75rem;
+}
+
+@media (min-width: 768px) {
+  .ron-doc-prose h1 {
+    font-size: 40px;
+  }
+}
+
+.ron-doc-prose h2 {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.018em;
+  margin: 1.6rem 0 0.55rem;
+}
+
+.ron-doc-prose h3 {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.012em;
+  margin: 1.25rem 0 0.45rem;
+}
+
+.ron-doc-prose h4 {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.45;
+  margin: 1rem 0 0.35rem;
+}
+
+/* Focus Mode: Enlarged, serene editorial reading typography */
+.ron-doc-focus {
+  font-size: 17.5px;
+  line-height: 1.8;
+}
+
+@media (min-width: 768px) {
+  .ron-doc-focus {
+    font-size: 18.5px;
+    line-height: 1.82;
+  }
+}
+
+.ron-doc-focus p {
+  font-size: inherit;
+  line-height: inherit;
+  margin: 1.1rem 0;
+}
+
+.ron-doc-focus h1 {
+  font-size: 36px;
+  margin: 2rem 0 0.9rem;
+}
+
+@media (min-width: 768px) {
+  .ron-doc-focus h1 {
+    font-size: 46px;
+  }
+}
+
+.ron-doc-focus h2 {
+  font-size: 26px;
+  margin: 2rem 0 0.7rem;
+}
+
+.ron-doc-focus h3 {
+  font-size: 21px;
+  margin: 1.5rem 0 0.55rem;
+}
+
+.ron-doc-focus li {
+  margin: 0.45rem 0;
+}
+
 .ron-markdown ul,
-.ron-markdown ol {
+.ron-markdown ol,
+.ron-doc-prose ul,
+.ron-doc-prose ol {
   margin: 0.65rem 0;
   padding-left: 1.35rem;
 }
 
-.ron-markdown ul { list-style-type: disc; }
-.ron-markdown ol { list-style-type: decimal; }
+.ron-markdown ul,
+.ron-doc-prose ul { list-style-type: disc; }
+.ron-markdown ol,
+.ron-doc-prose ol { list-style-type: decimal; }
 
-.ron-markdown li {
-  margin: 0.25rem 0;
+.ron-markdown li,
+.ron-doc-prose li {
+  margin: 0.3rem 0;
+}
+
+.ron-doc-prose blockquote {
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.ron-doc-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ron-doc-prose th,
+.ron-doc-prose td {
+  border: 1px solid var(--border-hairline);
+  padding: 0.55rem 0.75rem;
+  text-align: left;
+}
+
+.ron-doc-prose th {
+  background-color: var(--bg-elevated);
+  font-weight: 600;
+}
+
+.ron-doc-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+  margin: 1.5rem 0;
+}
+
+.ron-doc-prose a {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--border-strong);
+  transition: text-decoration-color 150ms ease;
+}
+
+.ron-doc-prose a:hover {
+  text-decoration-color: var(--text-primary);
 }
 
 .ron-markdown blockquote {

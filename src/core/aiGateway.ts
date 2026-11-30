@@ -1,3 +1,6 @@
+import { GoogleGenAI, Type, type FunctionDeclaration } from '@google/genai';
+import { isStaticHostedOrigin, resolveAutoModel } from './logic';
+import type { ProxyTargetKind } from './securityPolicy';
 import type {
   AppSettings,
   ChatMessage,
@@ -6,24 +9,154 @@ import type {
   PendingApproval,
 } from './types';
 
+export const WORKSPACE_DOCUMENT_TOOL_NAMES = new Set([
+  'update_document_title',
+  'replace_document_content',
+  'append_document_section',
+  'patch_document_section',
+  'insert_diagram_block',
+  'create_new_document_page',
+]);
+
+const BROWSER_DOCUMENT_TOOLS: FunctionDeclaration[] = [
+  {
+    name: 'update_document_title',
+    description: 'Cập nhật tiêu đề H1 của trang tài liệu đang mở trên Canvas cho chủ nhân.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: 'Tiêu đề mới của trang tài liệu' },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'replace_document_content',
+    description:
+      'Viết lại hoặc tái cấu trúc toàn bộ nội dung Markdown của trang tài liệu đang mở (tự động lưu lịch sử phiên bản).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        content: { type: Type.STRING, description: 'Nội dung Markdown mới cho trang' },
+        summary: { type: Type.STRING, description: 'Mô tả ngắn gọn thay đổi' },
+      },
+      required: ['content'],
+    },
+  },
+  {
+    name: 'append_document_section',
+    description: 'Thêm một mục mới vào cuối trang tài liệu đang mở.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        heading: { type: Type.STRING, description: 'Tiêu đề mục mới (tùy chọn)' },
+        content: { type: Type.STRING, description: 'Nội dung Markdown cần thêm' },
+      },
+      required: ['content'],
+    },
+  },
+  {
+    name: 'patch_document_section',
+    description: 'Chỉnh sửa chính xác một đoạn văn bản cụ thể trong tài liệu hiện tại.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_text: { type: Type.STRING, description: 'Đoạn văn bản gốc cần thay thế' },
+        replacement_text: { type: Type.STRING, description: 'Đoạn văn bản mới' },
+        summary: { type: Type.STRING, description: 'Mô tả ngắn gọn thay đổi' },
+      },
+      required: ['target_text', 'replacement_text'],
+    },
+  },
+  {
+    name: 'insert_diagram_block',
+    description: 'Chèn sơ đồ luồng Mermaid (flowchart TD/LR) hoặc sơ đồ kiến trúc ASCII vào trang.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: 'Tiêu đề mục sơ đồ' },
+        diagram_type: { type: Type.STRING, description: 'mermaid hoặc ascii' },
+        diagram_code: { type: Type.STRING, description: 'Nội dung sơ đồ' },
+      },
+      required: ['diagram_code'],
+    },
+  },
+  {
+    name: 'create_new_document_page',
+    description: 'Tạo một trang tài liệu mới và mở ngay trên Canvas.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: 'Tiêu đề trang mới' },
+        content: { type: Type.STRING, description: 'Nội dung Markdown trang mới' },
+      },
+      required: ['title', 'content'],
+    },
+  },
+];
+
+export class MissingApiKeyError extends Error {
+  readonly code = 'MISSING_API_KEY';
+  constructor(
+    message = 'Chưa cấu hình Gemini API Key. Mở Cài đặt để nhập khóa API cục bộ và bắt đầu trò chuyện.',
+  ) {
+    super(message);
+    this.name = 'MissingApiKeyError';
+  }
+}
+
 export const GEMINI_MODELS: Array<{ id: GeminiModelId; label: string; note: string }> = [
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', note: 'Nhanh, cân bằng' },
-  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', note: 'Suy luận sâu' },
-  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', note: 'Siêu nhẹ' },
+  { id: 'auto', label: 'Auto', note: 'Tự chọn Flash hỏi nhanh · Carbon phân tích sâu' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', note: 'Tổng quát & Tìm kiếm Web' },
+  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', note: 'Phản hồi siêu nhanh' },
+  { id: 'gemini-4-neon', label: 'Gemini 4 Neon', note: 'Tác vụ tương tác phức tạp' },
+  { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', note: 'Suy luận chiều sâu' },
 ];
 
 export interface ServerAiStatus {
   serverGeminiConfigured: boolean;
+  isStaticHost?: boolean;
+  deploymentMode?: 'fullstack_runtime' | 'static_frontend';
   serverTime?: string;
 }
 
+export function isRunningOnStaticHost(): boolean {
+  const envFlag =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env.VITE_STATIC_MODE as string | undefined)
+      : undefined;
+  return isStaticHostedOrigin(undefined, undefined, envFlag);
+}
+
 export async function fetchServerAiStatus(): Promise<ServerAiStatus> {
+  // Never fire /api/ai/status on GitHub Pages or static hosts (eliminates 404 console errors)
+  if (isRunningOnStaticHost()) {
+    return {
+      serverGeminiConfigured: false,
+      isStaticHost: true,
+      deploymentMode: 'static_frontend',
+    };
+  }
   try {
     const res = await fetch('/api/ai/status');
-    if (!res.ok) return { serverGeminiConfigured: false };
+    if (!res.ok) {
+      return {
+        serverGeminiConfigured: false,
+        isStaticHost: res.status === 404,
+        deploymentMode: res.status === 404 ? 'static_frontend' : 'fullstack_runtime',
+      };
+    }
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        serverGeminiConfigured: false,
+        isStaticHost: true,
+        deploymentMode: 'static_frontend',
+      };
+    }
     return (await res.json()) as ServerAiStatus;
   } catch {
-    return { serverGeminiConfigured: false };
+    return { serverGeminiConfigured: false, isStaticHost: false };
   }
 }
 
@@ -36,11 +169,47 @@ export interface HttpProxyResult {
   error?: string;
 }
 
+export async function issueServerApprovalReceipt(params: {
+  url: string;
+  method: string;
+  targetKind: ProxyTargetKind;
+  allowedBridgeOrigin?: string | null;
+  allowedOllamaOrigin?: string | null;
+}): Promise<{ ok: boolean; receipt?: string; error?: string }> {
+  if (isRunningOnStaticHost()) {
+    return {
+      ok: false,
+      error: 'Môi trường triển khai tĩnh không hỗ trợ máy chủ cấp biên nhận phê duyệt /api/approvals/issue.',
+    };
+  }
+  try {
+    const res = await fetch('/api/approvals/issue', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json()) as { ok?: boolean; receipt?: string; error?: string };
+    if (!res.ok || !data.receipt) {
+      return { ok: false, error: data.error || `Không thể cấp biên nhận phê duyệt (HTTP ${res.status}).` };
+    }
+    return { ok: true, receipt: data.receipt };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Không thể kết nối máy chủ cấp biên nhận.',
+    };
+  }
+}
+
 export async function executeHttpViaProxy(params: {
   url: string;
   method: string;
   headers?: Record<string, string>;
   body?: string;
+  targetKind?: ProxyTargetKind;
+  allowedBridgeOrigin?: string | null;
+  allowedOllamaOrigin?: string | null;
+  approvalReceipt?: string;
 }): Promise<HttpProxyResult> {
   try {
     const res = await fetch('/api/proxy/http', {
@@ -87,6 +256,8 @@ export async function pingBridgeHealth(baseUrl: string, token: string): Promise<
     url: `${cleanBase}/api/v2/chatbot/health`,
     method: 'GET',
     headers,
+    targetKind: 'health_ping',
+    allowedBridgeOrigin: cleanBase,
   });
 
   if (result.ok) {
@@ -121,6 +292,8 @@ export async function pingOllamaHealth(baseUrl: string): Promise<{
   const result = await executeHttpViaProxy({
     url: `${cleanBase}/api/tags`,
     method: 'GET',
+    targetKind: 'health_ping',
+    allowedOllamaOrigin: cleanBase,
   });
 
   if (!result.ok) {
@@ -160,6 +333,7 @@ export interface StreamChatParams {
   systemInstruction: string;
   enableWebSearch: boolean;
   enableTools: boolean;
+  serverGeminiConfigured?: boolean;
   extraContents?: Array<Record<string, unknown>>;
   signal?: AbortSignal;
   onChunk: (deltaText: string) => void;
@@ -229,13 +403,139 @@ export async function streamAiResponse(params: StreamChatParams): Promise<string
   return streamViaGeminiCloud(params);
 }
 
+async function streamDirectlyInBrowser(
+  params: StreamChatParams,
+  resolvedModel: string,
+): Promise<string> {
+  const apiKey = params.settings.geminiApiKey.trim();
+  if (!apiKey) {
+    throw new MissingApiKeyError();
+  }
+
+  const ai = new GoogleGenAI({ apiKey });
+  const contents = buildGeminiContents(params.messages, params.extraContents);
+  const config: Record<string, unknown> = {};
+  if (params.systemInstruction) {
+    config.systemInstruction = params.systemInstruction;
+  }
+  const browserTools: Array<Record<string, unknown>> = [];
+  if (params.enableWebSearch) {
+    browserTools.push({ googleSearch: {} });
+  }
+  browserTools.push({ functionDeclarations: BROWSER_DOCUMENT_TOOLS });
+  config.tools = browserTools;
+
+  const stream = await ai.models.generateContentStream({
+    model: resolvedModel,
+    contents: contents as never,
+    config: config as never,
+  });
+
+  let fullText = '';
+  const sourcesMap = new Map<string, GroundingSource>();
+  const queriesSet = new Set<string>();
+  const collectedCalls: Array<{ id?: string; name: string; args: Record<string, unknown> }> = [];
+  let lastModelParts: unknown[] | undefined;
+
+  for await (const chunk of stream) {
+    if (params.signal?.aborted) {
+      const abortErr = new Error('Đã dừng bởi người dùng.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    const delta = chunk.text;
+    if (delta) {
+      fullText += delta;
+      params.onChunk(delta);
+    }
+
+    const candidate = chunk.candidates?.[0] as
+      | {
+          content?: { parts?: unknown[] };
+          groundingMetadata?: {
+            webSearchQueries?: string[];
+            groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+          };
+        }
+      | undefined;
+
+    if (candidate?.content?.parts) {
+      lastModelParts = candidate.content.parts;
+    }
+
+    const gm = candidate?.groundingMetadata;
+    if (gm) {
+      for (const q of gm.webSearchQueries ?? []) {
+        if (q) queriesSet.add(q);
+      }
+      for (const c of gm.groundingChunks ?? []) {
+        if (c.web?.uri) {
+          sourcesMap.set(c.web.uri, {
+            uri: c.web.uri,
+            title: c.web.title || c.web.uri,
+          });
+        }
+      }
+    }
+
+    if (chunk.functionCalls && chunk.functionCalls.length > 0) {
+      for (const fc of chunk.functionCalls) {
+        if (fc.name) {
+          collectedCalls.push({
+            id: fc.id,
+            name: fc.name,
+            args: (fc.args as Record<string, unknown>) || {},
+          });
+        }
+      }
+    }
+  }
+
+  if ((sourcesMap.size > 0 || queriesSet.size > 0) && params.onGrounding) {
+    params.onGrounding(Array.from(sourcesMap.values()), Array.from(queriesSet));
+  }
+
+  if (collectedCalls.length > 0 && params.onFunctionCalls) {
+    const proposals: PendingApproval[] = collectedCalls.map((c, idx) => ({
+      id: `doc_tool_${Date.now()}_${idx}`,
+      callId: c.id,
+      toolName: c.name,
+      target: 'Tài liệu hiện tại',
+      method: 'EDIT',
+      params: c.args,
+      reason: String(c.args.summary || c.args.title || 'Cập nhật nội dung tài liệu'),
+      modelParts: lastModelParts,
+    }));
+    params.onFunctionCalls(proposals);
+  }
+
+  return fullText;
+}
+
 async function streamViaGeminiCloud(params: StreamChatParams): Promise<string> {
+  const lastUserText =
+    [...params.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+  const rawModel = params.model || params.settings.defaultModel;
+  const resolvedModel =
+    rawModel === 'auto'
+      ? resolveAutoModel(lastUserText, params.enableWebSearch)
+      : rawModel;
+
+  const staticHost = isRunningOnStaticHost();
+  const hasLocalKey = Boolean(params.settings.geminiApiKey.trim());
+
+  // On static GitHub Pages (or when server proxy is unavailable): NEVER call /api/ai/stream (prevents 404/405)
+  if (staticHost || (params.serverGeminiConfigured === false && !staticHost)) {
+    if (!hasLocalKey) {
+      throw new MissingApiKeyError();
+    }
+    return streamDirectlyInBrowser(params, resolvedModel);
+  }
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (params.settings.geminiApiKey.trim()) {
-    headers['X-Gemini-Api-Key'] = params.settings.geminiApiKey.trim();
-  }
 
   const contents = buildGeminiContents(params.messages, params.extraContents);
 
@@ -244,11 +544,12 @@ async function streamViaGeminiCloud(params: StreamChatParams): Promise<string> {
     headers,
     signal: params.signal,
     body: JSON.stringify({
-      model: params.model || params.settings.defaultModel,
+      model: resolvedModel,
       contents,
       systemInstruction: params.systemInstruction,
       enableWebSearch: params.enableWebSearch,
       enableTools: params.enableTools && params.settings.enableAgentTools,
+      enableDocumentTools: true,
     }),
   });
 
@@ -348,10 +649,24 @@ async function streamViaBridgePC(params: StreamChatParams): Promise<string> {
     headers['X-RON-BRIDGE-TOKEN'] = params.settings.bridgeToken.trim();
   }
 
+  const targetUrl = `${baseUrl}/api/v2/chatbot/chat`;
+  const approval = await issueServerApprovalReceipt({
+    url: targetUrl,
+    method: 'POST',
+    targetKind: 'bridge_action',
+    allowedBridgeOrigin: baseUrl,
+  });
+  if (!approval.ok || !approval.receipt) {
+    throw new Error(approval.error || 'Không thể xác thực biên nhận gửi lệnh tới Bridge PC.');
+  }
+
   const result = await executeHttpViaProxy({
-    url: `${baseUrl}/api/v2/chatbot/chat`,
+    url: targetUrl,
     method: 'POST',
     headers,
+    targetKind: 'bridge_action',
+    allowedBridgeOrigin: baseUrl,
+    approvalReceipt: approval.receipt,
     body: JSON.stringify({
       model: params.model,
       systemInstruction: params.systemInstruction,
@@ -398,6 +713,8 @@ async function streamViaOllama(params: StreamChatParams): Promise<string> {
     url: `${baseUrl}/api/chat`,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    targetKind: 'ollama_chat',
+    allowedOllamaOrigin: baseUrl,
     body: JSON.stringify({
       model,
       messages: ollamaMessages,
@@ -424,3 +741,143 @@ async function streamViaOllama(params: StreamChatParams): Promise<string> {
     throw new Error('Phản hồi từ Ollama không hợp lệ.');
   }
 }
+
+export async function transcribeAudioFile(params: {
+  audioBase64: string;
+  mimeType: string;
+  prompt?: string;
+  apiKey?: string;
+}): Promise<{ text: string; model: string }> {
+  if (isRunningOnStaticHost()) {
+    const key = params.apiKey?.trim();
+    if (!key) {
+      throw new MissingApiKeyError();
+    }
+    const ai = new GoogleGenAI({ apiKey: key });
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.5-transcribe',
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: params.mimeType,
+              data: params.audioBase64,
+            },
+          },
+          {
+            text:
+              params.prompt ||
+              'Chuyển chính xác đoạn âm thanh sau thành văn bản tiếng Việt rõ dấu câu.',
+          },
+        ],
+      },
+    });
+    return { text: response.text ?? '', model: 'gemini-3.5-transcribe' };
+  }
+
+  const res = await fetch('/api/ai/transcribe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      audioBase64: params.audioBase64,
+      mimeType: params.mimeType,
+      prompt: params.prompt,
+    }),
+  });
+  const data = (await res.json()) as { text?: string; model?: string; error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Lỗi chuyển âm thanh (HTTP ${res.status})`);
+  }
+  return { text: data.text ?? '', model: data.model ?? 'gemini-3.5-transcribe' };
+}
+
+export async function generateOrEditImage(params: {
+  prompt: string;
+  aspectRatio: '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
+  imageSize: '1K' | '2K';
+  sourceImageBase64?: string;
+  sourceMimeType?: string;
+}): Promise<{
+  imageUrl: string;
+  mimeType: string;
+  caption: string;
+  model: string;
+  aspectRatio: string;
+}> {
+  const res = await fetch('/api/ai/image', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json()) as {
+    imageUrl?: string;
+    mimeType?: string;
+    caption?: string;
+    model?: string;
+    aspectRatio?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.imageUrl) {
+    throw new Error(data.error || `Không thể tạo hoặc sửa ảnh (HTTP ${res.status})`);
+  }
+  return {
+    imageUrl: data.imageUrl,
+    mimeType: data.mimeType || 'image/png',
+    caption: data.caption || '',
+    model: data.model || 'gemini-nano-banana-2.1',
+    aspectRatio: data.aspectRatio || params.aspectRatio,
+  };
+}
+
+export async function startVideoGeneration(params: {
+  prompt: string;
+  aspectRatio: '16:9' | '9:16';
+  duration?: '5s' | '10s';
+}): Promise<{ interactionId: string; status: string; model: string; aspectRatio: string }> {
+  const res = await fetch('/api/ai/video', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json()) as {
+    interactionId?: string;
+    status?: string;
+    model?: string;
+    aspectRatio?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.interactionId) {
+    throw new Error(data.error || `Không thể bắt đầu tạo video (HTTP ${res.status})`);
+  }
+  return {
+    interactionId: data.interactionId,
+    status: data.status || 'in_progress',
+    model: data.model || 'gemini-omni-1.2-flash',
+    aspectRatio: data.aspectRatio || params.aspectRatio,
+  };
+}
+
+export async function pollVideoGeneration(interactionId: string): Promise<{
+  status: 'in_progress' | 'completed' | 'failed';
+  videoUrl?: string;
+  mimeType?: string;
+  error?: string;
+}> {
+  const res = await fetch(`/api/ai/video/${encodeURIComponent(interactionId)}`);
+  const data = (await res.json()) as {
+    status?: 'in_progress' | 'completed' | 'failed';
+    videoUrl?: string;
+    mimeType?: string;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || `Lỗi kiểm tra tiến độ video (HTTP ${res.status})`);
+  }
+  return {
+    status: data.status || 'in_progress',
+    videoUrl: data.videoUrl,
+    mimeType: data.mimeType,
+    error: data.error,
+  };
+}
+

@@ -13,16 +13,25 @@ import {
   Globe,
   Maximize2,
   Minimize2,
+  PanelLeft,
   PanelRightClose,
   Plus,
   RefreshCw,
   Replace,
+  Settings,
   ShieldAlert,
   Sparkles,
   Terminal,
   X,
 } from 'lucide-react';
-import { executeHttpViaProxy, streamAiResponse } from '../../core/aiGateway';
+import {
+  executeHttpViaProxy,
+  isRunningOnStaticHost,
+  issueServerApprovalReceipt,
+  MissingApiKeyError,
+  streamAiResponse,
+  WORKSPACE_DOCUMENT_TOOL_NAMES,
+} from '../../core/aiGateway';
 import {
   createId,
   db,
@@ -39,17 +48,25 @@ import {
   findReusableEmptySession,
   formatViTime,
   parseFollowUpsFromReply,
+  patchDocumentContent,
   replacePageContent,
+  wrapAiGeneratedContent,
 } from '../../core/logic';
+import { resolveSafeBridgeUrl } from '../../core/securityPolicy';
 import type {
+  AiExperienceMode,
   AiRole,
   AppSettings,
   ArtifactItem,
   Attachment,
+  AuditLog,
+  CapabilityCandidate,
   ChatMessage,
   ChatWorkspaceView,
   ContextBlock,
   GroundingSource,
+  MediaAsset,
+  MissionRecord,
   PendingApproval,
   Pipeline,
   PipelineRun,
@@ -61,12 +78,27 @@ import type {
   TriggerItem,
   WorkspacePage,
 } from '../../core/types';
+import {
+  acceptMissionByHuman,
+  buildMissionHandoffMarkdown,
+  buildWorkspaceV3Directive,
+  createMissionRecord,
+  linkMissionAsset,
+  recordMissionExecution,
+  recordMissionReceipt,
+  SKILL_CATALOG,
+  verifyMissionStage,
+} from '../../core/workspaceV3';
 import { ArtifactCanvas } from './ArtifactCanvas';
 import { ChatComposer } from './ChatComposer';
+import { ContextBasket } from './ContextBasket';
 import { DocumentCanvas } from './DocumentCanvas';
 import { LiveVoiceOverlay } from './LiveVoiceOverlay';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { MissionExecutionPanel } from './MissionExecutionPanel';
 import { NotebookDrawer } from './NotebookDrawer';
+import { SkillLibraryView } from './SkillLibraryView';
+import { StudioMedia } from './StudioMedia';
 import { WorkbenchAutomation } from './WorkbenchAutomation';
 import { WorkbenchCustomize } from './WorkbenchCustomize';
 
@@ -74,10 +106,14 @@ interface WorkspaceDomainProps {
   workspaceView: ChatWorkspaceView;
   pages: WorkspacePage[];
   activePage: WorkspacePage | null;
+  pageHistory?: string[];
+  previousPage?: { id: string; title: string } | null;
+  onNavigatePreviousPage?: () => void;
   activeProject: Project | null;
   sessions: Session[];
   activeSession: Session | null;
   artifacts: ArtifactItem[];
+  mediaAssets: MediaAsset[];
   sources: SourceDoc[];
   roles: AiRole[];
   contexts: ContextBlock[];
@@ -85,11 +121,31 @@ interface WorkspaceDomainProps {
   pipelines: Pipeline[];
   pipelineRuns: PipelineRun[];
   triggers: TriggerItem[];
+  auditLogs: AuditLog[];
   settings: AppSettings;
   serverGeminiConfigured: boolean;
+  bridgeConnected: boolean | null;
+  isOnline: boolean;
+  authSignedIn: boolean;
+  sidebarOpen: boolean;
+  focusMode?: boolean;
+  onToggleFocusMode?: () => void;
+  onFilterByTag?: (tag: string) => void;
+  onToggleSidebar: () => void;
+  onOpenMobileDrawer: () => void;
+  copilotModeRequest?: { mode: 'split' | 'expanded'; nonce: number } | null;
+  liveTriggerNonce?: number;
+  pendingPromptRequest?: { prompt: string; nonce: number } | null;
   onSelectSession: (id: string) => void;
   onCreateOrReuseSession: (projectId: string | null) => Promise<Session>;
+  onSyncSession: (session: Session) => void;
+  onSaveMediaAsset: (asset: MediaAsset) => Promise<void>;
+  onDeleteMediaAsset: (assetId: string) => Promise<void>;
+  onOpenDocumentView: () => void;
+  onOpenSkillLibrary: () => void;
+  onSelectPage?: (pageId: string) => void;
   onUpdatePage: (pageId: string, patch: Partial<WorkspacePage>) => Promise<void>;
+  onDeletePage?: (page: WorkspacePage) => void;
   onCreatePage: (
     projectId?: string | null,
     initialTitle?: string,
@@ -99,19 +155,58 @@ interface WorkspaceDomainProps {
   onNotify: (text: string, undoAction?: () => void) => void;
 }
 
-const COPILOT_SUGGESTIONS = [
-  'Phản biện kế hoạch trong tài liệu này theo khung GP-07',
-  'Đề xuất bảng mốc thời gian và hành động 7 ngày tới',
-  'Tóm tắt 3 điểm cốt lõi và rủi ro cần xử lý trước',
+const COPILOT_SUGGESTIONS: Array<{ title: string; detail: string; prompt: string }> = [
+  {
+    title: 'Phản biện kế hoạch',
+    detail: 'Soi lỗ hổng logic & giả định ẩn theo khung GP-07',
+    prompt:
+      'Áp dụng khung Phản biện GP-07 để chỉ ra 5 lỗ hổng logic, giả định ẩn và rủi ro lớn nhất trong tài liệu đang mở.',
+  },
+  {
+    title: 'Lập lộ trình',
+    detail: 'Tạo bảng mốc thời gian & hành động 7–30 ngày',
+    prompt:
+      'Dựa trên tài liệu đang mở, lập lộ trình hành động chi tiết 7–30 ngày kèm mốc thời gian, đầu ra và tiêu chí hoàn thành.',
+  },
+  {
+    title: 'Tóm tắt báo cáo tuần',
+    detail: 'Chắt lọc kết quả chính, điểm nghẽn & ưu tiên',
+    prompt:
+      'Tóm tắt báo cáo tuần từ tài liệu đang mở thành 3 phần: Kết quả đạt được, Điểm nghẽn cần gỡ, và Ưu tiên tuần tới.',
+  },
+  {
+    title: 'Kiểm tra rủi ro P0',
+    detail: 'Rà soát điểm đứt gãy nghiêm trọng trước khi chạy',
+    prompt:
+      'Kiểm tra toàn bộ rủi ro mức P0 (nghiêm trọng) trong tài liệu hiện tại và đề xuất phương án chặn trước kèm người phụ trách.',
+  },
 ];
+
+const MISSIONS_STORAGE_KEY = 'ron_sho_missions_v3';
+
+function loadStoredMissions(): Record<string, MissionRecord> {
+  try {
+    const raw = localStorage.getItem(MISSIONS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, MissionRecord>) : {};
+  } catch {
+    return {};
+  }
+}
 
 export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   workspaceView,
+  pages,
   activePage,
+  pageHistory = [],
+  previousPage = null,
+  onNavigatePreviousPage,
   activeProject,
   sessions,
   activeSession,
   artifacts,
+  mediaAssets,
   sources,
   roles,
   contexts,
@@ -119,11 +214,31 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   pipelines,
   pipelineRuns,
   triggers,
+  auditLogs,
   settings,
   serverGeminiConfigured,
+  bridgeConnected,
+  isOnline,
+  authSignedIn,
+  sidebarOpen,
+  focusMode = false,
+  onToggleFocusMode,
+  onFilterByTag,
+  onToggleSidebar,
+  onOpenMobileDrawer,
+  copilotModeRequest,
+  liveTriggerNonce,
+  pendingPromptRequest,
   onSelectSession,
   onCreateOrReuseSession,
+  onSyncSession,
+  onSaveMediaAsset,
+  onDeleteMediaAsset,
+  onOpenDocumentView,
+  onOpenSkillLibrary,
+  onSelectPage,
   onUpdatePage,
+  onDeletePage,
   onCreatePage,
   onOpenSettings,
   onNotify,
@@ -133,7 +248,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
   const [copilotExpanded, setCopilotExpanded] = useState(false);
-  const [copilotWidth, setCopilotWidth] = useState(410);
+  const [copilotWidth, setCopilotWidth] = useState(370);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
 
   // Composer & Chat states
@@ -156,12 +271,43 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   const [openArtifactId, setOpenArtifactId] = useState<string | null>(null);
   const [artifactWidthPercent, setArtifactWidthPercent] = useState(48);
 
+  const [keySetupPromptOpen, setKeySetupPromptOpen] = useState(false);
+  const [missionsBySession, setMissionsBySession] = useState<Record<string, MissionRecord>>(() =>
+    loadStoredMissions(),
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MISSIONS_STORAGE_KEY, JSON.stringify(missionsBySession));
+    } catch {
+      // ignore quota errors
+    }
+  }, [missionsBySession]);
+
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const sessionMenuRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const resizingCopilotRef = useRef(false);
   const resizingArtifactRef = useRef(false);
+  const handledPromptNonceRef = useRef<number>(0);
+
+  // Sync Co-Pilot display mode when triggered from Sidebar Tier 3 (Workspace vs AI Chat)
+  useEffect(() => {
+    if (!copilotModeRequest) return;
+    if (copilotModeRequest.mode === 'expanded') {
+      setCopilotOpen(true);
+      setCopilotExpanded(true);
+    } else {
+      setCopilotExpanded(false);
+    }
+  }, [copilotModeRequest]);
+
+  // Open Live Voice / Meetings overlay when triggered from Sidebar Tier 3 or Ctrl+K
+  useEffect(() => {
+    if (!liveTriggerNonce) return;
+    setLiveOpen(true);
+  }, [liveTriggerNonce]);
 
   // Close session switcher dropdown on outside click
   useEffect(() => {
@@ -229,13 +375,91 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     [artifacts, openArtifactId],
   );
 
-  // Honest provider readiness check
+  const experienceMode: AiExperienceMode = activeSession?.experienceMode ?? 'auto';
+  const activeSkillId = activeSession?.activeSkillId ?? null;
+  const activeSkill = useMemo(
+    () => (activeSkillId ? SKILL_CATALOG.find((s) => s.id === activeSkillId) ?? null : null),
+    [activeSkillId],
+  );
+  const includeActivePage = activeSession?.includeActivePageContext !== false;
+  const activeMission = activeSession ? missionsBySession[activeSession.id] ?? null : null;
+
+  const ensureMissionForSession = (session: Session, modeOverride?: AiExperienceMode): MissionRecord => {
+    const existing = missionsBySession[session.id];
+    if (existing) return existing;
+    const created = linkMissionAsset(
+      createMissionRecord({
+        sessionId: session.id,
+        title: session.title || activePage?.title || 'Nhiệm vụ RON-SHO',
+        mode: modeOverride ?? session.experienceMode ?? 'ron',
+        selectedSkillIds: session.activeSkillId ? [session.activeSkillId] : [],
+      }),
+      {
+        pageId: activePage?.id ?? null,
+        sourceNames: enabledSources.map((s) => s.name),
+      },
+    );
+    setMissionsBySession((prev) => ({ ...prev, [session.id]: created }));
+    return created;
+  };
+
+  const handleSelectExperienceMode = async (mode: AiExperienceMode) => {
+    const session = await ensureSession();
+    await persistSessionUpdate(session.id, { experienceMode: mode });
+    const updated = await db.sessions.get(session.id);
+    if (updated) onSyncSession(updated);
+    if (mode === 'ron' || mode === 'execute' || mode === 'agent') {
+      ensureMissionForSession({ ...session, experienceMode: mode }, mode);
+    }
+  };
+
+  const handleSelectActiveSkill = async (skillId: string | null, openCopilotAfter = false) => {
+    const session = await ensureSession();
+    await persistSessionUpdate(session.id, { activeSkillId: skillId });
+    const updated = await db.sessions.get(session.id);
+    if (updated) onSyncSession(updated);
+    if (skillId) {
+      const sk = SKILL_CATALOG.find((s) => s.id === skillId);
+      if (sk) onNotify(`Đã kích hoạt kỹ năng [${sk.groupId}] ${sk.name} trong Co-Pilot.`);
+      if (openCopilotAfter) {
+        onOpenDocumentView();
+        setCopilotOpen(true);
+      }
+    } else {
+      onNotify('Đã gỡ kỹ năng khỏi phiên Co-Pilot hiện tại.');
+    }
+  };
+
+  const runtimeSnapshot = useMemo(
+    () => ({
+      settings,
+      serverGeminiConfigured,
+      bridgeConnected,
+      isOnline,
+      enabledSourcesCount: enabledSources.length,
+      webSearchEnabled: activeSession?.webSearchEnabled ?? false,
+      authSignedIn,
+      isStaticHost: isRunningOnStaticHost(),
+    }),
+    [
+      settings,
+      serverGeminiConfigured,
+      bridgeConnected,
+      isOnline,
+      enabledSources.length,
+      activeSession?.webSearchEnabled,
+      authSignedIn,
+    ],
+  );
+
+  // Honest provider readiness check (supports both server key & browser BYOK on GitHub Pages)
   const missingProviderNotice = useMemo(() => {
     if (settings.activeProvider === 'gemini') {
       if (!serverGeminiConfigured && !settings.geminiApiKey.trim()) {
         return {
-          title: 'Chưa có Gemini API Key',
-          detail: 'Cấu hình khóa API trong Cài đặt để bắt đầu trò chuyện với Gemini Cloud.',
+          title: 'Chưa cấu hình Gemini API Key',
+          detail:
+            'Nhập Gemini API Key trong Cài đặt để trò chuyện trực tiếp từ trình duyệt (không lỗi mạng).',
         };
       }
       return null;
@@ -279,6 +503,8 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   const updateActiveSession = async (patch: Partial<Session>) => {
     const session = await ensureSession();
     await persistSessionUpdate(session.id, patch);
+    const updated = await db.sessions.get(session.id);
+    if (updated) onSyncSession(updated);
   };
 
   const handleDraftChange = async (val: string) => {
@@ -286,11 +512,264 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     await persistSessionDraft(session.id, val);
   };
 
+  const executeWorkspaceDocumentTool = async (
+    proposal: PendingApproval,
+  ): Promise<{
+    step: ToolExecutionStep;
+    response: Record<string, unknown>;
+  }> => {
+    const args = proposal.params ?? {};
+    let currentPage: WorkspacePage | null = activePage
+      ? (await db.pages.get(activePage.id)) ?? activePage
+      : null;
+
+    const makeUndoCallback = (snapshot: WorkspacePage) => () => {
+      void db.pages.update(snapshot.id, {
+        title: snapshot.title,
+        content: snapshot.content,
+        versions: snapshot.versions,
+        updatedAt: snapshot.updatedAt,
+      });
+    };
+
+    try {
+      if (proposal.toolName === 'create_new_document_page') {
+        const title = String(args.title || 'Trang mới từ AI').trim();
+        const rawContent = String(args.content || '').trim();
+        const content = rawContent ? wrapAiGeneratedContent(rawContent) : '';
+        const created = await onCreatePage(scopedProjectId, title, content);
+        onNotify(`AI đã tạo trang mới “${created.title}”.`);
+        return {
+          step: {
+            id: proposal.id,
+            name: proposal.toolName,
+            label: `Tạo trang mới: ${created.title}`,
+            status: 'completed',
+            target: created.title,
+            params: args,
+            resultSummary: `Đã tạo và mở trang “${created.title}”`,
+            timestamp: Date.now(),
+          },
+          response: { ok: true, pageId: created.id, title: created.title },
+        };
+      }
+
+      if (!currentPage) {
+        currentPage = await onCreatePage(
+          scopedProjectId,
+          String(args.title || 'Trang mới từ AI'),
+          '',
+        );
+      }
+
+      const prevSnapshot: WorkspacePage = { ...currentPage };
+
+      if (proposal.toolName === 'update_document_title') {
+        const nextTitle = String(args.title || '').trim();
+        if (!nextTitle) throw new Error('Tiêu đề mới không được để trống.');
+        await onUpdatePage(currentPage.id, { title: nextTitle, updatedAt: Date.now() });
+        onNotify(`AI đã đổi tiêu đề thành “${nextTitle}”.`, makeUndoCallback(prevSnapshot));
+        return {
+          step: {
+            id: proposal.id,
+            name: proposal.toolName,
+            label: `Đổi tiêu đề trang`,
+            status: 'completed',
+            target: nextTitle,
+            params: args,
+            resultSummary: `Tiêu đề mới: “${nextTitle}”`,
+            timestamp: Date.now(),
+          },
+          response: { ok: true, title: nextTitle },
+        };
+      }
+
+      if (proposal.toolName === 'replace_document_content') {
+        const nextContent = wrapAiGeneratedContent(String(args.content || ''));
+        const summary = String(args.summary || 'AI cập nhật nội dung trang');
+        const nextPage = replacePageContent(currentPage, nextContent, summary);
+        await onUpdatePage(currentPage.id, {
+          content: nextPage.content,
+          versions: nextPage.versions,
+          updatedAt: nextPage.updatedAt,
+        });
+        onNotify(`AI đã cập nhật toàn bộ trang “${currentPage.title}”.`, makeUndoCallback(prevSnapshot));
+        return {
+          step: {
+            id: proposal.id,
+            name: proposal.toolName,
+            label: 'Cập nhật nội dung trang',
+            status: 'completed',
+            target: currentPage.title || 'Trang hiện tại',
+            params: args,
+            resultSummary: summary,
+            timestamp: Date.now(),
+          },
+          response: { ok: true, charCount: nextPage.content.length, summary },
+        };
+      }
+
+      if (proposal.toolName === 'append_document_section') {
+        const rawHeading = String(args.heading || '').trim();
+        const headingLine = rawHeading
+          ? rawHeading.startsWith('#')
+            ? rawHeading
+            : `## ${rawHeading}`
+          : '';
+        const body = String(args.content || '').trim();
+        const rawAddition = [headingLine, body].filter(Boolean).join('\n\n');
+        const addition = wrapAiGeneratedContent(rawAddition);
+        const nextPage = appendContentToPage(
+          currentPage,
+          addition,
+          rawHeading ? `AI bổ sung mục: ${rawHeading}` : 'AI bổ sung nội dung',
+        );
+        await onUpdatePage(currentPage.id, {
+          content: nextPage.content,
+          versions: nextPage.versions,
+          updatedAt: nextPage.updatedAt,
+        });
+        onNotify(
+          rawHeading ? `AI đã thêm mục “${rawHeading}”.` : 'AI đã bổ sung nội dung vào trang.',
+          makeUndoCallback(prevSnapshot),
+        );
+        return {
+          step: {
+            id: proposal.id,
+            name: proposal.toolName,
+            label: rawHeading ? `Bổ sung mục: ${rawHeading}` : 'Bổ sung nội dung vào trang',
+            status: 'completed',
+            target: currentPage.title || 'Trang hiện tại',
+            params: args,
+            resultSummary: `Đã thêm ${addition.length} ký tự vào cuối trang`,
+            timestamp: Date.now(),
+          },
+          response: { ok: true, addedChars: addition.length },
+        };
+      }
+
+      if (proposal.toolName === 'patch_document_section') {
+        const targetText = String(args.target_text || '');
+        const rawReplacement = String(args.replacement_text || '');
+        const replacementText = rawReplacement.trim()
+          ? wrapAiGeneratedContent(rawReplacement)
+          : rawReplacement;
+        const summary = String(args.summary || 'AI chỉnh sửa một phần tài liệu');
+        const patched = patchDocumentContent(currentPage.content, targetText, replacementText);
+        if (!patched.ok) {
+          return {
+            step: {
+              id: proposal.id,
+              name: proposal.toolName,
+              label: 'Chỉnh sửa mục trong trang',
+              status: 'error',
+              target: currentPage.title || 'Trang hiện tại',
+              params: args,
+              resultSummary: patched.error,
+              timestamp: Date.now(),
+            },
+            response: { ok: false, error: patched.error },
+          };
+        }
+        const nextPage = replacePageContent(currentPage, patched.content, summary);
+        await onUpdatePage(currentPage.id, {
+          content: nextPage.content,
+          versions: nextPage.versions,
+          updatedAt: nextPage.updatedAt,
+        });
+        onNotify(`AI đã chỉnh sửa trang “${currentPage.title}”.`, makeUndoCallback(prevSnapshot));
+        return {
+          step: {
+            id: proposal.id,
+            name: proposal.toolName,
+            label: 'Chỉnh sửa đoạn trong trang',
+            status: 'completed',
+            target: currentPage.title || 'Trang hiện tại',
+            params: args,
+            resultSummary: summary,
+            timestamp: Date.now(),
+          },
+          response: { ok: true, summary },
+        };
+      }
+
+      if (proposal.toolName === 'insert_diagram_block') {
+        const title = String(args.title || '').trim();
+        const rawType = String(args.diagram_type || 'mermaid').trim().toLowerCase();
+        const fenceLang = rawType === 'ascii' ? 'ascii' : 'mermaid';
+        const code = String(args.diagram_code || '')
+          .replace(/^```[a-zA-Z]*\n?/, '')
+          .replace(/\n?```$/, '')
+          .trim();
+        const block = wrapAiGeneratedContent(
+          `${title ? `## ${title}\n\n` : ''}\`\`\`${fenceLang}\n${code}\n\`\`\``,
+        );
+        const nextPage = appendContentToPage(
+          currentPage,
+          block,
+          title ? `AI chèn sơ đồ: ${title}` : 'AI chèn sơ đồ kiến trúc',
+        );
+        await onUpdatePage(currentPage.id, {
+          content: nextPage.content,
+          versions: nextPage.versions,
+          updatedAt: nextPage.updatedAt,
+        });
+        onNotify(
+          title ? `AI đã chèn sơ đồ “${title}” vào trang.` : 'AI đã chèn sơ đồ mới vào trang.',
+          makeUndoCallback(prevSnapshot),
+        );
+        return {
+          step: {
+            id: proposal.id,
+            name: proposal.toolName,
+            label: title ? `Chèn sơ đồ: ${title}` : 'Chèn sơ đồ Mermaid / Kiến trúc',
+            status: 'completed',
+            target: currentPage.title || 'Trang hiện tại',
+            params: args,
+            resultSummary: `Đã chèn khối ${fenceLang.toUpperCase()} vào tài liệu`,
+            timestamp: Date.now(),
+          },
+          response: { ok: true, fenceLang },
+        };
+      }
+
+      return {
+        step: {
+          id: proposal.id,
+          name: proposal.toolName,
+          label: proposal.toolName,
+          status: 'error',
+          target: 'Tài liệu',
+          params: args,
+          resultSummary: 'Công cụ không được hỗ trợ.',
+          timestamp: Date.now(),
+        },
+        response: { ok: false, error: 'Unsupported workspace tool' },
+      };
+    } catch (toolErr: unknown) {
+      const msg = toolErr instanceof Error ? toolErr.message : 'Lỗi thực thi công cụ tài liệu.';
+      return {
+        step: {
+          id: proposal.id,
+          name: proposal.toolName,
+          label: proposal.toolName,
+          status: 'error',
+          target: currentPage?.title || 'Tài liệu',
+          params: args,
+          resultSummary: msg,
+          timestamp: Date.now(),
+        },
+        response: { ok: false, error: msg },
+      };
+    }
+  };
+
   const runAssistantTurn = async (
     session: Session,
     historyMessages: ChatMessage[],
     extraContents?: Array<Record<string, unknown>>,
     accumulatedSteps: ToolExecutionStep[] = [],
+    toolDepth: number = 0,
   ) => {
     const controller = new AbortController();
     abortRef.current = controller;
@@ -301,14 +780,60 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     setPendingApprovals([]);
     setActiveToolSteps(accumulatedSteps);
 
-    const systemInstruction = buildSystemInstruction({
+    const freshActivePage =
+      session.includeActivePageContext !== false && activePage
+        ? (await db.pages.get(activePage.id)) ?? activePage
+        : null;
+
+    const currentMission = missionsBySession[session.id] ?? null;
+    const executorLabel =
+      settings.activeProvider === 'gemini'
+        ? `Gemini (${session.model || settings.defaultModel})`
+        : settings.activeProvider === 'bridge'
+          ? 'RON-SHO Bridge PC'
+          : `Ollama (${settings.ollamaModel})`;
+
+    if (
+      currentMission ||
+      session.experienceMode === 'ron' ||
+      session.experienceMode === 'execute' ||
+      session.experienceMode === 'agent'
+    ) {
+      const baseMission =
+        currentMission ??
+        createMissionRecord({
+          sessionId: session.id,
+          title: session.title || freshActivePage?.title || 'Nhiệm vụ RON-SHO',
+          mode: session.experienceMode ?? 'ron',
+          selectedSkillIds: session.activeSkillId ? [session.activeSkillId] : [],
+        });
+      const runningMission = recordMissionExecution(baseMission, {
+        status: 'running',
+        executor: executorLabel,
+        skillId: session.activeSkillId ?? undefined,
+        evidence: 'Đang chạy truy vấn tới runtime thực tế…',
+      });
+      setMissionsBySession((prev) => ({ ...prev, [session.id]: runningMission }));
+    }
+
+    const latestUserPrompt =
+      [...historyMessages].reverse().find((m) => m.role === 'user')?.content ?? '';
+
+    const baseInstruction = buildSystemInstruction({
       role: activeRole,
       contexts: activeContexts,
       sources: enabledSources,
       strictSourcesOnly: session.strictSourcesOnly,
       webSearchEnabled: session.webSearchEnabled,
-      activePage,
+      activePage: freshActivePage,
+      queryHint: latestUserPrompt,
     });
+    const v3Directive = buildWorkspaceV3Directive({
+      mode: session.experienceMode ?? 'auto',
+      activeSkillId: session.activeSkillId ?? null,
+      workId: currentMission?.workId ?? null,
+    });
+    const systemInstruction = `${baseInstruction}\n\n${v3Directive}`;
 
     let capturedSources: GroundingSource[] = [];
     let capturedQueries: string[] = [];
@@ -318,6 +843,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     try {
       rawReply = await streamAiResponse({
         settings,
+        serverGeminiConfigured,
         model: session.model || settings.defaultModel,
         messages: historyMessages,
         systemInstruction,
@@ -336,26 +862,86 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         },
         onFunctionCalls: (proposals) => {
           capturedProposals = proposals;
-          setPendingApprovals(proposals);
         },
       });
 
       if (capturedProposals.length > 0) {
-        const newSteps: ToolExecutionStep[] = capturedProposals.map((p) => ({
-          id: p.id,
-          name: p.toolName,
-          label:
-            p.toolName === 'call_bridge_pc'
-              ? `Gọi Bridge PC (${p.method})`
-              : `Gọi Webhook (${p.method})`,
-          status: 'pending_approval',
-          target: p.target,
-          params: p.params,
-          timestamp: Date.now(),
-        }));
-        setActiveToolSteps([...accumulatedSteps, ...newSteps]);
-        setIsStreaming(false);
-        return;
+        const docProposals = capturedProposals.filter((p) =>
+          WORKSPACE_DOCUMENT_TOOL_NAMES.has(p.toolName),
+        );
+        const externalProposals = capturedProposals.filter(
+          (p) => !WORKSPACE_DOCUMENT_TOOL_NAMES.has(p.toolName),
+        );
+
+        // Execute safe, reversible local Document Authoring Tools autonomously like Notion AI
+        if (docProposals.length > 0 && toolDepth < 4) {
+          const nextSteps = [...accumulatedSteps];
+          const fnResponses: Array<Record<string, unknown>> = [];
+
+          for (const dp of docProposals) {
+            const executed = await executeWorkspaceDocumentTool(dp);
+            nextSteps.push(executed.step);
+            fnResponses.push({
+              functionResponse: {
+                id: dp.callId,
+                name: dp.toolName,
+                response: executed.response,
+              },
+            });
+          }
+
+          setActiveToolSteps(nextSteps);
+
+          const nextExtra: Array<Record<string, unknown>> = [...(extraContents ?? [])];
+          if (docProposals[0].modelParts) {
+            nextExtra.push({ role: 'model', parts: docProposals[0].modelParts });
+          }
+          nextExtra.push({ role: 'user', parts: fnResponses });
+
+          if (externalProposals.length === 0) {
+            await runAssistantTurn(
+              session,
+              historyMessages,
+              nextExtra,
+              nextSteps,
+              toolDepth + 1,
+            );
+            return;
+          }
+          accumulatedSteps = nextSteps;
+        }
+
+        if (externalProposals.length > 0) {
+          setPendingApprovals(externalProposals);
+          const newSteps: ToolExecutionStep[] = externalProposals.map((p) => ({
+            id: p.id,
+            name: p.toolName,
+            label:
+              p.toolName === 'call_bridge_pc'
+                ? `Gọi Bridge PC (${p.method})`
+                : `Gọi Webhook (${p.method})`,
+            status: 'pending_approval',
+            target: p.target,
+            params: p.params,
+            timestamp: Date.now(),
+          }));
+          setActiveToolSteps([...accumulatedSteps, ...newSteps]);
+          setMissionsBySession((prev) => {
+            const m = prev[session.id];
+            if (!m) return prev;
+            return {
+              ...prev,
+              [session.id]: recordMissionExecution(m, {
+                status: 'hold',
+                executor: executorLabel,
+                evidence: `Tạm dừng chờ con người duyệt ${externalProposals.length} công cụ bên ngoài`,
+                nextAction: 'Nhấn "Cho phép" hoặc "Từ chối" trên thẻ phê duyệt',
+              }),
+            };
+          });
+          setIsStreaming(false);
+          return;
+        }
       }
 
       const { cleanText, followUps } = parseFollowUpsFromReply(rawReply);
@@ -378,6 +964,10 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
               { version: nextVer, content: draft.content, createdAt: Date.now() },
             ],
             currentVersion: nextVer,
+            verificationState: 'UNKNOWN',
+            acceptedByHuman: false,
+            workId: currentMission?.workId ?? existingArt.workId,
+            sourceModel: session.model || settings.defaultModel,
             updatedAt: Date.now(),
           });
           savedArtifactIds.push(existingArt.id);
@@ -392,6 +982,10 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             language: draft.language,
             versions: [{ version: 1, content: draft.content, createdAt: Date.now() }],
             currentVersion: 1,
+            verificationState: 'UNKNOWN',
+            acceptedByHuman: false,
+            workId: currentMission?.workId,
+            sourceModel: session.model || settings.defaultModel,
             updatedAt: Date.now(),
           });
           savedArtifactIds.push(artId);
@@ -415,6 +1009,37 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       const latest = await db.sessions.get(session.id);
       const nextMessages = [...(latest?.messages ?? historyMessages), assistantMsg];
       await persistSessionUpdate(session.id, { messages: nextMessages });
+      const synced = await db.sessions.get(session.id);
+      if (synced) onSyncSession(synced);
+
+      setMissionsBySession((prev) => {
+        const m = prev[session.id];
+        if (!m) return prev;
+        let nextMission = recordMissionExecution(m, {
+          status: 'completed',
+          executor: executorLabel,
+          skillId: session.activeSkillId ?? undefined,
+          evidence: `Nhận phản hồi ${cleanText.length} ký tự${savedArtifactIds.length > 0 ? ` · ${savedArtifactIds.length} Artifact` : ''}${accumulatedSteps.length > 0 ? ` · ${accumulatedSteps.length} bước công cụ` : ''}`,
+        });
+        nextMission = linkMissionAsset(nextMission, {
+          pageId: freshActivePage?.id ?? activePage?.id ?? null,
+          artifactId: savedArtifactIds[0] ?? null,
+          sourceNames: enabledSources.map((s) => s.name),
+        });
+        for (const extraArtId of savedArtifactIds.slice(1)) {
+          nextMission = linkMissionAsset(nextMission, { artifactId: extraArtId });
+        }
+        nextMission = recordMissionReceipt(nextMission, {
+          action: 'assistant_turn',
+          executor: executorLabel,
+          status: 'completed',
+          summary: `Sinh phản hồi ${cleanText.length} ký tự${savedArtifactIds.length > 0 ? ` · ${savedArtifactIds.length} Artifact` : ''}`,
+        });
+        return {
+          ...prev,
+          [session.id]: nextMission,
+        };
+      });
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') {
         if (rawReply.trim()) {
@@ -429,6 +1054,33 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             messages: [...(latest?.messages ?? historyMessages), stoppedMsg],
           });
         }
+        setMissionsBySession((prev) => {
+          const m = prev[session.id];
+          if (!m) return prev;
+          return {
+            ...prev,
+            [session.id]: recordMissionExecution(m, {
+              status: 'hold',
+              executor: executorLabel,
+              evidence: 'Người dùng đã dừng phản hồi giữa chừng.',
+            }),
+          };
+        });
+      } else if (err instanceof MissingApiKeyError) {
+        setKeySetupPromptOpen(true);
+        setMissionsBySession((prev) => {
+          const m = prev[session.id];
+          if (!m) return prev;
+          return {
+            ...prev,
+            [session.id]: recordMissionExecution(m, {
+              status: 'blocked',
+              executor: executorLabel,
+              blocker: 'Thiếu Gemini API Key trong cấu hình runtime.',
+            }),
+          };
+        });
+        onNotify('Cần nhập Gemini API Key trong Cài đặt trước khi gửi.');
       } else {
         const errText =
           err instanceof Error ? err.message : 'Không thể nhận phản hồi từ nhà cung cấp AI.';
@@ -442,6 +1094,18 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         const latest = await db.sessions.get(session.id);
         await persistSessionUpdate(session.id, {
           messages: [...(latest?.messages ?? historyMessages), errMsg],
+        });
+        setMissionsBySession((prev) => {
+          const m = prev[session.id];
+          if (!m) return prev;
+          return {
+            ...prev,
+            [session.id]: recordMissionExecution(m, {
+              status: 'blocked',
+              executor: executorLabel,
+              blocker: errText,
+            }),
+          };
         });
       }
     } finally {
@@ -458,6 +1122,23 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     const session = await ensureSession();
     const content = (overrideText !== undefined ? overrideText : session.draft).trim();
     if (!content && attachments.length === 0) return;
+
+    // Pre-send guard on GitHub Pages / unconfigured provider: block cleanly before any network request (0 console 404/405)
+    if (
+      settings.activeProvider === 'gemini' &&
+      !serverGeminiConfigured &&
+      !settings.geminiApiKey.trim()
+    ) {
+      setCopilotOpen(true);
+      setKeySetupPromptOpen(true);
+      if (overrideText !== undefined && !session.draft.trim()) {
+        await persistSessionDraft(session.id, content);
+      }
+      onNotify('Vui lòng nhập Gemini API Key trong Cài đặt để bắt đầu trò chuyện.');
+      return;
+    }
+
+    setKeySetupPromptOpen(false);
 
     const userMsg: ChatMessage = {
       id: createId('msg'),
@@ -486,6 +1167,16 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     );
   };
 
+  // Run external prompt dispatched from Ctrl+K Command Palette ("Hỏi AI về mục này")
+  useEffect(() => {
+    if (!pendingPromptRequest || pendingPromptRequest.nonce === handledPromptNonceRef.current) {
+      return;
+    }
+    handledPromptNonceRef.current = pendingPromptRequest.nonce;
+    setCopilotOpen(true);
+    void handleSendPrompt(pendingPromptRequest.prompt);
+  }, [pendingPromptRequest]);
+
   const handleStopStreaming = () => {
     abortRef.current?.abort();
   };
@@ -505,13 +1196,18 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     const headers: Record<string, string> = {};
     let targetUrl = proposal.target;
     let bodyStr: string | undefined;
+    let targetKind: 'bridge_action' | 'webhook' = 'webhook';
+    let allowedBridgeOrigin: string | null = null;
 
     if (proposal.toolName === 'call_bridge_pc') {
-      if (!settings.bridgeBaseUrl.trim()) {
-        const failMsg = 'Chưa cấu hình URL RON-SHO Bridge PC trong Cài đặt.';
+      targetKind = 'bridge_action';
+      const ep = String(proposal.params.endpoint || '/api/v2/chatbot/health');
+      const safeBridge = resolveSafeBridgeUrl(settings.bridgeBaseUrl, ep);
+      if (!safeBridge.ok || !safeBridge.url || !safeBridge.origin) {
+        const failMsg = safeBridge.error || 'Chưa cấu hình URL RON-SHO Bridge PC hợp lệ trong Cài đặt.';
         await logAudit({
           action: 'Bridge PC Tool Call',
-          target: targetUrl,
+          target: ep,
           decision: 'error',
           detail: failMsg,
         });
@@ -522,16 +1218,38 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         onNotify(failMsg);
         return;
       }
-      const base = settings.bridgeBaseUrl.trim().replace(/\/+$/, '');
-      const ep = String(proposal.params.endpoint || '/api/v2/chatbot/health');
-      targetUrl = ep.startsWith('http') ? ep : `${base}${ep.startsWith('/') ? '' : '/'}${ep}`;
+      targetUrl = safeBridge.url;
+      allowedBridgeOrigin = safeBridge.origin;
       if (settings.bridgeToken.trim()) {
         headers['X-RON-BRIDGE-TOKEN'] = settings.bridgeToken.trim();
       }
       if (proposal.params.payload) bodyStr = String(proposal.params.payload);
     } else {
+      targetKind = 'webhook';
       targetUrl = String(proposal.params.url || '');
       if (proposal.params.body) bodyStr = String(proposal.params.body);
+    }
+
+    const approval = await issueServerApprovalReceipt({
+      url: targetUrl,
+      method: proposal.method,
+      targetKind,
+      allowedBridgeOrigin,
+    });
+    if (!approval.ok || !approval.receipt) {
+      const failMsg = approval.error || 'Không thể cấp biên nhận phê duyệt cho lệnh này.';
+      await logAudit({
+        action: `AI Tool: ${proposal.toolName}`,
+        target: targetUrl,
+        decision: 'error',
+        detail: failMsg,
+      });
+      const updated = runningSteps.map((s) =>
+        s.id === proposal.id ? { ...s, status: 'error' as const, resultSummary: failMsg } : s,
+      );
+      setActiveToolSteps(updated);
+      onNotify(failMsg);
+      return;
     }
 
     const res = await executeHttpViaProxy({
@@ -539,6 +1257,9 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       method: proposal.method,
       headers,
       body: bodyStr,
+      targetKind,
+      allowedBridgeOrigin,
+      approvalReceipt: approval.receipt,
     });
 
     await logAudit({
@@ -546,6 +1267,20 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       target: targetUrl,
       decision: res.ok ? 'approved' : 'error',
       detail: res.error ? res.error : `HTTP ${res.status} (${res.durationMs}ms)`,
+    });
+
+    setMissionsBySession((prev) => {
+      const m = prev[session.id];
+      if (!m) return prev;
+      return {
+        ...prev,
+        [session.id]: recordMissionReceipt(m, {
+          action: `${proposal.toolName} (${proposal.method})`,
+          executor: targetKind === 'bridge_action' ? 'RON-SHO Bridge PC' : 'Webhook Proxy',
+          status: res.ok ? 'completed' : 'error',
+          summary: res.error ? res.error : `HTTP ${res.status} (${res.durationMs}ms)`,
+        }),
+      };
     });
 
     const finishedSteps: ToolExecutionStep[] = runningSteps.map((s) =>
@@ -628,10 +1363,11 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     }
   };
 
-  // Document-First Co-Pilot Actions below every AI reply
+  // Document-First Co-Pilot Actions below every AI reply (tagged with AI highlight markers)
   const handleAppendReplyToDoc = async (replyText: string) => {
+    const markedReply = wrapAiGeneratedContent(replyText);
     if (!activePage) {
-      await onCreatePage(scopedProjectId, derivePageTitleFromContent(replyText), replyText);
+      await onCreatePage(scopedProjectId, derivePageTitleFromContent(replyText), markedReply);
       onNotify('Đã tạo trang mới từ phản hồi AI.');
       return;
     }
@@ -643,7 +1379,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       updatedAt: activePage.updatedAt,
     };
 
-    const nextPage = appendContentToPage(activePage, replyText, 'Trước khi thêm từ AI Co-Pilot');
+    const nextPage = appendContentToPage(activePage, markedReply, 'Trước khi thêm từ AI Co-Pilot');
     await onUpdatePage(activePage.id, {
       content: nextPage.content,
       versions: nextPage.versions,
@@ -656,8 +1392,9 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   };
 
   const handleReplaceDocWithReply = async (replyText: string) => {
+    const markedReply = wrapAiGeneratedContent(replyText);
     if (!activePage) {
-      await onCreatePage(scopedProjectId, derivePageTitleFromContent(replyText), replyText);
+      await onCreatePage(scopedProjectId, derivePageTitleFromContent(replyText), markedReply);
       return;
     }
 
@@ -668,7 +1405,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       updatedAt: activePage.updatedAt,
     };
 
-    const nextPage = replacePageContent(activePage, replyText, 'Trước khi thay thế từ AI Co-Pilot');
+    const nextPage = replacePageContent(activePage, markedReply, 'Trước khi thay thế từ AI Co-Pilot');
     await onUpdatePage(activePage.id, {
       content: nextPage.content,
       versions: nextPage.versions,
@@ -682,7 +1419,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
   const handleCreateNewPageFromReply = async (replyText: string) => {
     const title = derivePageTitleFromContent(replyText);
-    await onCreatePage(scopedProjectId, title, replyText);
+    await onCreatePage(scopedProjectId, title, wrapAiGeneratedContent(replyText));
     onNotify(`Đã tạo trang mới “${title}”.`);
   };
 
@@ -751,59 +1488,178 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     onNotify(`Đã lưu bản ghi ${turns.length} lượt hội thoại Live vào lịch sử.`);
   };
 
+  const renderSubviewTopbar = (sectionLabel: string) => (
+    <header className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 md:px-3.5">
+      <div className="flex min-w-0 items-center gap-1 text-xs text-[var(--text-muted)]">
+        <button
+          type="button"
+          onClick={onOpenMobileDrawer}
+          aria-label="Mở thanh bên"
+          className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
+        >
+          <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
+        </button>
+        {!sidebarOpen && (
+          <button
+            type="button"
+            onClick={onToggleSidebar}
+            aria-label="Hiện thanh bên"
+            title="Hiện thanh bên"
+            className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
+          >
+            <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onOpenDocumentView}
+          className="hidden rounded-[8px] px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] sm:inline"
+        >
+          Workspace
+        </button>
+        <span className="hidden opacity-40 sm:inline">/</span>
+        <span className="truncate font-medium text-[var(--text-primary)]">{sectionLabel}</span>
+      </div>
+
+      <button
+        type="button"
+        onClick={onOpenSettings}
+        aria-label="Mở Cài đặt"
+        title="Cài đặt & API Key"
+        className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
+      >
+        <Settings className="h-4 w-4" strokeWidth={1.75} />
+      </button>
+    </header>
+  );
+
   if (workspaceView === 'automation') {
     return (
-      <WorkbenchAutomation
-        pipelines={pipelines}
-        pipelineRuns={pipelineRuns}
-        triggers={triggers}
-        roles={roles}
-        settings={settings}
-        onNotify={(msg) => onNotify(msg)}
-      />
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        {renderSubviewTopbar('Tự động hóa')}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <WorkbenchAutomation
+            pipelines={pipelines}
+            pipelineRuns={pipelineRuns}
+            triggers={triggers}
+            roles={roles}
+            settings={settings}
+            onNotify={(msg) => onNotify(msg)}
+          />
+        </div>
+      </div>
     );
   }
 
   if (workspaceView === 'customize') {
     return (
-      <WorkbenchCustomize
-        roles={roles}
-        contexts={contexts}
-        commands={commands}
-        settings={settings}
-        onNotify={(msg) => onNotify(msg)}
-      />
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        {renderSubviewTopbar('Tùy chỉnh')}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <WorkbenchCustomize
+            roles={roles}
+            contexts={contexts}
+            commands={commands}
+            settings={settings}
+            onNotify={(msg) => onNotify(msg)}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (workspaceView === 'studio') {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        {renderSubviewTopbar('Studio Media')}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <StudioMedia
+            mediaAssets={mediaAssets}
+            activePage={activePage}
+            onInsertIntoDocument={(snippet) => {
+              void handleAppendReplyToDoc(snippet);
+              onOpenDocumentView();
+            }}
+            onSaveMediaAsset={onSaveMediaAsset}
+            onDeleteMediaAsset={onDeleteMediaAsset}
+            onNotify={(msg) => onNotify(msg)}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (workspaceView === 'skills') {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        {renderSubviewTopbar('Thư viện Kỹ năng')}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <SkillLibraryView
+            runtime={runtimeSnapshot}
+            auditLogs={auditLogs}
+            pipelineRuns={pipelineRuns}
+            activeSkillId={activeSkillId}
+            onActivateSkill={(skillId) => void handleSelectActiveSkill(skillId, Boolean(skillId))}
+            onOpenSettings={onOpenSettings}
+            onOpenNotebook={() => {
+              onOpenDocumentView();
+              setNotebookOpen(true);
+            }}
+          />
+        </div>
+      </div>
     );
   }
 
   const messages = activeSession?.messages ?? [];
 
-  const liveSystemInstruction = buildSystemInstruction({
+  const liveSystemInstruction = `${buildSystemInstruction({
     role: activeRole,
     contexts: activeContexts,
     sources: enabledSources,
     strictSourcesOnly: activeSession?.strictSourcesOnly ?? false,
     webSearchEnabled: false,
-    activePage,
-  });
+    activePage: includeActivePage ? activePage : null,
+  })}\n\n${buildWorkspaceV3Directive({
+    mode: experienceMode,
+    activeSkillId,
+    workId: activeMission?.workId ?? null,
+  })}`;
 
   return (
     <div ref={containerRef} className="relative flex h-full w-full overflow-hidden">
-      {/* Center Document Canvas (hidden only when Co-Pilot is expanded fullscreen) */}
-      {!copilotExpanded && (
+      {/* Center Document Canvas (always shown in Focus Mode; otherwise hidden only when Co-Pilot is expanded fullscreen) */}
+      {(focusMode || !copilotExpanded) && (
         <DocumentCanvas
           page={activePage}
           project={activeProject}
+          pageHistory={pageHistory}
+          previousPage={previousPage}
+          onNavigatePreviousPage={onNavigatePreviousPage}
+          sidebarOpen={sidebarOpen}
+          focusMode={focusMode}
+          onToggleFocusMode={onToggleFocusMode}
+          onFilterByTag={onFilterByTag}
+          onToggleSidebar={onToggleSidebar}
+          onOpenMobileDrawer={onOpenMobileDrawer}
           copilotOpen={copilotOpen}
-          onOpenCopilot={() => setCopilotOpen(true)}
+          artifactOpen={Boolean(openArtifact)}
+          onToggleCopilot={() => setCopilotOpen((v) => !v)}
+          onAskCopilotWithPrompt={(prompt) => {
+            if (focusMode && onToggleFocusMode) onToggleFocusMode();
+            setCopilotOpen(true);
+            void handleSendPrompt(prompt);
+          }}
           onUpdatePage={onUpdatePage}
+          onDeletePage={onDeletePage}
           onCreatePage={() => onCreatePage(scopedProjectId)}
+          onOpenSettings={onOpenSettings}
           onNotify={(msg) => onNotify(msg)}
         />
       )}
 
-      {/* Right-Side AI Co-Pilot Panel (380-440px default 410px, resizable, collapsible, expandable fullscreen) */}
-      {copilotOpen && (
+      {/* Right-Side AI Co-Pilot Panel (hidden automatically in Focus Mode) */}
+      {!focusMode && copilotOpen && (
         <aside
           aria-label="AI Co-Pilot"
           style={
@@ -814,7 +1670,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           className={`relative flex h-full flex-col bg-[var(--bg-canvas)] ${
             copilotExpanded
               ? 'min-w-0 flex-1'
-              : 'w-full shrink-0 border-l border-[var(--border-hairline)] lg:w-[var(--copilot-w)] max-lg:fixed max-lg:inset-x-0 max-lg:bottom-0 max-lg:top-[42px] max-lg:z-40 max-lg:h-auto max-lg:border-l-0 max-lg:border-t'
+              : 'w-full shrink-0 border-l border-[var(--border-hairline)] lg:w-[var(--copilot-w)] max-lg:fixed max-lg:inset-x-0 max-lg:bottom-0 max-lg:top-[44px] max-lg:z-40 max-lg:h-auto max-lg:border-l-0 max-lg:border-t'
           }`}
         >
           {/* Left Drag Handle for resizing Co-Pilot panel on desktop */}
@@ -831,14 +1687,37 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             />
           )}
 
-          {/* Co-Pilot Compact Header */}
-          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3.5">
-            <div ref={sessionMenuRef} className="relative flex min-w-0 items-center gap-1.5">
+          {/* Co-Pilot Compact 44px Header */}
+          <div className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-2 md:px-3.5">
+            <div ref={sessionMenuRef} className="relative flex min-w-0 items-center gap-1">
+              {copilotExpanded && (
+                <>
+                  <button
+                    type="button"
+                    onClick={onOpenMobileDrawer}
+                    aria-label="Mở thanh bên"
+                    className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
+                  >
+                    <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
+                  </button>
+                  {!sidebarOpen && (
+                    <button
+                      type="button"
+                      onClick={onToggleSidebar}
+                      aria-label="Hiện thanh bên"
+                      className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
+                    >
+                      <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
+                    </button>
+                  )}
+                </>
+              )}
+
               <button
                 type="button"
                 onClick={() => setSessionMenuOpen((v) => !v)}
                 aria-expanded={sessionMenuOpen}
-                className="inline-flex min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                className="inline-flex min-h-[44px] min-w-0 items-center gap-1.5 rounded-[8px] px-2 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] md:min-h-[28px]"
               >
                 <Sparkles
                   className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
@@ -869,7 +1748,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                         await onCreateOrReuseSession(scopedProjectId);
                       }
                     }}
-                    className="mb-1 flex w-full items-center gap-2 rounded-lg bg-[var(--bg-canvas)] px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    className="mb-1 flex min-h-[44px] w-full items-center gap-2 rounded-[8px] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0"
                   >
                     <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
                     <span>Hội thoại Co-Pilot mới</span>
@@ -883,7 +1762,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                           onSelectSession(s.id);
                           setSessionMenuOpen(false);
                         }}
-                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                        className={`flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs transition-colors md:min-h-0 ${
                           s.id === activeSession?.id
                             ? 'bg-[var(--bg-active)] font-medium text-[var(--text-primary)]'
                             : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
@@ -910,17 +1789,28 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                 }}
                 title="Hội thoại mới"
                 aria-label="Hội thoại Co-Pilot mới"
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-7 md:w-7 md:min-h-0 md:min-w-0"
               >
                 <Plus className="h-4 w-4" strokeWidth={1.75} />
               </button>
+
+              {copilotExpanded && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  aria-label="Mở Cài đặt"
+                  className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
+                >
+                  <Settings className="h-4 w-4" strokeWidth={1.75} />
+                </button>
+              )}
 
               <button
                 type="button"
                 onClick={() => setCopilotExpanded((v) => !v)}
                 title={copilotExpanded ? 'Thu gọn về thanh bên phải' : 'Mở rộng toàn màn hình'}
                 aria-label={copilotExpanded ? 'Thu gọn Co-Pilot' : 'Mở rộng Co-Pilot toàn màn hình'}
-                className="hidden h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
+                className="hidden h-7 w-7 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
               >
                 {copilotExpanded ? (
                   <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -937,25 +1827,162 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                 }}
                 title="Ẩn bảng AI Co-Pilot"
                 aria-label="Ẩn bảng AI Co-Pilot"
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-7 md:w-7 md:min-h-0 md:min-w-0"
               >
                 <PanelRightClose className="h-4 w-4" strokeWidth={1.75} />
               </button>
             </div>
           </div>
 
-          {/* Quiet auto-read page context line */}
-          {activePage && (
-            <div className="flex items-center gap-1.5 border-b border-[var(--border-hairline)] px-4 py-1.5 text-[11px] text-[var(--text-muted)]">
-              <FileText className="h-3 w-3 shrink-0" strokeWidth={1.75} />
-              <span className="truncate">
-                Ngữ cảnh trang:{' '}
-                <span className="text-[var(--text-secondary)]">
-                  {activePage.title || 'Trang chưa đặt tên'}
-                </span>
-              </span>
-            </div>
-          )}
+          {/* Transparent, Toggleable Context Basket with Provenance & Budget */}
+          <ContextBasket
+            activePage={activePage}
+            includeActivePage={includeActivePage}
+            onToggleIncludeActivePage={(include) =>
+              void updateActiveSession({ includeActivePageContext: include })
+            }
+            activeSkill={activeSkill}
+            onClearActiveSkill={() => void handleSelectActiveSkill(null)}
+            activeContexts={activeContexts}
+            onRemoveContext={(ctxId) => {
+              const curr = activeSession?.activeContextIds ?? [];
+              void updateActiveSession({
+                activeContextIds: curr.filter((id) => id !== ctxId),
+              });
+            }}
+            enabledSources={enabledSources}
+            strictSourcesOnly={activeSession?.strictSourcesOnly ?? false}
+            webSearchEnabled={activeSession?.webSearchEnabled ?? false}
+            showOperatorMeta={experienceMode === 'ron' || experienceMode === 'execute' || experienceMode === 'agent'}
+            onOpenNotebook={() => setNotebookOpen(true)}
+            attachments={attachments}
+            onRemoveAttachment={(attId) =>
+              setAttachments((prev) => prev.filter((a) => a.id !== attId))
+            }
+            activeMission={activeMission}
+          />
+
+          {/* Mission Outcome Hub (Progress · Linked Assets & Receipts · Capability Learning Loop) */}
+          {activeSession &&
+            (activeMission ||
+              experienceMode === 'ron' ||
+              experienceMode === 'execute' ||
+              experienceMode === 'agent') && (
+              <MissionExecutionPanel
+                mission={
+                  activeMission ??
+                  linkMissionAsset(
+                    createMissionRecord({
+                      sessionId: activeSession.id,
+                      title: activeSession.title || activePage?.title || 'Nhiệm vụ RON-SHO',
+                      mode: experienceMode,
+                      selectedSkillIds: activeSkillId ? [activeSkillId] : [],
+                    }),
+                    {
+                      pageId: activePage?.id ?? null,
+                      sourceNames: enabledSources.map((s) => s.name),
+                    },
+                  )
+                }
+                pages={pages}
+                artifacts={artifacts}
+                existingCommands={commands}
+                onVerifyStage={(stageId, note) => {
+                  const base = ensureMissionForSession(activeSession, experienceMode);
+                  const next = verifyMissionStage(base, stageId, note);
+                  setMissionsBySession((prev) => ({ ...prev, [activeSession.id]: next }));
+                  onNotify('Đã ghi nhận bằng chứng kiểm chứng (VERIFIED). Chưa tự chấp nhận.');
+                }}
+                onAcceptMission={(note) => {
+                  const base = ensureMissionForSession(activeSession, experienceMode);
+                  const res = acceptMissionByHuman(base, note);
+                  if (!res.ok) {
+                    onNotify(res.error || 'Chưa đủ điều kiện để chấp nhận nhiệm vụ.');
+                    return;
+                  }
+                  setMissionsBySession((prev) => ({ ...prev, [activeSession.id]: res.mission }));
+                  onNotify(`Đã chấp nhận (ACCEPTED) nhiệm vụ ${res.mission.workId}.`);
+                }}
+                onExportHandoff={async (mission) => {
+                  const md = buildMissionHandoffMarkdown(mission, activePage?.title);
+                  const created = await onCreatePage(
+                    scopedProjectId,
+                    `Handoff ${mission.workId}`,
+                    md,
+                  );
+                  setMissionsBySession((prev) => {
+                    const curr = prev[activeSession.id] ?? mission;
+                    return {
+                      ...prev,
+                      [activeSession.id]: linkMissionAsset(curr, { pageId: created.id }),
+                    };
+                  });
+                  onNotify(`Đã xuất biên bản bàn giao sang trang “${created.title}”.`);
+                }}
+                onOpenLinkedPage={(pageId) => {
+                  onSelectPage?.(pageId);
+                  onOpenDocumentView();
+                }}
+                onOpenLinkedArtifact={(artifactId) => {
+                  setOpenArtifactId(artifactId);
+                }}
+                onResumeMissionContext={async (mission) => {
+                  if (mission.activePageId) {
+                    onSelectPage?.(mission.activePageId);
+                  } else if (mission.linkedPageIds?.[0]) {
+                    onSelectPage?.(mission.linkedPageIds[0]);
+                  }
+                  if (mission.linkedArtifactIds?.[0]) {
+                    setOpenArtifactId(mission.linkedArtifactIds[0]);
+                  }
+                  await updateActiveSession({
+                    experienceMode: mission.mode,
+                    activeSkillId: mission.selectedSkillIds[0] ?? null,
+                  });
+                  onNotify(`Đã khôi phục đầy đủ ngữ cảnh nhiệm vụ ${mission.workId}.`);
+                }}
+                onSaveCapabilityCandidate={async (candidate: CapabilityCandidate) => {
+                  const cmdId = createId('cmd');
+                  await db.commands.put({
+                    id: cmdId,
+                    trigger: candidate.trigger,
+                    label: `${candidate.label} (CANDIDATE)`,
+                    description: candidate.description,
+                    template: candidate.template,
+                    createdAt: Date.now(),
+                  });
+                  setMissionsBySession((prev) => {
+                    const curr = prev[activeSession.id];
+                    if (!curr) return prev;
+                    return {
+                      ...prev,
+                      [activeSession.id]: {
+                        ...curr,
+                        capabilityCandidate: { ...candidate, savedCommandId: cmdId },
+                        updatedAt: Date.now(),
+                      },
+                    };
+                  });
+                  onNotify(`Đã lưu lệnh tắt ${candidate.trigger} ở trạng thái CANDIDATE.`);
+                }}
+                onResetMission={() => {
+                  const fresh = linkMissionAsset(
+                    createMissionRecord({
+                      sessionId: activeSession.id,
+                      title: activeSession.title || activePage?.title || 'Nhiệm vụ RON-SHO',
+                      mode: experienceMode,
+                      selectedSkillIds: activeSkillId ? [activeSkillId] : [],
+                    }),
+                    {
+                      pageId: activePage?.id ?? null,
+                      sourceNames: enabledSources.map((s) => s.name),
+                    },
+                  );
+                  setMissionsBySession((prev) => ({ ...prev, [activeSession.id]: fresh }));
+                  onNotify(`Đã khởi tạo Work ID mới: ${fresh.workId}.`);
+                }}
+              />
+            )}
 
           {/* Message Stream */}
           <div
@@ -965,25 +1992,30 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           >
             <div className={copilotExpanded ? 'mx-auto max-w-3xl space-y-6' : 'space-y-5'}>
               {messages.length === 0 && !isStreaming ? (
-                <div className="flex flex-col items-center justify-center px-2 py-10 text-center">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-xs font-semibold tracking-tight text-[var(--text-primary)]">
+                <div className="flex flex-col items-center justify-center px-1 py-8 text-center">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-xs font-semibold tracking-tight text-[var(--text-primary)]">
                     RS
                   </div>
-                  <h2 className="mt-4 text-base font-semibold tracking-tight text-[var(--text-primary)]">
-                    Chào anh Ron, hôm nay mình làm gì?
+                  <h2 className="mt-4 text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
+                    Chào anh Ron, hôm nay mình xử lý gì?
                   </h2>
-                  <p className="mt-1 text-xs text-[var(--text-muted)]">
-                    Co-Pilot tự động đọc trang đang mở để phân tích, phản biện hoặc viết tiếp cho anh.
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
+                    Co-Pilot tự đọc trang đang mở và chọn chế độ Auto (Flash nhanh / Carbon chuyên sâu).
                   </p>
-                  <div className="mt-5 flex w-full flex-col gap-2">
-                    {COPILOT_SUGGESTIONS.map((s) => (
+                  <div className="mt-5 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
+                    {COPILOT_SUGGESTIONS.map((item) => (
                       <button
-                        key={s}
+                        key={item.title}
                         type="button"
-                        onClick={() => handleSendPrompt(s)}
-                        className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                        onClick={() => handleSendPrompt(item.prompt)}
+                        className="flex min-h-[56px] flex-col justify-center rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-2.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
                       >
-                        {s}
+                        <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                          {item.title}
+                        </span>
+                        <span className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-[var(--text-muted)]">
+                          {item.detail}
+                        </span>
                       </button>
                     ))}
                   </div>
@@ -1368,22 +2400,28 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
           {/* Bottom Composer Area */}
           <div className="safe-pb shrink-0 px-3.5 pt-2 pb-3.5">
-            {missingProviderNotice && (
-              <div className="mx-auto mb-2.5 flex max-w-3xl items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs">
+            {(missingProviderNotice || keySetupPromptOpen) && (
+              <div
+                role="status"
+                className="mx-auto mb-2.5 flex max-w-3xl items-center justify-between gap-3 rounded-[8px] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs"
+              >
                 <div className="min-w-0">
                   <span className="font-semibold text-[var(--text-primary)]">
-                    {missingProviderNotice.title}
+                    {missingProviderNotice?.title ?? 'Cần cấu hình Gemini API Key'}
                   </span>
                   <span className="ml-1.5 text-[var(--text-secondary)]">
-                    — {missingProviderNotice.detail}
+                    — {missingProviderNotice?.detail ?? 'Mở Cài đặt để nhập khóa API và tiếp tục gửi.'}
                   </span>
                 </div>
                 <button
                   type="button"
-                  onClick={onOpenSettings}
-                  className="shrink-0 rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-xs font-semibold text-[var(--btn-primary-fg)] whitespace-nowrap"
+                  onClick={() => {
+                    setKeySetupPromptOpen(false);
+                    onOpenSettings();
+                  }}
+                  className="inline-flex min-h-[36px] shrink-0 items-center rounded-[8px] bg-[var(--btn-primary-bg)] px-3 py-1.5 text-xs font-semibold text-[var(--btn-primary-fg)] whitespace-nowrap"
                 >
-                  Cài đặt
+                  Cấu hình Key
                 </button>
               </div>
             )}
@@ -1419,6 +2457,14 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
               onSend={() => handleSendPrompt()}
               onStop={handleStopStreaming}
               onOpenLive={() => setLiveOpen(true)}
+              experienceMode={experienceMode}
+              onSelectExperienceMode={(mode) => void handleSelectExperienceMode(mode)}
+              activeSkillId={activeSkillId}
+              onSelectActiveSkill={(skillId) => void handleSelectActiveSkill(skillId)}
+              onOpenSkillLibrary={onOpenSkillLibrary}
+              hasActivePage={Boolean(activePage)}
+              hasActiveArtifact={Boolean(openArtifact)}
+              runtimeSnapshot={runtimeSnapshot}
               onNotify={(msg) => onNotify(msg)}
             />
           </div>
@@ -1436,6 +2482,47 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           }}
           onSelectVersion={(artId, ver) => {
             db.artifacts.update(artId, { currentVersion: ver });
+          }}
+          onVerifyArtifact={(artId) => {
+            void db.artifacts.update(artId, {
+              verificationState: 'VERIFIED',
+              reworkRequestedNote: undefined,
+              updatedAt: Date.now(),
+            });
+            onNotify('Đã đánh dấu Artifact là VERIFIED (vẫn cần con người Chấp nhận).');
+          }}
+          onAcceptArtifact={(artId) => {
+            void db.artifacts.update(artId, {
+              acceptedByHuman: true,
+              reworkRequestedNote: undefined,
+              updatedAt: Date.now(),
+            });
+            onNotify('Con người đã Chấp nhận (ACCEPTED) Artifact này.');
+          }}
+          onRequestRework={(art, content, reason) => {
+            void db.artifacts.update(art.id, {
+              verificationState: 'HOLD',
+              acceptedByHuman: false,
+              reworkRequestedNote: reason,
+              updatedAt: Date.now(),
+            });
+            setCopilotOpen(true);
+            void updateActiveSession({
+              draft: `Yêu cầu làm lại "${art.title}" (v${art.currentVersion}):\n- Lý do cần sửa: ${reason}\n\n---\nBản hiện tại:\n\`\`\`${art.language}\n${content.slice(0, 6000)}\n\`\`\``,
+            });
+            onNotify('Đã đánh dấu HOLD và chuyển yêu cầu làm lại sang AI Co-Pilot.');
+          }}
+          onSaveAsPage={async (art, content) => {
+            const body =
+              art.kind === 'markdown'
+                ? content
+                : `\`\`\`${art.language || art.kind}\n${content}\n\`\`\``;
+            const created = await onCreatePage(
+              scopedProjectId,
+              `${art.title} (v${art.currentVersion})`,
+              wrapAiGeneratedContent(body),
+            );
+            onNotify(`Đã lưu Artifact thành trang tài liệu “${created.title}”.`);
           }}
           onRequestAiEdit={(art, content) => {
             setCopilotOpen(true);
