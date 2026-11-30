@@ -4,17 +4,22 @@ import {
   BookOpen,
   ChevronDown,
   ChevronRight,
+  Clock,
   FileText,
   Globe,
   Layers,
   Paperclip,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Target,
   X,
 } from 'lucide-react';
-import { formatViTime } from '../../core/logic';
-import { computeContextProvenance, type SkillDefinition } from '../../core/workspaceV3';
+import {
+  computeContextProvenance,
+  type ProvenanceConfidenceLevel,
+  type SkillDefinition,
+} from '../../core/workspaceV3';
 import type {
   Attachment,
   ContextBlock,
@@ -41,6 +46,18 @@ interface ContextBasketProps {
   activeMission: MissionRecord | null;
 }
 
+const CONFIDENCE_STYLE: Record<ProvenanceConfidenceLevel, string> = {
+  high: 'border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/10 text-[var(--accent-primary)]',
+  medium: 'border-[var(--accent-rust)]/30 bg-[var(--accent-rust)]/10 text-[var(--accent-rust)]',
+  low: 'border-red-500/30 bg-red-500/10 text-red-500',
+};
+
+const CONFIDENCE_TEXT_COLOR: Record<ProvenanceConfidenceLevel, string> = {
+  high: 'text-[var(--accent-primary)]',
+  medium: 'text-[var(--accent-rust)]',
+  low: 'text-red-500',
+};
+
 export const ContextBasket: React.FC<ContextBasketProps> = ({
   activePage,
   includeActivePage,
@@ -59,6 +76,7 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
   activeMission,
 }) => {
   const [expanded, setExpanded] = useState(false);
+  const [onlyNeedsReview, setOnlyNeedsReview] = useState(false);
 
   const provenance = useMemo(
     () =>
@@ -71,6 +89,7 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
         webSearchEnabled,
         activeSkillId: activeSkill?.id ?? null,
         mission: activeMission,
+        attachments,
       }),
     [
       activePage,
@@ -81,10 +100,15 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
       webSearchEnabled,
       activeSkill,
       activeMission,
+      attachments,
     ],
   );
 
-  const totalItems = provenance.entries.length + attachments.length;
+  const totalItems = provenance.entries.length;
+  const needsReviewCount = provenance.mediumCount + provenance.lowCount;
+  const visibleEntries = onlyNeedsReview
+    ? provenance.entries.filter((e) => e.confidenceLevel !== 'high')
+    : provenance.entries;
 
   return (
     <div
@@ -111,9 +135,16 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
           <span className="shrink-0 whitespace-nowrap font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
             ({totalItems})
           </span>
-          {provenance.totalIncludedChars > 0 && !(showOperatorMeta && activeMission) && (
-            <span className="hidden shrink-0 whitespace-nowrap font-mono text-[10px] text-[var(--text-muted)] tabular-nums sm:inline">
-              · {provenance.totalIncludedChars.toLocaleString('vi-VN')} ký tự
+          {totalItems > 0 && !(showOperatorMeta && activeMission) && (
+            <span
+              data-testid="context-overall-confidence"
+              title={`Độ tin cậy ngữ cảnh trung bình: ${provenance.overallConfidenceLabel} (${provenance.overallConfidenceScore}%)`}
+              className={`hidden shrink-0 items-center gap-1 whitespace-nowrap font-mono text-[10px] font-semibold tabular-nums sm:inline-flex ${CONFIDENCE_TEXT_COLOR[provenance.overallConfidenceLevel]}`}
+            >
+              <ShieldCheck className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+              <span>
+                {provenance.overallConfidenceLabel} {provenance.overallConfidenceScore}%
+              </span>
             </span>
           )}
           {provenance.anyTruncated && (
@@ -130,7 +161,7 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
         <div className="flex shrink-0 items-center gap-2">
           {showOperatorMeta && activeMission && (
             <span
-              className="font-mono text-[10px] text-[var(--accent-rust)] tabular-nums"
+              className="whitespace-nowrap font-mono text-[10px] text-[var(--accent-rust)] tabular-nums"
               title={`Work ID đang theo dõi: ${activeMission.workId}`}
             >
               {activeMission.workId}
@@ -158,20 +189,65 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
         </div>
       </div>
 
-      {/* Expanded Provenance Inspection */}
+      {/* Expanded Provenance Verification Inspector */}
       {expanded && (
         <div
           data-testid="context-basket-body"
-          className="max-h-56 space-y-2 overflow-y-auto border-t border-[var(--border-hairline)] bg-[var(--bg-chrome)]/40 px-3 py-2.5 text-xs"
+          className="max-h-64 space-y-2 overflow-y-auto border-t border-[var(--border-hairline)] bg-[var(--bg-chrome)]/40 px-3 py-2.5 text-xs"
         >
-          <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)]">
-            <span>Nguồn gốc, phạm vi quyền & ngân sách ngữ cảnh gửi cho AI</span>
-            <span className="font-mono tabular-nums">
-              Tổng: {provenance.totalIncludedChars.toLocaleString('vi-VN')} ký tự
-            </span>
+          {/* Provenance Summary & Filter Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-[var(--text-muted)]">
+            <div className="flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.75} />
+              <span className="font-medium text-[var(--text-secondary)]">
+                Xác minh nguồn gốc phản hồi AI
+              </span>
+            </div>
+            <div className="flex items-center gap-2 font-mono tabular-nums">
+              {totalItems > 0 && (
+                <span className={`font-semibold ${CONFIDENCE_TEXT_COLOR[provenance.overallConfidenceLevel]}`}>
+                  Tin cậy: {provenance.overallConfidenceLabel} ({provenance.overallConfidenceScore}%)
+                </span>
+              )}
+              <span>· {provenance.totalIncludedChars.toLocaleString('vi-VN')} ký tự</span>
+            </div>
           </div>
 
-          {provenance.entries.map((entry) => {
+          {needsReviewCount > 0 && (
+            <div className="flex items-center justify-between gap-2 text-[10px]">
+              <span className="text-[var(--text-muted)]">
+                {provenance.highCount} cao · {provenance.mediumCount} trung bình · {provenance.lowCount} thấp
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setOnlyNeedsReview(false)}
+                  className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                    !onlyNeedsReview
+                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Tất cả ({totalItems})
+                </button>
+                <button
+                  type="button"
+                  data-testid="context-filter-review"
+                  onClick={() => setOnlyNeedsReview(true)}
+                  className={`rounded px-1.5 py-0.5 font-medium transition-colors ${
+                    onlyNeedsReview
+                      ? 'bg-[var(--accent-rust)]/15 text-[var(--accent-rust)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Cần kiểm tra ({needsReviewCount})
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Provenance Items List */}
+          {visibleEntries.map((entry) => {
             const Icon =
               entry.sourceKind === 'active_page'
                 ? FileText
@@ -183,7 +259,9 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
                       ? Globe
                       : entry.sourceKind === 'active_skill'
                         ? Sparkles
-                        : Target;
+                        : entry.sourceKind === 'attachment'
+                          ? Paperclip
+                          : Target;
 
             return (
               <div
@@ -191,7 +269,7 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
                 data-testid={`provenance-item-${entry.sourceKind}`}
                 className="flex items-start justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-2"
               >
-                <div className="flex min-w-0 items-start gap-2">
+                <div className="flex min-w-0 flex-1 items-start gap-2">
                   <Icon
                     className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
                       entry.sourceKind === 'active_page'
@@ -202,18 +280,40 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
                     }`}
                     strokeWidth={1.75}
                   />
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="min-w-0 flex-1">
+                    {/* Title + Confidence Badge */}
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <span className="truncate font-medium text-[var(--text-primary)]">
                         {entry.label}
                       </span>
-                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                        {entry.sourceOrigin}
+                      <span
+                        data-testid={`provenance-confidence-${entry.sourceKind}`}
+                        title={entry.confidenceReason}
+                        className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${CONFIDENCE_STYLE[entry.confidenceLevel]}`}
+                      >
+                        Độ tin cậy: {entry.confidenceLabel} {entry.confidenceScore}%
                       </span>
                     </div>
+
+                    {/* Explicit Provenance Row: Source + Last Sync Time */}
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] text-[var(--text-secondary)]">
+                      <span data-testid={`provenance-source-${entry.sourceKind}`}>
+                        <span className="text-[var(--text-muted)]">Nguồn:</span>{' '}
+                        <span className="font-mono">{entry.sourceOrigin}</span>
+                      </span>
+                      <span
+                        data-testid={`provenance-sync-${entry.sourceKind}`}
+                        className="inline-flex items-center gap-1 tabular-nums"
+                      >
+                        <Clock className="h-2.5 w-2.5 shrink-0 text-[var(--text-muted)]" strokeWidth={1.75} />
+                        <span className="text-[var(--text-muted)]">Đồng bộ:</span>{' '}
+                        <span>{entry.lastSyncLabel}</span>
+                      </span>
+                    </div>
+
+                    {/* Confidence Rationale + Budget/Permission */}
                     <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-[var(--text-muted)] tabular-nums">
-                      <span>Quyền: {entry.permissionScope}</span>
-                      {entry.updatedAt ? <span>· Cập nhật {formatViTime(entry.updatedAt)}</span> : null}
+                      <span>{entry.confidenceReason}</span>
                       {entry.totalChars > 0 && (
                         <span
                           className={
@@ -226,6 +326,7 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
                         </span>
                       )}
                     </div>
+
                     {entry.sourceKind === 'knowledge_block' && (
                       <div className="mt-0.5 flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
                         <ShieldAlert className="h-3 w-3 shrink-0" strokeWidth={1.75} />
@@ -273,6 +374,16 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
                     Nguồn
                   </button>
                 )}
+                {entry.sourceKind === 'attachment' && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveAttachment(entry.id.replace(/^att:/, ''))}
+                    aria-label={`Gỡ tệp đính kèm ${entry.label}`}
+                    className="shrink-0 rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </button>
+                )}
               </div>
             );
           })}
@@ -290,30 +401,6 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
               </button>
             </div>
           )}
-
-          {/* Draft Attachments */}
-          {attachments.map((att) => (
-            <div
-              key={att.id}
-              className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5"
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <Paperclip className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" strokeWidth={1.75} />
-                <span className="truncate text-[var(--text-primary)]">{att.name}</span>
-                <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                  ({Math.max(1, Math.round(att.size / 1024))} KB)
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => onRemoveAttachment(att.id)}
-                aria-label={`Gỡ tệp đính kèm ${att.name}`}
-                className="shrink-0 rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <X className="h-3.5 w-3.5" strokeWidth={1.75} />
-              </button>
-            </div>
-          ))}
 
           {totalItems === 0 && (
             <p className="text-[11px] text-[var(--text-muted)]">

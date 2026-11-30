@@ -21,6 +21,7 @@ import {
   Settings,
   ShieldAlert,
   Sparkles,
+  Target,
   Terminal,
   X,
 } from 'lucide-react';
@@ -272,6 +273,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   const [artifactWidthPercent, setArtifactWidthPercent] = useState(48);
 
   const [keySetupPromptOpen, setKeySetupPromptOpen] = useState(false);
+  const [missionPanelOpen, setMissionPanelOpen] = useState(false);
   const [missionsBySession, setMissionsBySession] = useState<Record<string, MissionRecord>>(() =>
     loadStoredMissions(),
   );
@@ -1780,6 +1782,48 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             </div>
 
             <div className="flex shrink-0 items-center gap-0.5">
+              {activeSession && (
+                <button
+                  type="button"
+                  data-testid="mission-panel-toggle"
+                  onClick={() => {
+                    const nextOpen = !(
+                      missionPanelOpen ||
+                      Boolean(activeMission) ||
+                      experienceMode === 'ron' ||
+                      experienceMode === 'execute' ||
+                      experienceMode === 'agent'
+                    );
+                    if (nextOpen) {
+                      ensureMissionForSession(activeSession, experienceMode);
+                      setMissionPanelOpen(true);
+                    } else {
+                      setMissionPanelOpen(false);
+                    }
+                  }}
+                  title="Mission Execution Panel — tổng hợp hội thoại, tài liệu, kỹ năng, nhật ký và Artifact theo mục tiêu"
+                  aria-label="Mở hoặc đóng Mission Execution Panel"
+                  aria-pressed={
+                    missionPanelOpen ||
+                    Boolean(activeMission) ||
+                    experienceMode === 'ron' ||
+                    experienceMode === 'execute' ||
+                    experienceMode === 'agent'
+                  }
+                  className={`flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] transition-colors md:h-7 md:w-7 md:min-h-0 md:min-w-0 ${
+                    missionPanelOpen ||
+                    Boolean(activeMission) ||
+                    experienceMode === 'ron' ||
+                    experienceMode === 'execute' ||
+                    experienceMode === 'agent'
+                      ? 'bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Target className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={async () => {
@@ -1862,9 +1906,10 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             activeMission={activeMission}
           />
 
-          {/* Mission Outcome Hub (Progress · Linked Assets & Receipts · Capability Learning Loop) */}
+          {/* Mission Execution Panel (Active Chat · Relevant Docs · Selected Skills · Execution Logs · Artifact States) */}
           {activeSession &&
-            (activeMission ||
+            (missionPanelOpen ||
+              activeMission ||
               experienceMode === 'ron' ||
               experienceMode === 'execute' ||
               experienceMode === 'agent') && (
@@ -1884,9 +1929,58 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                     },
                   )
                 }
+                activeSession={activeSession}
+                activePage={activePage}
+                activeSkillId={activeSkillId}
                 pages={pages}
                 artifacts={artifacts}
+                auditLogs={auditLogs}
+                pipelineRuns={pipelineRuns}
                 existingCommands={commands}
+                onUpdateGoal={(newTitle) => {
+                  const base = ensureMissionForSession(activeSession, experienceMode);
+                  setMissionsBySession((prev) => ({
+                    ...prev,
+                    [activeSession.id]: {
+                      ...base,
+                      title: newTitle,
+                      updatedAt: Date.now(),
+                    },
+                  }));
+                  onNotify(`Đã cập nhật mục tiêu nhiệm vụ: “${newTitle}”.`);
+                }}
+                onLinkPage={(pageId) => {
+                  const base = ensureMissionForSession(activeSession, experienceMode);
+                  const next = linkMissionAsset(base, { pageId });
+                  setMissionsBySession((prev) => ({ ...prev, [activeSession.id]: next }));
+                  const linkedDoc = pages.find((p) => p.id === pageId);
+                  onNotify(`Đã gắn tài liệu “${linkedDoc?.title || 'Trang'}” vào mục tiêu.`);
+                }}
+                onSelectSkill={(skillId) => {
+                  void handleSelectActiveSkill(skillId);
+                  if (skillId) {
+                    const base = ensureMissionForSession(activeSession, experienceMode);
+                    const nextSkills = Array.from(new Set([...base.selectedSkillIds, skillId]));
+                    setMissionsBySession((prev) => ({
+                      ...prev,
+                      [activeSession.id]: {
+                        ...base,
+                        selectedSkillIds: nextSkills,
+                        updatedAt: Date.now(),
+                      },
+                    }));
+                  }
+                }}
+                onOpenSkillLibrary={onOpenWorkbench}
+                onFocusChat={() => {
+                  const textarea = containerRef.current?.querySelector('textarea');
+                  if (textarea instanceof HTMLTextAreaElement) textarea.focus();
+                }}
+                onClosePanel={
+                  missionPanelOpen && !activeMission
+                    ? () => setMissionPanelOpen(false)
+                    : undefined
+                }
                 onVerifyStage={(stageId, note) => {
                   const base = ensureMissionForSession(activeSession, experienceMode);
                   const next = verifyMissionStage(base, stageId, note);

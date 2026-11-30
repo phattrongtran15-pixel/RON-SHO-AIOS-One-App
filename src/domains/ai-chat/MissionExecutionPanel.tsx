@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   BookOpen,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -9,27 +11,48 @@ import {
   FileOutput,
   FileText,
   History,
-  Layers,
+  MessageSquare,
+  Pencil,
+  Plus,
   ShieldCheck,
   Sparkles,
   Target,
+  X,
 } from 'lucide-react';
 import { formatViTime } from '../../core/logic';
 import type {
   ArtifactItem,
+  AuditLog,
   CapabilityCandidate,
   ExecutionVerificationState,
   MissionRecord,
+  PipelineRun,
+  Session,
   SlashCommand,
   WorkspacePage,
 } from '../../core/types';
-import { getExperienceModeSpec, proposeCapabilityCandidate } from '../../core/workspaceV3';
+import {
+  aggregateMissionWorkspace,
+  getExperienceModeSpec,
+  proposeCapabilityCandidate,
+  SKILL_CATALOG,
+} from '../../core/workspaceV3';
 
 interface MissionExecutionPanelProps {
   mission: MissionRecord;
+  activeSession?: Session | null;
+  activePage?: WorkspacePage | null;
+  activeSkillId?: string | null;
   pages?: WorkspacePage[];
   artifacts?: ArtifactItem[];
+  auditLogs?: AuditLog[];
+  pipelineRuns?: PipelineRun[];
   existingCommands?: SlashCommand[];
+  onUpdateGoal?: (newTitle: string) => void;
+  onLinkPage?: (pageId: string) => void;
+  onSelectSkill?: (skillId: string | null) => void;
+  onOpenSkillLibrary?: () => void;
+  onFocusChat?: () => void;
   onVerifyStage: (stageId: string, evidenceNote: string) => void;
   onAcceptMission: (handoffNote: string) => void;
   onExportHandoff: (mission: MissionRecord) => void;
@@ -38,6 +61,7 @@ interface MissionExecutionPanelProps {
   onOpenLinkedArtifact?: (artifactId: string) => void;
   onResumeMissionContext?: (mission: MissionRecord) => void;
   onSaveCapabilityCandidate?: (candidate: CapabilityCandidate) => void;
+  onClosePanel?: () => void;
 }
 
 const STATE_COLOR: Record<ExecutionVerificationState, string> = {
@@ -50,13 +74,30 @@ const STATE_COLOR: Record<ExecutionVerificationState, string> = {
   UNKNOWN: 'text-[var(--text-muted)]',
 };
 
-type HubTab = 'progress' | 'assets' | 'learning';
+const ARTIFACT_STATE_STYLE: Record<'ACCEPTED' | 'VERIFIED' | 'REWORK' | 'DRAFT', string> = {
+  ACCEPTED: 'border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/10 text-[var(--accent-primary)]',
+  VERIFIED: 'border-[var(--accent-primary)]/25 bg-[var(--bg-elevated)] text-[var(--accent-primary)]',
+  REWORK: 'border-[var(--accent-rust)]/30 bg-[var(--accent-rust)]/10 text-[var(--accent-rust)]',
+  DRAFT: 'border-[var(--border-hairline)] bg-[var(--bg-chrome)] text-[var(--text-muted)]',
+};
+
+type HubTab = 'overview' | 'progress' | 'logs' | 'learning';
 
 export const MissionExecutionPanel: React.FC<MissionExecutionPanelProps> = ({
   mission,
+  activeSession = null,
+  activePage = null,
+  activeSkillId = null,
   pages = [],
   artifacts = [],
+  auditLogs = [],
+  pipelineRuns = [],
   existingCommands = [],
+  onUpdateGoal,
+  onLinkPage,
+  onSelectSkill,
+  onOpenSkillLibrary,
+  onFocusChat,
   onVerifyStage,
   onAcceptMission,
   onExportHandoff,
@@ -65,9 +106,13 @@ export const MissionExecutionPanel: React.FC<MissionExecutionPanelProps> = ({
   onOpenLinkedArtifact,
   onResumeMissionContext,
   onSaveCapabilityCandidate,
+  onClosePanel,
 }) => {
   const [expanded, setExpanded] = useState(true);
-  const [activeTab, setActiveTab] = useState<HubTab>('progress');
+  const [activeTab, setActiveTab] = useState<HubTab>('overview');
+  const [editingGoal, setEditingGoal] = useState(false);
+  const [goalDraft, setGoalDraft] = useState(mission.title);
+  const [skillPickerOpen, setSkillPickerOpen] = useState(false);
   const [evidenceInput, setEvidenceInput] = useState('');
   const [handoffNote, setHandoffNote] = useState(mission.handoffNote || '');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -78,6 +123,21 @@ export const MissionExecutionPanel: React.FC<MissionExecutionPanelProps> = ({
   );
   const [learningMsg, setLearningMsg] = useState<string | null>(null);
 
+  const aggregation = useMemo(
+    () =>
+      aggregateMissionWorkspace({
+        mission,
+        activeSession,
+        activePage,
+        pages,
+        artifacts,
+        activeSkillId,
+        auditLogs,
+        pipelineRuns,
+      }),
+    [mission, activeSession, activePage, pages, artifacts, activeSkillId, auditLogs, pipelineRuns],
+  );
+
   const modeSpec = getExperienceModeSpec(mission.mode);
   const execStage = mission.stages.find((s) => s.id === 'stage_execute');
   const verifyStage = mission.stages.find((s) => s.id === 'stage_verify');
@@ -87,20 +147,13 @@ export const MissionExecutionPanel: React.FC<MissionExecutionPanelProps> = ({
     execStage != null &&
     (execStage.state === 'DONE' || execStage.state === 'VERIFIED');
 
-  const linkedPages = (mission.linkedPageIds ?? [])
-    .map((id) => pages.find((p) => p.id === id))
-    .filter((p): p is WorkspacePage => Boolean(p));
-
-  const linkedArtifacts = (mission.linkedArtifactIds ?? [])
-    .map((id) => artifacts.find((a) => a.id === id))
-    .filter((a): a is ArtifactItem => Boolean(a));
-
-  const receipts = mission.executionReceipts ?? [];
-  const linkedCount =
-    linkedPages.length +
-    linkedArtifacts.length +
-    (mission.linkedSourceNames?.length ?? 0) +
-    receipts.length;
+  const handleSaveGoal = () => {
+    const trimmed = goalDraft.trim();
+    if (trimmed && trimmed !== mission.title && onUpdateGoal) {
+      onUpdateGoal(trimmed);
+    }
+    setEditingGoal(false);
+  };
 
   const handleVerify = () => {
     const note =
@@ -148,7 +201,7 @@ export const MissionExecutionPanel: React.FC<MissionExecutionPanelProps> = ({
       data-testid="mission-execution-panel"
       className="border-b border-[var(--border-hairline)] bg-[var(--bg-chrome)]/50"
     >
-      {/* Compact Outcome Hub Header */}
+      {/* Compact Mission Execution Header */}
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2">
         <button
           type="button"
@@ -202,22 +255,107 @@ export const MissionExecutionPanel: React.FC<MissionExecutionPanelProps> = ({
               Chờ duyệt
             </span>
           )}
+          {onClosePanel && (
+            <button
+              type="button"
+              onClick={onClosePanel}
+              aria-label="Đóng Mission Execution Panel"
+              title="Đóng bảng Mission Execution Panel"
+              className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Collapsible Outcome Hub Body */}
+      {/* Collapsible Mission Execution Body */}
       {expanded && (
         <div
           data-testid="mission-execution-body"
           className="border-t border-[var(--border-hairline)]"
         >
-          {/* 3 Compact Hub Tabs */}
-          <div className="flex items-center gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-3 py-1 text-[11px]">
+          {/* Editable Work Goal Row */}
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/40 px-3 py-1.5">
+            {editingGoal ? (
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <input
+                  type="text"
+                  data-testid="mission-goal-input"
+                  value={goalDraft}
+                  onChange={(e) => setGoalDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleSaveGoal();
+                    if (e.key === 'Escape') {
+                      setGoalDraft(mission.title);
+                      setEditingGoal(false);
+                    }
+                  }}
+                  autoFocus
+                  aria-label="Mục tiêu công việc của nhiệm vụ"
+                  className="min-w-0 flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  data-testid="mission-goal-save"
+                  onClick={handleSaveGoal}
+                  className="rounded p-1 text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]"
+                  aria-label="Lưu mục tiêu"
+                >
+                  <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="min-w-0 flex-1">
+                  <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--text-muted)]">
+                    Mục tiêu:{' '}
+                  </span>
+                  <span
+                    data-testid="mission-goal-title"
+                    className="text-[11px] font-semibold text-[var(--text-primary)]"
+                  >
+                    {mission.title}
+                  </span>
+                </div>
+                {onUpdateGoal && (
+                  <button
+                    type="button"
+                    data-testid="mission-goal-edit"
+                    onClick={() => {
+                      setGoalDraft(mission.title);
+                      setEditingGoal(true);
+                    }}
+                    title="Chỉnh sửa mục tiêu công việc"
+                    aria-label="Chỉnh sửa mục tiêu công việc"
+                    className="shrink-0 rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Pencil className="h-3 w-3" strokeWidth={1.75} />
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* 4 Compact Mission Execution Tabs */}
+          <div className="flex items-center gap-1 overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-3 py-1 text-[11px]">
+            <button
+              type="button"
+              data-testid="mission-tab-overview"
+              onClick={() => setActiveTab('overview')}
+              className={`whitespace-nowrap rounded-md px-2 py-1 font-medium transition-colors ${
+                activeTab === 'overview'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Tổng quan
+            </button>
             <button
               type="button"
               data-testid="mission-tab-progress"
               onClick={() => setActiveTab('progress')}
-              className={`rounded-md px-2 py-1 font-medium transition-colors ${
+              className={`whitespace-nowrap rounded-md px-2 py-1 font-medium transition-colors ${
                 activeTab === 'progress'
                   ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
@@ -227,21 +365,21 @@ export const MissionExecutionPanel: React.FC<MissionExecutionPanelProps> = ({
             </button>
             <button
               type="button"
-              data-testid="mission-tab-assets"
-              onClick={() => setActiveTab('assets')}
-              className={`rounded-md px-2 py-1 font-medium transition-colors ${
-                activeTab === 'assets'
+              data-testid="mission-tab-logs"
+              onClick={() => setActiveTab('logs')}
+              className={`whitespace-nowrap rounded-md px-2 py-1 font-medium transition-colors ${
+                activeTab === 'logs'
                   ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
-              Tài sản & Bằng chứng ({linkedCount})
+              Nhật ký ({aggregation.executionLogs.length})
             </button>
             <button
               type="button"
               data-testid="mission-tab-learning"
               onClick={() => setActiveTab('learning')}
-              className={`rounded-md px-2 py-1 font-medium transition-colors ${
+              className={`whitespace-nowrap rounded-md px-2 py-1 font-medium transition-colors ${
                 activeTab === 'learning'
                   ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
@@ -251,9 +389,238 @@ export const MissionExecutionPanel: React.FC<MissionExecutionPanelProps> = ({
             </button>
           </div>
 
-          {/* TAB 1: PROGRESS & GOVERNANCE */}
+          {/* TAB 1: AGGREGATED WORKSPACE OVERVIEW (Chat · Docs · Skills · Artifacts) */}
+          {activeTab === 'overview' && (
+            <div
+              data-testid="mission-overview-tab"
+              className="max-h-64 space-y-2.5 overflow-y-auto px-3 py-2.5 text-xs"
+            >
+              {/* 1. Active Chat Summary */}
+              <div
+                data-testid="mission-agg-chat"
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    <MessageSquare className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.75} />
+                    <span>Hội thoại đang chạy</span>
+                  </div>
+                  <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                    {aggregation.chatSummary.messageCount} tin nhắn · {aggregation.chatSummary.model}
+                  </span>
+                </div>
+                <div className="mt-1 flex items-center justify-between gap-2">
+                  <span className="truncate text-[11px] font-medium text-[var(--text-primary)]">
+                    {aggregation.chatSummary.title}
+                  </span>
+                  {onFocusChat && (
+                    <button
+                      type="button"
+                      onClick={onFocusChat}
+                      className="shrink-0 whitespace-nowrap text-[10px] font-medium text-[var(--accent-primary)] hover:underline"
+                    >
+                      Tiếp tục chat
+                    </button>
+                  )}
+                </div>
+                {aggregation.chatSummary.lastMessageSnippet && (
+                  <p className="mt-1 line-clamp-2 text-[10px] text-[var(--text-secondary)]">
+                    {aggregation.chatSummary.lastMessageSnippet}
+                  </p>
+                )}
+              </div>
+
+              {/* 2. Relevant Documents (Linked + Suggested) */}
+              <div data-testid="mission-agg-docs" className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <FileText className="h-3 w-3" strokeWidth={1.75} />
+                    Tài liệu liên quan ({aggregation.linkedDocuments.length})
+                  </span>
+                  {(mission.linkedSourceNames?.length ?? 0) > 0 && (
+                    <span className="inline-flex items-center gap-1 font-mono font-normal normal-case">
+                      <BookOpen className="h-2.5 w-2.5" strokeWidth={1.75} />
+                      {mission.linkedSourceNames?.length} nguồn
+                    </span>
+                  )}
+                </div>
+                {aggregation.linkedDocuments.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {aggregation.linkedDocuments.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => onOpenLinkedPage?.(p.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        <FileText className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.75} />
+                        <span className="max-w-[165px] truncate">{p.title || 'Trang chưa đặt tên'}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Chưa gắn trang tài liệu nào vào mục tiêu này.
+                  </p>
+                )}
+
+                {aggregation.suggestedDocuments.length > 0 && onLinkPage && (
+                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                    <span className="text-[10px] text-[var(--text-muted)]">Gợi ý gắn:</span>
+                    {aggregation.suggestedDocuments.slice(0, 3).map((doc) => (
+                      <button
+                        key={doc.id}
+                        type="button"
+                        data-testid={`mission-link-doc-${doc.id}`}
+                        onClick={() => onLinkPage(doc.id)}
+                        className="inline-flex items-center gap-1 rounded border border-dashed border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <Plus className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
+                        <span className="max-w-[130px] truncate">{doc.title}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 3. Selected Skills */}
+              <div data-testid="mission-agg-skills" className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Sparkles className="h-3 w-3" strokeWidth={1.75} />
+                    Kỹ năng đã chọn ({aggregation.selectedSkills.length})
+                  </span>
+                  <div className="flex items-center gap-2 normal-case">
+                    {onSelectSkill && (
+                      <button
+                        type="button"
+                        data-testid="mission-pick-skill-toggle"
+                        onClick={() => setSkillPickerOpen((v) => !v)}
+                        className="font-medium text-[var(--accent-primary)] hover:underline"
+                      >
+                        {skillPickerOpen ? 'Đóng chọn' : '+ Chọn nhanh'}
+                      </button>
+                    )}
+                    {onOpenSkillLibrary && (
+                      <button
+                        type="button"
+                        onClick={onOpenSkillLibrary}
+                        className="font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        Thư viện
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {aggregation.selectedSkills.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {aggregation.selectedSkills.map((sk) => (
+                      <span
+                        key={sk.id}
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-rust)]/30 bg-[var(--accent-rust)]/10 px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)]"
+                      >
+                        <span className="font-mono font-semibold text-[var(--accent-rust)]">
+                          [{sk.groupId}]
+                        </span>
+                        <span className="max-w-[160px] truncate">{sk.name}</span>
+                        {onSelectSkill && activeSkillId === sk.id && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectSkill(null)}
+                            aria-label={`Gỡ kỹ năng ${sk.name}`}
+                            className="ml-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          >
+                            <X className="h-2.5 w-2.5" strokeWidth={2} />
+                          </button>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Chưa kích hoạt kỹ năng chuyên biệt (đang dùng chế độ chuẩn).
+                  </p>
+                )}
+
+                {skillPickerOpen && onSelectSkill && (
+                  <div className="flex flex-wrap gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1.5">
+                    {SKILL_CATALOG.map((sk) => (
+                      <button
+                        key={sk.id}
+                        type="button"
+                        data-testid={`mission-quick-skill-${sk.id}`}
+                        onClick={() => {
+                          onSelectSkill(sk.id);
+                          setSkillPickerOpen(false);
+                        }}
+                        className="rounded px-1.5 py-0.5 text-left text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <span className="font-mono font-semibold text-[var(--accent-rust)]">
+                          [{sk.groupId}]
+                        </span>{' '}
+                        {sk.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 4. Artifact States */}
+              <div data-testid="mission-agg-artifacts" className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Code2 className="h-3 w-3" strokeWidth={1.75} />
+                    Trạng thái Artifact ({aggregation.artifactStates.length})
+                  </span>
+                </div>
+
+                {aggregation.artifactStates.length === 0 ? (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Chưa có Artifact nào được tạo trong mục tiêu này.
+                  </p>
+                ) : (
+                  <div className="space-y-1">
+                    {aggregation.artifactStates.map((art) => (
+                      <button
+                        key={art.id}
+                        type="button"
+                        data-testid={`mission-artifact-${art.id}`}
+                        onClick={() => onOpenLinkedArtifact?.(art.id)}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <Code2 className="h-3 w-3 shrink-0 text-[var(--accent-rust)]" strokeWidth={1.75} />
+                            <span className="truncate text-[11px] font-medium text-[var(--text-primary)]">
+                              {art.title}
+                            </span>
+                            <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                              v{art.currentVersion}
+                            </span>
+                          </div>
+                          {art.reworkNote && (
+                            <p className="mt-0.5 truncate text-[10px] text-[var(--accent-rust)]">
+                              Làm lại: {art.reworkNote}
+                            </p>
+                          )}
+                        </div>
+                        <span
+                          className={`shrink-0 whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${ARTIFACT_STATE_STYLE[art.state]}`}
+                        >
+                          {art.stateLabel}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: PROGRESS & HUMAN GOVERNANCE */}
           {activeTab === 'progress' && (
-            <div className="max-h-60 space-y-2.5 overflow-y-auto px-3 py-2.5 text-xs">
+            <div className="max-h-64 space-y-2.5 overflow-y-auto px-3 py-2.5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--text-muted)]">
                 <span>
                   Chủ quyền: <span className="font-mono text-[var(--text-secondary)]">DONE ≠ VERIFIED ≠ ACCEPTED</span>
@@ -389,119 +756,60 @@ export const MissionExecutionPanel: React.FC<MissionExecutionPanelProps> = ({
             </div>
           )}
 
-          {/* TAB 2: LINKED ASSETS & REAL EXECUTION RECEIPTS */}
-          {activeTab === 'assets' && (
+          {/* TAB 3: UNIFIED REAL EXECUTION LOGS */}
+          {activeTab === 'logs' && (
             <div
-              data-testid="mission-assets-tab"
-              className="max-h-60 space-y-2.5 overflow-y-auto px-3 py-2.5 text-xs"
+              data-testid="mission-logs-tab"
+              className="max-h-64 space-y-2 overflow-y-auto px-3 py-2.5 text-xs"
             >
-              {/* Linked Pages */}
-              <div className="space-y-1">
-                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  <FileText className="h-3 w-3" strokeWidth={1.75} />
-                  <span>Trang tài liệu liên kết ({linkedPages.length})</span>
-                </div>
-                {linkedPages.length === 0 ? (
-                  <p className="text-[11px] text-[var(--text-muted)]">Chưa liên kết trang tài liệu nào.</p>
-                ) : (
-                  <div className="flex flex-wrap gap-1.5">
-                    {linkedPages.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => onOpenLinkedPage?.(p.id)}
-                        className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                      >
-                        <FileText className="h-3 w-3 text-[var(--accent-primary)]" strokeWidth={1.75} />
-                        <span className="max-w-[180px] truncate">{p.title || 'Trang chưa đặt tên'}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
+              <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                <span className="inline-flex items-center gap-1 font-medium text-[var(--text-secondary)]">
+                  <Activity className="h-3 w-3 text-[var(--accent-primary)]" strokeWidth={1.75} />
+                  Nhật ký thực thi thực tế (Biên nhận · Công cụ · Kiểm toán · Pipeline)
+                </span>
+                <span className="font-mono tabular-nums">{aggregation.executionLogs.length} mục</span>
               </div>
 
-              {/* Linked Artifacts */}
-              <div className="space-y-1">
-                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  <Code2 className="h-3 w-3" strokeWidth={1.75} />
-                  <span>Artifact liên kết ({linkedArtifacts.length})</span>
-                </div>
-                {linkedArtifacts.length === 0 ? (
-                  <p className="text-[11px] text-[var(--text-muted)]">Chưa có Artifact nào được tạo trong nhiệm vụ này.</p>
-                ) : (
-                  <div className="flex flex-wrap gap-1.5">
-                    {linkedArtifacts.map((art) => (
-                      <button
-                        key={art.id}
-                        type="button"
-                        onClick={() => onOpenLinkedArtifact?.(art.id)}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                      >
-                        <Code2 className="h-3 w-3 text-[var(--accent-rust)]" strokeWidth={1.75} />
-                        <span className="max-w-[160px] truncate">{art.title}</span>
-                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                          v{art.currentVersion}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Sources used */}
-              {(mission.linkedSourceNames?.length ?? 0) > 0 && (
-                <div className="space-y-1">
-                  <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                    <BookOpen className="h-3 w-3" strokeWidth={1.75} />
-                    <span>Nguồn đã sử dụng ({mission.linkedSourceNames?.length})</span>
-                  </div>
-                  <p className="text-[11px] text-[var(--text-secondary)]">
-                    {mission.linkedSourceNames?.join(', ')}
-                  </p>
-                </div>
-              )}
-
-              {/* Execution Receipts */}
-              <div className="space-y-1">
-                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  <Layers className="h-3 w-3" strokeWidth={1.75} />
-                  <span>Biên nhận thực thi thật ({receipts.length})</span>
-                </div>
-                {receipts.length === 0 ? (
-                  <p className="text-[11px] text-[var(--text-muted)]">
-                    Chưa có biên nhận gọi công cụ hoặc thực thi nào trong nhiệm vụ này.
-                  </p>
-                ) : (
-                  <div className="space-y-1">
-                    {receipts.slice(0, 8).map((r) => (
-                      <div
-                        key={r.id}
-                        className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11px]"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono font-medium text-[var(--text-primary)]">
-                            {r.action}
+              {aggregation.executionLogs.length === 0 ? (
+                <p className="rounded-lg border border-dashed border-[var(--border-hairline)] px-3 py-2.5 text-[11px] text-[var(--text-muted)]">
+                  Chưa ghi nhận lượt chạy công cụ, kiểm toán hoặc pipeline nào cho mục tiêu này.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {aggregation.executionLogs.map((log) => (
+                    <div
+                      key={log.id}
+                      data-testid="mission-execution-log-item"
+                      className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-[var(--text-secondary)]">
+                            {log.originLabel}
                           </span>
-                          <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
-                            {r.status.toUpperCase()} · {formatViTime(r.timestamp)}
+                          <span className="truncate font-mono font-medium text-[var(--text-primary)]">
+                            {log.action}
                           </span>
                         </div>
-                        <p className="mt-0.5 text-[10px] text-[var(--text-secondary)]">
-                          {r.executor}: {r.summary}
-                        </p>
+                        <span className="shrink-0 whitespace-nowrap font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                          {log.status} · {formatViTime(log.timestamp)}
+                        </span>
                       </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+                      <p className="mt-0.5 text-[10px] text-[var(--text-secondary)]">
+                        {log.executor}: {log.summary}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
-          {/* TAB 3: CAPABILITY LEARNING LOOP */}
+          {/* TAB 4: CAPABILITY LEARNING LOOP */}
           {activeTab === 'learning' && (
             <div
               data-testid="mission-learning-tab"
-              className="max-h-60 space-y-2.5 overflow-y-auto px-3 py-2.5 text-xs"
+              className="max-h-64 space-y-2.5 overflow-y-auto px-3 py-2.5 text-xs"
             >
               <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
                 Đúc kết quy trình đã có bằng chứng thực thi thành lệnh tắt tái sử dụng (<span className="font-mono">/command</span>). Hệ thống luôn đối chiếu danh mục kỹ năng & lệnh sẵn có trước và chỉ lưu ở trạng thái <span className="font-mono font-semibold text-[var(--accent-rust)]">CANDIDATE</span>.

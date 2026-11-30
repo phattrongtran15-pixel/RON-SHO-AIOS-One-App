@@ -1,6 +1,8 @@
 import type {
   AiExperienceMode,
   AppSettings,
+  ArtifactItem,
+  Attachment,
   AuditLog,
   CapabilityCandidate,
   ContextBlock,
@@ -9,6 +11,7 @@ import type {
   MissionRecord,
   MissionStageRecord,
   PipelineRun,
+  Session,
   SkillGroupId,
   SlashCommand,
   SourceDoc,
@@ -1266,13 +1269,28 @@ export function computeLineDiff(beforeText: string, afterText: string): LineDiff
 /* 9. v0.3.1 Context Provenance & Budget Inspector                            */
 /* -------------------------------------------------------------------------- */
 
+export type ProvenanceConfidenceLevel = 'high' | 'medium' | 'low';
+
 export interface ContextProvenanceEntry {
   id: string;
   label: string;
-  sourceKind: 'active_page' | 'notebook_source' | 'knowledge_block' | 'web_search' | 'active_skill' | 'mission_checkpoint';
+  sourceKind:
+    | 'active_page'
+    | 'notebook_source'
+    | 'knowledge_block'
+    | 'web_search'
+    | 'active_skill'
+    | 'mission_checkpoint'
+    | 'attachment';
   sourceOrigin: string;
   permissionScope: string;
   updatedAt?: number | null;
+  lastSyncAt: number | null;
+  lastSyncLabel: string;
+  confidenceLevel: ProvenanceConfidenceLevel;
+  confidenceScore: number;
+  confidenceLabel: string;
+  confidenceReason: string;
   totalChars: number;
   includedChars: number;
   truncated: boolean;
@@ -1283,6 +1301,43 @@ export interface ContextProvenanceSummary {
   entries: ContextProvenanceEntry[];
   totalIncludedChars: number;
   anyTruncated: boolean;
+  overallConfidenceLevel: ProvenanceConfidenceLevel;
+  overallConfidenceScore: number;
+  overallConfidenceLabel: string;
+  highCount: number;
+  mediumCount: number;
+  lowCount: number;
+}
+
+function classifyConfidence(score: number): {
+  level: ProvenanceConfidenceLevel;
+  label: string;
+} {
+  if (score >= 85) return { level: 'high', label: 'Cao' };
+  if (score >= 65) return { level: 'medium', label: 'Trung bình' };
+  return { level: 'low', label: 'Thấp' };
+}
+
+function formatClockHHmm(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function formatProvenanceSyncLabel(ts: number | null | undefined, now: number): string {
+  if (!ts || !Number.isFinite(ts)) return 'Theo phiên hiện tại';
+  const diffMs = Math.max(0, now - ts);
+  const clock = formatClockHHmm(ts);
+  if (diffMs < 60_000) return `Vừa đồng bộ (${clock})`;
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 60) return `${mins} phút trước (${clock})`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours} giờ trước (${clock})`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days} ngày trước`;
+  const months = Math.floor(days / 30);
+  return `${months} tháng trước`;
 }
 
 export function computeContextProvenance(params: {
@@ -1294,13 +1349,37 @@ export function computeContextProvenance(params: {
   webSearchEnabled: boolean;
   activeSkillId?: string | null;
   mission?: MissionRecord | null;
+  attachments?: Attachment[];
+  now?: number;
 }): ContextProvenanceSummary {
+  const now = params.now ?? Date.now();
   const entries: ContextProvenanceEntry[] = [];
+  const STALE_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
   if (params.activePage && params.includeActivePage && !params.strictSourcesOnly) {
     const total = params.activePage.content.length;
     const included = Math.min(total, 20000);
     const truncated = total > 20000;
+    const omittedRatio = total > 0 ? (total - included) / total : 0;
+    const isStale = now - params.activePage.updatedAt > STALE_DAYS_MS;
+    let score = 96;
+    const reasons: string[] = [];
+    if (truncated) {
+      score -= omittedRatio > 0.7 ? 34 : 18;
+      reasons.push(
+        omittedRatio > 0.7
+          ? 'Bị cắt lọc sâu (>70%) theo ngân sách ngữ cảnh'
+          : 'Đang dùng trích đoạn liên quan thay vì toàn văn',
+      );
+    } else {
+      reasons.push('Đọc trực tiếp toàn văn tài liệu đang mở');
+    }
+    if (isStale) {
+      score -= 16;
+      reasons.push('Tài liệu đã quá 30 ngày chưa cập nhật');
+    }
+    score = Math.max(30, Math.min(100, score));
+    const conf = classifyConfidence(score);
     entries.push({
       id: `page:${params.activePage.id}`,
       label: params.activePage.title || 'Trang đang mở',
@@ -1308,10 +1387,18 @@ export function computeContextProvenance(params: {
       sourceOrigin: 'Document Canvas (IndexedDB)',
       permissionScope: 'Đọc ngữ cảnh + sửa trang cục bộ (Undo 5s)',
       updatedAt: params.activePage.updatedAt,
+      lastSyncAt: params.activePage.updatedAt,
+      lastSyncLabel: formatProvenanceSyncLabel(params.activePage.updatedAt, now),
+      confidenceLevel: conf.level,
+      confidenceScore: score,
+      confidenceLabel: conf.label,
+      confidenceReason: reasons.join(' · '),
       totalChars: total,
       includedChars: included,
       truncated,
-      budgetNote: truncated ? `Trích đoạn liên quan (${included.toLocaleString('vi-VN')}/${total.toLocaleString('vi-VN')} ký tự)` : 'Đầy đủ',
+      budgetNote: truncated
+        ? `Trích đoạn liên quan (${included.toLocaleString('vi-VN')}/${total.toLocaleString('vi-VN')} ký tự)`
+        : 'Đầy đủ',
     });
   }
 
@@ -1319,22 +1406,53 @@ export function computeContextProvenance(params: {
     const total = src.content.length;
     const included = Math.min(total, 24000);
     const truncated = total > 24000;
+    const omittedRatio = total > 0 ? (total - included) / total : 0;
+    const isStale = now - src.createdAt > STALE_DAYS_MS;
+    let score = params.strictSourcesOnly ? 96 : 92;
+    const reasons: string[] = [
+      params.strictSourcesOnly
+        ? 'Nguồn đối chiếu nguyên bản (chế độ nghiêm ngặt)'
+        : 'Tài liệu nguồn nguyên bản trong Notebook',
+    ];
+    if (truncated) {
+      score -= omittedRatio > 0.7 ? 34 : 18;
+      reasons.push('Cắt lọc trích đoạn theo ngân sách');
+    }
+    if (isStale) {
+      score -= 14;
+      reasons.push('Nguồn nạp quá 30 ngày');
+    }
+    score = Math.max(30, Math.min(100, score));
+    const conf = classifyConfidence(score);
     entries.push({
       id: `src:${src.id}`,
       label: src.name,
       sourceKind: 'notebook_source',
       sourceOrigin: `Notebook (${src.fileType.toUpperCase()})`,
-      permissionScope: params.strictSourcesOnly ? 'Chỉ bám nguồn (Strict Read-only)' : 'Tham chiếu chỉ đọc',
+      permissionScope: params.strictSourcesOnly
+        ? 'Chỉ bám nguồn (Strict Read-only)'
+        : 'Tham chiếu chỉ đọc',
       updatedAt: src.createdAt,
+      lastSyncAt: src.createdAt,
+      lastSyncLabel: formatProvenanceSyncLabel(src.createdAt, now),
+      confidenceLevel: conf.level,
+      confidenceScore: score,
+      confidenceLabel: conf.label,
+      confidenceReason: reasons.join(' · '),
       totalChars: total,
       includedChars: included,
       truncated,
-      budgetNote: truncated ? `Trích đoạn liên quan (${included.toLocaleString('vi-VN')}/${total.toLocaleString('vi-VN')} ký tự)` : 'Đầy đủ',
+      budgetNote: truncated
+        ? `Trích đoạn liên quan (${included.toLocaleString('vi-VN')}/${total.toLocaleString('vi-VN')} ký tự)`
+        : 'Đầy đủ',
     });
   }
 
   for (const ctx of params.activeContexts) {
     const total = ctx.content.length;
+    const isStale = now - ctx.createdAt > STALE_DAYS_MS;
+    const score = isStale ? 60 : 78;
+    const conf = classifyConfidence(score);
     entries.push({
       id: `ctx:${ctx.id}`,
       label: ctx.title,
@@ -1342,6 +1460,14 @@ export function computeContextProvenance(params: {
       sourceOrigin: 'Tri thức nền cá nhân',
       permissionScope: 'Tham khảo thụ động (không có quyền thực thi)',
       updatedAt: ctx.createdAt,
+      lastSyncAt: ctx.createdAt,
+      lastSyncLabel: formatProvenanceSyncLabel(ctx.createdAt, now),
+      confidenceLevel: conf.level,
+      confidenceScore: score,
+      confidenceLabel: conf.label,
+      confidenceReason: isStale
+        ? 'Bộ nhớ thụ động quá 30 ngày — cần đối chiếu độ mới'
+        : 'Bộ nhớ tham khảo thụ động — không thay thế dữ liệu xác thực',
       totalChars: total,
       includedChars: total,
       truncated: false,
@@ -1350,6 +1476,8 @@ export function computeContextProvenance(params: {
   }
 
   if (params.webSearchEnabled) {
+    const score = 72;
+    const conf = classifyConfidence(score);
     entries.push({
       id: 'web:search',
       label: 'Google Search Grounding',
@@ -1357,6 +1485,12 @@ export function computeContextProvenance(params: {
       sourceOrigin: 'Tìm kiếm trực tuyến (Gemini Cloud)',
       permissionScope: 'Chỉ đọc nguồn công khai theo phiên',
       updatedAt: null,
+      lastSyncAt: now,
+      lastSyncLabel: 'Trực tuyến theo phiên',
+      confidenceLevel: conf.level,
+      confidenceScore: score,
+      confidenceLabel: conf.label,
+      confidenceReason: 'Nguồn công khai ngoài hệ thống — nên kiểm tra URL trích dẫn',
       totalChars: 0,
       includedChars: 0,
       truncated: false,
@@ -1367,6 +1501,8 @@ export function computeContextProvenance(params: {
   if (params.activeSkillId) {
     const skill = SKILL_CATALOG.find((s) => s.id === params.activeSkillId);
     if (skill) {
+      const score = 95;
+      const conf = classifyConfidence(score);
       entries.push({
         id: `skill:${skill.id}`,
         label: `[${skill.groupId}] ${skill.name}`,
@@ -1374,6 +1510,12 @@ export function computeContextProvenance(params: {
         sourceOrigin: 'Thư viện Kỹ năng RON-SHO',
         permissionScope: skill.permissions,
         updatedAt: null,
+        lastSyncAt: now,
+        lastSyncLabel: `Chuẩn v${skill.version}`,
+        confidenceLevel: conf.level,
+        confidenceScore: score,
+        confidenceLabel: conf.label,
+        confidenceReason: 'Chỉ thị kỹ năng chuẩn hóa trong danh mục hệ thống',
         totalChars: skill.promptDirective.length,
         includedChars: skill.promptDirective.length,
         truncated: false,
@@ -1383,24 +1525,310 @@ export function computeContextProvenance(params: {
   }
 
   if (params.mission) {
+    const m = params.mission;
+    const score =
+      m.acceptedByHuman || m.state === 'VERIFIED'
+        ? 92
+        : m.state === 'DONE' || m.state === 'IN_PROCESS'
+          ? 76
+          : 55;
+    const conf = classifyConfidence(score);
+    const reason = m.acceptedByHuman
+      ? 'Nhiệm vụ đã được con người chấp nhận (ACCEPTED)'
+      : m.state === 'VERIFIED'
+        ? 'Đã có bằng chứng kiểm chứng (VERIFIED)'
+        : m.state === 'DONE' || m.state === 'IN_PROCESS'
+          ? 'Đang thực thi/hoàn tất nhưng chưa kiểm chứng độc lập'
+          : `Trạng thái ${m.state} — chưa có bằng chứng kiểm chứng`;
     entries.push({
-      id: `mission:${params.mission.workId}`,
-      label: `${params.mission.workId} · ${params.mission.title}`,
+      id: `mission:${m.workId}`,
+      label: `${m.workId} · ${m.title}`,
       sourceKind: 'mission_checkpoint',
-      sourceOrigin: 'Mission Outcome Hub (Local)',
+      sourceOrigin: 'Mission Execution Panel (Local)',
       permissionScope: 'Theo dõi trạng thái & bàn giao',
-      updatedAt: params.mission.updatedAt,
+      updatedAt: m.updatedAt,
+      lastSyncAt: m.updatedAt,
+      lastSyncLabel: formatProvenanceSyncLabel(m.updatedAt, now),
+      confidenceLevel: conf.level,
+      confidenceScore: score,
+      confidenceLabel: conf.label,
+      confidenceReason: reason,
       totalChars: 0,
       includedChars: 0,
       truncated: false,
-      budgetNote: `Trạng thái ${params.mission.state}`,
+      budgetNote: `Trạng thái ${m.state}`,
     });
   }
+
+  for (const att of params.attachments ?? []) {
+    const total = att.textContent?.length ?? 0;
+    const score = 82;
+    const conf = classifyConfidence(score);
+    entries.push({
+      id: `att:${att.id}`,
+      label: att.name,
+      sourceKind: 'attachment',
+      sourceOrigin: `Tệp đính kèm (${att.mimeType || 'file'})`,
+      permissionScope: 'Gửi kèm tin nhắn hiện tại (tạm thời)',
+      updatedAt: now,
+      lastSyncAt: now,
+      lastSyncLabel: `Vừa đính kèm (${formatClockHHmm(now)})`,
+      confidenceLevel: conf.level,
+      confidenceScore: score,
+      confidenceLabel: conf.label,
+      confidenceReason: 'Tệp tạm trong khung soạn thảo — chưa lưu cố định vào Notebook',
+      totalChars: total,
+      includedChars: total,
+      truncated: false,
+      budgetNote: `${Math.max(1, Math.round(att.size / 1024))} KB`,
+    });
+  }
+
+  const highCount = entries.filter((e) => e.confidenceLevel === 'high').length;
+  const mediumCount = entries.filter((e) => e.confidenceLevel === 'medium').length;
+  const lowCount = entries.filter((e) => e.confidenceLevel === 'low').length;
+  const overallConfidenceScore =
+    entries.length > 0
+      ? Math.round(entries.reduce((sum, e) => sum + e.confidenceScore, 0) / entries.length)
+      : 0;
+  const overall =
+    entries.length > 0
+      ? classifyConfidence(overallConfidenceScore)
+      : { level: 'low' as ProvenanceConfidenceLevel, label: 'Chưa có nguồn' };
 
   return {
     entries,
     totalIncludedChars: entries.reduce((sum, e) => sum + e.includedChars, 0),
     anyTruncated: entries.some((e) => e.truncated),
+    overallConfidenceLevel: overall.level,
+    overallConfidenceScore,
+    overallConfidenceLabel: overall.label,
+    highCount,
+    mediumCount,
+    lowCount,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 9B. Mission Execution Panel Workspace Aggregator                           */
+/* -------------------------------------------------------------------------- */
+
+export interface AggregatedExecutionLog {
+  id: string;
+  origin: 'mission_receipt' | 'tool_step' | 'audit_log' | 'pipeline_run';
+  originLabel: string;
+  action: string;
+  executor: string;
+  status: string;
+  summary: string;
+  timestamp: number;
+}
+
+export interface AggregatedArtifactState {
+  id: string;
+  title: string;
+  kind: ArtifactItem['kind'];
+  language: string;
+  currentVersion: number;
+  versionCount: number;
+  state: 'ACCEPTED' | 'VERIFIED' | 'REWORK' | 'DRAFT';
+  stateLabel: string;
+  reworkNote?: string;
+  updatedAt: number;
+}
+
+export interface MissionWorkspaceAggregation {
+  chatSummary: {
+    sessionId: string | null;
+    title: string;
+    messageCount: number;
+    userCount: number;
+    assistantCount: number;
+    model: string;
+    lastMessageSnippet: string;
+    lastUpdatedAt: number | null;
+  };
+  linkedDocuments: WorkspacePage[];
+  suggestedDocuments: WorkspacePage[];
+  selectedSkills: SkillDefinition[];
+  executionLogs: AggregatedExecutionLog[];
+  artifactStates: AggregatedArtifactState[];
+}
+
+export function aggregateMissionWorkspace(params: {
+  mission: MissionRecord;
+  activeSession?: Session | null;
+  activePage?: WorkspacePage | null;
+  pages: WorkspacePage[];
+  artifacts: ArtifactItem[];
+  activeSkillId?: string | null;
+  auditLogs?: AuditLog[];
+  pipelineRuns?: PipelineRun[];
+}): MissionWorkspaceAggregation {
+  const {
+    mission,
+    activeSession = null,
+    activePage = null,
+    pages,
+    artifacts,
+    activeSkillId = null,
+    auditLogs = [],
+    pipelineRuns = [],
+  } = params;
+
+  // 1. Active Chat Summary
+  const msgs = activeSession?.messages ?? [];
+  const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+  const rawSnippet = (lastMsg?.content ?? '').replace(/\s+/g, ' ').trim();
+  const chatSummary = {
+    sessionId: activeSession?.id ?? null,
+    title: activeSession?.title || mission.title || 'Hội thoại Co-Pilot',
+    messageCount: msgs.length,
+    userCount: msgs.filter((m) => m.role === 'user').length,
+    assistantCount: msgs.filter((m) => m.role === 'assistant').length,
+    model: activeSession?.model || 'auto',
+    lastMessageSnippet:
+      rawSnippet.length > 120 ? `${rawSnippet.slice(0, 120)}…` : rawSnippet,
+    lastUpdatedAt: activeSession?.updatedAt ?? null,
+  };
+
+  // 2. Relevant Documents (linked + suggested from same project or keyword overlap)
+  const linkedIds = new Set<string>(mission.linkedPageIds ?? []);
+  const linkedDocuments = Array.from(linkedIds)
+    .map((id) => pages.find((p) => p.id === id))
+    .filter((p): p is WorkspacePage => Boolean(p));
+
+  const goalTokens = normalizeViText(mission.title || '')
+    .split(/\s+/)
+    .filter((t) => t.length >= 3);
+
+  const suggestedDocuments = pages
+    .filter((p) => !linkedIds.has(p.id))
+    .map((p) => {
+      let score = 0;
+      if (activePage && p.id === activePage.id) score += 100;
+      if (activeSession?.projectId && p.projectId === activeSession.projectId) score += 20;
+      if (p.highPriority) score += 10;
+      const haystack = normalizeViText(`${p.title} ${(p.tags ?? []).join(' ')}`);
+      for (const tok of goalTokens) {
+        if (haystack.includes(tok)) score += 15;
+      }
+      return { page: p, score };
+    })
+    .sort((a, b) => b.score - a.score || b.page.updatedAt - a.page.updatedAt)
+    .slice(0, 4)
+    .map((x) => x.page);
+
+  // 3. Selected Skills
+  const skillIdSet = new Set<string>([
+    ...mission.selectedSkillIds,
+    ...(activeSkillId ? [activeSkillId] : []),
+  ]);
+  const selectedSkills = Array.from(skillIdSet)
+    .map((id) => SKILL_CATALOG.find((s) => s.id === id))
+    .filter((s): s is SkillDefinition => Boolean(s));
+
+  // 4. Unified Real Execution Logs (Receipts + Session Tool Steps + Audit Logs + Pipeline Runs)
+  const logs: AggregatedExecutionLog[] = [];
+
+  for (const r of mission.executionReceipts ?? []) {
+    logs.push({
+      id: `rcpt:${r.id}`,
+      origin: 'mission_receipt',
+      originLabel: 'Biên nhận',
+      action: r.action,
+      executor: r.executor,
+      status: r.status.toUpperCase(),
+      summary: r.summary,
+      timestamp: r.timestamp,
+    });
+  }
+
+  for (const msg of msgs) {
+    for (const step of msg.toolSteps ?? []) {
+      logs.push({
+        id: `tool:${msg.id}:${step.id}`,
+        origin: 'tool_step',
+        originLabel: 'Công cụ',
+        action: step.label || step.name,
+        executor: step.target || step.name,
+        status: step.status.toUpperCase(),
+        summary: step.resultSummary || `Gọi công cụ ${step.name}`,
+        timestamp: step.timestamp,
+      });
+    }
+  }
+
+  for (const al of auditLogs.slice(0, 12)) {
+    logs.push({
+      id: `audit:${al.id}`,
+      origin: 'audit_log',
+      originLabel: 'Kiểm toán',
+      action: al.action,
+      executor: al.target,
+      status: al.decision.toUpperCase(),
+      summary: al.detail,
+      timestamp: al.timestamp,
+    });
+  }
+
+  for (const pr of pipelineRuns.slice(0, 8)) {
+    logs.push({
+      id: `pipe:${pr.id}`,
+      origin: 'pipeline_run',
+      originLabel: 'Pipeline',
+      action: pr.pipelineName,
+      executor: `${pr.outputs.length} bước`,
+      status: pr.status.toUpperCase(),
+      summary: pr.input.slice(0, 100),
+      timestamp: pr.createdAt,
+    });
+  }
+
+  logs.sort((a, b) => b.timestamp - a.timestamp);
+  const executionLogs = logs.slice(0, 25);
+
+  // 5. Artifact States (linked to mission OR created in active session)
+  const linkedArtIds = new Set<string>(mission.linkedArtifactIds ?? []);
+  const relevantArtifacts = artifacts.filter(
+    (a) => linkedArtIds.has(a.id) || (activeSession && a.sessionId === activeSession.id),
+  );
+  const artifactStates: AggregatedArtifactState[] = relevantArtifacts
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .map((a) => {
+      let state: AggregatedArtifactState['state'] = 'DRAFT';
+      let stateLabel = 'Bản nháp';
+      if (a.acceptedByHuman) {
+        state = 'ACCEPTED';
+        stateLabel = 'Đã chấp nhận';
+      } else if (a.reworkRequestedNote) {
+        state = 'REWORK';
+        stateLabel = 'Cần làm lại';
+      } else if (a.verificationState === 'VERIFIED') {
+        state = 'VERIFIED';
+        stateLabel = 'Đã xác minh';
+      }
+      return {
+        id: a.id,
+        title: a.title,
+        kind: a.kind,
+        language: a.language,
+        currentVersion: a.currentVersion,
+        versionCount: a.versions.length,
+        state,
+        stateLabel,
+        reworkNote: a.reworkRequestedNote,
+        updatedAt: a.updatedAt,
+      };
+    });
+
+  return {
+    chatSummary,
+    linkedDocuments,
+    suggestedDocuments,
+    selectedSkills,
+    executionLogs,
+    artifactStates,
   };
 }
 
@@ -1555,4 +1983,62 @@ export function proposeCapabilityCandidate(params: {
     },
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/* 11. Fork AI Chat Thread While Preserving Context                           */
+/* -------------------------------------------------------------------------- */
+
+export function forkSessionFromMessage(params: {
+  sourceSession: Session;
+  messageId: string;
+  newSessionId: string;
+  idFactory?: (index: number) => string;
+  now?: number;
+}): Session | null {
+  const { sourceSession, messageId, newSessionId, idFactory } = params;
+  const targetIdx = sourceSession.messages.findIndex((m) => m.id === messageId);
+  if (targetIdx < 0) return null;
+
+  const now = params.now ?? Date.now();
+  const baseTitle = (sourceSession.title || 'Hội thoại Co-Pilot')
+    .replace(/^Nhánh\s*·\s*/i, '')
+    .trim();
+  const rawTitle = `Nhánh · ${baseTitle || 'Hội thoại Co-Pilot'}`;
+  const title = rawTitle.length > 64 ? `${rawTitle.slice(0, 63).trimEnd()}…` : rawTitle;
+
+  const clonedMessages = sourceSession.messages.slice(0, targetIdx + 1).map((msg, idx) => ({
+    ...msg,
+    id: idFactory ? idFactory(idx) : `${newSessionId}_m${idx}`,
+    attachments: msg.attachments ? msg.attachments.map((a) => ({ ...a })) : undefined,
+    groundingSources: msg.groundingSources
+      ? msg.groundingSources.map((g) => ({ ...g }))
+      : undefined,
+    groundingQueries: msg.groundingQueries ? [...msg.groundingQueries] : undefined,
+    followUps: msg.followUps ? [...msg.followUps] : undefined,
+    toolSteps: msg.toolSteps
+      ? msg.toolSteps.map((s) => ({ ...s, params: { ...s.params } }))
+      : undefined,
+    artifactIds: msg.artifactIds ? [...msg.artifactIds] : undefined,
+  }));
+
+  return {
+    id: newSessionId,
+    title,
+    projectId: sourceSession.projectId,
+    pinned: false,
+    messages: clonedMessages,
+    draft: '',
+    model: sourceSession.model,
+    roleId: sourceSession.roleId,
+    webSearchEnabled: sourceSession.webSearchEnabled,
+    strictSourcesOnly: sourceSession.strictSourcesOnly,
+    activeContextIds: [...sourceSession.activeContextIds],
+    experienceMode: sourceSession.experienceMode,
+    activeSkillId: sourceSession.activeSkillId ?? null,
+    includeActivePageContext: sourceSession.includeActivePageContext,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 
