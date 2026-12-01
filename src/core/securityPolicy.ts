@@ -198,6 +198,28 @@ export function validateProxyDestination(
 }
 
 /**
+ * Resolves and validates a 3xx redirect Location header against the same proxy policy.
+ * Ensures an allowed public webhook can never redirect to localhost, private networks,
+ * or cloud metadata endpoints.
+ */
+export function validateProxyRedirectHop(
+  currentUrl: string,
+  locationHeader: string,
+  options: ProxyValidationOptions,
+): ProxyValidationResult {
+  if (!locationHeader || !locationHeader.trim()) {
+    return { ok: false, reason: 'Thiếu địa chỉ chuyển hướng (Location).' };
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(locationHeader.trim(), currentUrl);
+  } catch {
+    return { ok: false, reason: 'Địa chỉ chuyển hướng không hợp lệ.' };
+  }
+  return validateProxyDestination(resolved.toString(), options);
+}
+
+/**
  * Resolves an AI-proposed or user-supplied Bridge endpoint strictly against
  * the configured `bridgeBaseUrl`. Rejects absolute URLs, protocol-relative URLs,
  * and path-traversal attempts so Bridge tokens can never escape to another host.

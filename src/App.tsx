@@ -1,17 +1,24 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   AudioLines,
   Blocks,
+  Bot,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
+  FileSpreadsheet,
   FileText,
+  Flag,
   Folder,
   Globe,
+  GraduationCap,
   Inbox,
   LayoutGrid,
+  LogIn,
+  LogOut,
   Moon,
   PanelLeft,
   Pencil,
@@ -20,24 +27,35 @@ import {
   Plus,
   Search,
   Settings,
+  Share2,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   SquarePen,
   Star,
   Sun,
   Trash2,
+  Users,
   Wand2,
   WifiOff,
   Workflow,
   X,
 } from 'lucide-react';
 import { InputModal, ToastBar, type ToastMessage } from './components/Modal';
+import {
+  hasCompletedOnboarding,
+  OnboardingTour,
+} from './components/OnboardingTour';
 import { fetchServerAiStatus } from './core/aiGateway';
 import {
+  deleteAutomationFromCloud,
   deleteMediaAssetFromCloud,
   deletePageFromCloud,
+  deleteProjectFromCloud,
   fetchCloudWorkspace,
   saveMediaAssetToCloud,
+  subscribeCloudPages,
+  syncAutomationToCloud,
   syncPageToCloud,
   syncProjectToCloud,
   syncSessionToCloud,
@@ -62,8 +80,12 @@ import type {
   ChatWorkspaceView,
   DomainId,
   MediaAsset,
+  Pipeline,
+  Project,
   Session,
+  TriggerItem,
   WorkspacePage,
+  WorkspaceRole,
 } from './core/types';
 import {
   getPreviousValidPageId,
@@ -75,7 +97,11 @@ import { WorkspaceDomain } from './domains/ai-chat';
 import { SettingsModal } from './domains/ai-chat/SettingsModal';
 import { SitesDomain } from './domains/sites';
 import { SystemControlDomain } from './domains/system-control';
-import { auth, googleAuthProvider } from './lib/firebase';
+import {
+  auth,
+  googleWorkspaceSignIn,
+  workspaceSignOut,
+} from './lib/firebase';
 
 function parseDomainFromHash(): DomainId {
   const raw = window.location.hash.replace(/^#/, '').toLowerCase();
@@ -86,6 +112,23 @@ function parseDomainFromHash(): DomainId {
 
 const COMPACT_PAGES_PER_PROJECT = 3;
 const PINNED_ITEMS_STORAGE_KEY = 'ron_sho_sidebar_pins_v1';
+const WORKSPACE_ROLE_STORAGE_KEY = 'ron_sho_workspace_role_v1';
+
+const ROLE_LABELS: Record<WorkspaceRole, { label: string; short: string; desc: string }> = {
+  owner: { label: 'Chủ sở hữu (Owner)', short: 'Owner', desc: 'Toàn quyền dự án, tự động hóa & kiểm soát' },
+  manager: { label: 'Quản lý (Manager)', short: 'Manager', desc: 'Quản lý dự án, tài liệu & kỹ năng nhóm' },
+  member: { label: 'Thành viên (Member)', short: 'Member', desc: 'Soạn thảo tài liệu & làm việc cùng AI' },
+};
+
+function loadWorkspaceRole(): WorkspaceRole {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_ROLE_STORAGE_KEY);
+    if (raw === 'owner' || raw === 'manager' || raw === 'member') return raw;
+  } catch {
+    // ignore
+  }
+  return 'owner';
+}
 
 function loadPinnedItems(): PinnedSidebarItem[] {
   try {
@@ -102,20 +145,22 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [domain, setDomain] = useState<DomainId>(() => parseDomainFromHash());
   const [workspaceView, setWorkspaceView] = useState<ChatWorkspaceView>('document');
+  const [systemInitialTab, setSystemInitialTab] = useState<'checkpoints' | 'uat' | 'runtime'>('checkpoints');
+  const [workspaceRole, setWorkspaceRole] = useState<WorkspaceRole>(() => loadWorkspaceRole());
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [focusMode, setFocusMode] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [inboxOpen, setInboxOpen] = useState(false);
 
-  // 3 Top-Level Nested System Blocks — ALL collapsed on startup for ultra-clean initial view
+  // Expanded Workspace & System Control by default so projects, agents & checkpoints are immediately reachable
   const [openGroups, setOpenGroups] = useState<{
     workspace: boolean;
     system: boolean;
     site: boolean;
   }>({
-    workspace: false,
-    system: false,
+    workspace: true,
+    system: true,
     site: false,
   });
 
@@ -138,6 +183,8 @@ export default function App() {
     nonce: number;
   } | null>(null);
   const [liveTriggerNonce, setLiveTriggerNonce] = useState(0);
+  const [openTeachNonce, setOpenTeachNonce] = useState(0);
+  const [openWorkforceNonce, setOpenWorkforceNonce] = useState(0);
   const [pendingPromptRequest, setPendingPromptRequest] = useState<{
     prompt: string;
     nonce: number;
@@ -164,6 +211,16 @@ export default function App() {
   // Custom modal states (zero window.prompt / alert)
   const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
   const [renamingPage, setRenamingPage] = useState<WorkspacePage | null>(null);
+  const [renamingProject, setRenamingProject] = useState<Project | null>(null);
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.has('skipTour')) return false;
+    } catch {
+      // ignore URL search parse error
+    }
+    return !hasCompletedOnboarding();
+  });
 
   // Toast with 5-second Undo support
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -173,7 +230,7 @@ export default function App() {
 
   const isOnline = useOnlineStatus();
 
-  // Persist universal Pins immediately
+  // Persist universal Pins & Workspace Team Role immediately
   useEffect(() => {
     try {
       localStorage.setItem(PINNED_ITEMS_STORAGE_KEY, JSON.stringify(pinnedItems));
@@ -181,6 +238,20 @@ export default function App() {
       // ignore storage quota errors
     }
   }, [pinnedItems]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WORKSPACE_ROLE_STORAGE_KEY, workspaceRole);
+    } catch {
+      // ignore
+    }
+  }, [workspaceRole]);
+
+  const recheckServerAiStatus = async () => {
+    const st = await fetchServerAiStatus();
+    setServerGeminiConfigured(st.serverGeminiConfigured);
+    return st;
+  };
 
   // Boot Dexie & check server Gemini status (skips /api/ai/status on GitHub Pages static host)
   useEffect(() => {
@@ -217,74 +288,134 @@ export default function App() {
     };
   }, [inboxOpen, pinPickerOpen]);
 
-  // Subscribe to Firebase Google Auth and merge cloud workspace silently on sign-in
+  // Subscribe to Firebase Google Auth and merge Firestore workspace silently on sign-in
   useEffect(() => {
+    let unsubCloudPages: (() => void) | null = null;
+
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setAuthUser(user);
+      if (unsubCloudPages) {
+        unsubCloudPages();
+        unsubCloudPages = null;
+      }
       if (!user) return;
 
       void (async () => {
-        const snapshot = await fetchCloudWorkspace(user);
-        if (!snapshot) return;
+        try {
+          const snapshot = await fetchCloudWorkspace(user);
+          if (!snapshot) return;
 
-        for (const remoteProj of snapshot.projects) {
-          const local = await db.projects.get(remoteProj.id);
-          if (!local || remoteProj.updatedAt > local.updatedAt) {
-            await db.projects.put(remoteProj);
+          for (const remoteProj of snapshot.projects) {
+            const local = await db.projects.get(remoteProj.id);
+            if (!local || remoteProj.updatedAt > local.updatedAt) {
+              await db.projects.put(remoteProj);
+            }
           }
-        }
-        for (const remotePage of snapshot.pages) {
-          const local = await db.pages.get(remotePage.id);
-          if (!local || remotePage.updatedAt > local.updatedAt) {
-            await db.pages.put({
-              ...remotePage,
-              tags: remotePage.tags ?? local?.tags,
-              highPriority: remotePage.highPriority ?? local?.highPriority,
-            });
+          for (const remotePage of snapshot.pages) {
+            const local = await db.pages.get(remotePage.id);
+            if (!local || remotePage.updatedAt > local.updatedAt) {
+              await db.pages.put({
+                ...remotePage,
+                versions: local?.versions ?? remotePage.versions ?? [],
+                tags: remotePage.tags ?? local?.tags,
+                highPriority: remotePage.highPriority ?? local?.highPriority,
+              });
+            }
           }
-        }
-        for (const remoteSess of snapshot.sessions) {
-          const local = await db.sessions.get(remoteSess.id);
-          if (!local || remoteSess.updatedAt > local.updatedAt) {
-            await db.sessions.put(remoteSess);
+          for (const remoteSess of snapshot.sessions) {
+            const local = await db.sessions.get(remoteSess.id);
+            if (!local || remoteSess.updatedAt > local.updatedAt) {
+              await db.sessions.put(remoteSess);
+            }
           }
-        }
-        for (const remoteAsset of snapshot.mediaAssets) {
-          const local = await db.media_assets.get(remoteAsset.id);
-          if (!local) {
-            await db.media_assets.put(remoteAsset);
+          for (const remoteAsset of snapshot.mediaAssets) {
+            const local = await db.media_assets.get(remoteAsset.id);
+            if (!local) {
+              await db.media_assets.put(remoteAsset);
+            }
           }
-        }
+          const remotePipelines = snapshot.pipelines ?? [];
+          const remoteTriggers = snapshot.triggers ?? [];
+          for (const remotePipe of remotePipelines) {
+            const local = await db.pipelines.get(remotePipe.id);
+            if (!local || remotePipe.updatedAt > local.updatedAt) {
+              await db.pipelines.put(remotePipe);
+            }
+          }
+          for (const remoteTrig of remoteTriggers) {
+            const local = await db.triggers.get(remoteTrig.id);
+            if (!local) {
+              await db.triggers.put(remoteTrig);
+            }
+          }
 
-        const remoteProjIds = new Set(snapshot.projects.map((p) => p.id));
-        const remotePageIds = new Set(snapshot.pages.map((p) => p.id));
-        const remoteSessIds = new Set(snapshot.sessions.map((s) => s.id));
-        const remoteAssetIds = new Set(snapshot.mediaAssets.map((a) => a.id));
+          const remoteProjIds = new Set(snapshot.projects.map((p) => p.id));
+          const remotePageIds = new Set(snapshot.pages.map((p) => p.id));
+          const remoteSessIds = new Set(snapshot.sessions.map((s) => s.id));
+          const remoteAssetIds = new Set(snapshot.mediaAssets.map((a) => a.id));
+          const remotePipeIds = new Set(remotePipelines.map((p) => p.id));
+          const remoteTrigIds = new Set(remoteTriggers.map((t) => t.id));
 
-        const [localProjs, localPages, localSessions, localAssets] = await Promise.all([
-          db.projects.toArray(),
-          db.pages.toArray(),
-          db.sessions.toArray(),
-          db.media_assets.toArray(),
-        ]);
+          const [localProjs, localPages, localSessions, localAssets, localPipes, localTrigs] =
+            await Promise.all([
+              db.projects.toArray(),
+              db.pages.toArray(),
+              db.sessions.toArray(),
+              db.media_assets.toArray(),
+              db.pipelines.toArray(),
+              db.triggers.toArray(),
+            ]);
 
-        for (const p of localProjs) {
-          if (!remoteProjIds.has(p.id)) void syncProjectToCloud(user, p);
-        }
-        for (const pg of localPages) {
-          if (!remotePageIds.has(pg.id)) void syncPageToCloud(user, pg);
-        }
-        for (const s of localSessions) {
-          if (!remoteSessIds.has(s.id) && s.messages.length > 0) {
-            void syncSessionToCloud(user, s);
+          for (const p of localProjs) {
+            if (!remoteProjIds.has(p.id)) void syncProjectToCloud(user, p).catch(() => {});
           }
-        }
-        for (const a of localAssets) {
-          if (!remoteAssetIds.has(a.id)) void saveMediaAssetToCloud(user, a);
+          for (const pg of localPages) {
+            if (!remotePageIds.has(pg.id)) void syncPageToCloud(user, pg).catch(() => {});
+          }
+          for (const s of localSessions) {
+            if (!remoteSessIds.has(s.id) && s.messages.length > 0) {
+              void syncSessionToCloud(user, s).catch(() => {});
+            }
+          }
+          for (const a of localAssets) {
+            if (!remoteAssetIds.has(a.id)) void saveMediaAssetToCloud(user, a).catch(() => {});
+          }
+          for (const pipe of localPipes) {
+            if (!remotePipeIds.has(pipe.id)) {
+              void syncAutomationToCloud(user, 'pipeline', pipe).catch(() => {});
+            }
+          }
+          for (const trig of localTrigs) {
+            if (!remoteTrigIds.has(trig.id)) {
+              void syncAutomationToCloud(user, 'trigger', trig).catch(() => {});
+            }
+          }
+
+          // Attach live Firestore page listener only after auth & initial profile ensure
+          unsubCloudPages = subscribeCloudPages(user, (remotePages) => {
+            void (async () => {
+              for (const remotePage of remotePages) {
+                const local = await db.pages.get(remotePage.id);
+                if (!local || remotePage.updatedAt > local.updatedAt) {
+                  await db.pages.put({
+                    ...remotePage,
+                    versions: local?.versions ?? [],
+                    tags: remotePage.tags ?? local?.tags,
+                    highPriority: remotePage.highPriority ?? local?.highPriority,
+                  });
+                }
+              }
+            })();
+          });
+        } catch (err) {
+          console.error('Firestore initial sync error:', err);
         }
       })();
     });
-    return () => unsubscribe();
+    return () => {
+      unsubscribe();
+      if (unsubCloudPages) unsubCloudPages();
+    };
   }, []);
 
   // Live Dexie Queries
@@ -335,15 +466,15 @@ export default function App() {
     }
   }, [ready, sessions, activeSessionId]);
 
-  // Sync Dark / Light theme on <html> (Forest — Paper — Rust)
+  // Sync Dark / Light theme on <html> (Notion AI Minimalist Editorial Palette)
   useEffect(() => {
     const root = document.documentElement;
     if (settings.theme === 'dark') {
       root.classList.add('dark');
-      document.querySelector('meta[name="theme-color"]')?.setAttribute('content', '#111513');
+      document.querySelector('meta[name="theme-color"]')?.setAttribute('content', '#191919');
     } else {
       root.classList.remove('dark');
-      document.querySelector('meta[name="theme-color"]')?.setAttribute('content', '#f0ede5');
+      document.querySelector('meta[name="theme-color"]')?.setAttribute('content', '#f7f7f5');
     }
   }, [settings.theme]);
 
@@ -405,8 +536,8 @@ export default function App() {
 
   const handleSignInGoogle = async () => {
     try {
-      await signInWithPopup(auth, googleAuthProvider);
-      showNotify('Đã đăng nhập tài khoản Google và đồng bộ không gian làm việc.');
+      await googleWorkspaceSignIn();
+      showNotify('Đã đăng nhập Google, đồng bộ Firestore và mở khóa Google Workspace.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Không thể đăng nhập Google.';
       showNotify(msg);
@@ -415,10 +546,20 @@ export default function App() {
 
   const handleSignOutGoogle = async () => {
     try {
-      await signOut(auth);
+      await workspaceSignOut();
       showNotify('Đã đăng xuất tài khoản Google.');
     } catch {
       showNotify('Không thể đăng xuất lúc này.');
+    }
+  };
+
+  const handleCopyShareUrl = async () => {
+    const shareUrl = `${window.location.origin}${window.location.pathname}`;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      showNotify('Đã sao chép liên kết chia sẻ ứng dụng vào bộ nhớ tạm.');
+    } catch {
+      showNotify(`Liên kết ứng dụng: ${shareUrl}`);
     }
   };
 
@@ -486,6 +627,14 @@ export default function App() {
         navigateDomain('workspace');
         setWorkspaceView('document');
         setLiveTriggerNonce((n) => n + 1);
+      } else if (item.targetId === 'workforce') {
+        navigateDomain('workspace');
+        setWorkspaceView('customize');
+        setOpenWorkforceNonce((n) => n + 1);
+      } else if (item.targetId === 'teach') {
+        navigateDomain('workspace');
+        setWorkspaceView('skills');
+        setOpenTeachNonce((n) => n + 1);
       } else {
         navigateDomain('workspace');
         setWorkspaceView(item.targetId as ChatWorkspaceView);
@@ -570,6 +719,67 @@ export default function App() {
     setExpandedProjects((prev) => ({ ...prev, [projId]: true }));
     setActiveProjectId(projId);
     showNotify(`Đã tạo dự án “${name}”.`);
+  };
+
+  const handleRenameProject = async (project: Project, nextName: string, nextDesc?: string) => {
+    const updated: Project = {
+      ...project,
+      name: nextName.trim() || project.name,
+      description: nextDesc !== undefined ? nextDesc.trim() : project.description,
+      updatedAt: Date.now(),
+    };
+    await db.projects.put(updated);
+    void syncProjectToCloud(authUser, updated);
+    setPinnedItems((prev) =>
+      prev.map((item) =>
+        item.id === `project:${project.id}` ? { ...item, label: updated.name } : item,
+      ),
+    );
+    showNotify(`Đã đổi tên dự án thành “${updated.name}”.`);
+  };
+
+  const handleDeleteProject = async (project: Project) => {
+    const snapshot = { ...project };
+    const childPages = pages.filter((p) => p.projectId === project.id);
+    const childIds = childPages.map((p) => p.id);
+
+    // Preserve child pages by moving them cleanly to workspace root
+    for (const pg of childPages) {
+      const moved = { ...pg, projectId: null, updatedAt: Date.now() };
+      await db.pages.update(pg.id, { projectId: null, updatedAt: moved.updatedAt });
+      void syncPageToCloud(authUser, moved);
+    }
+
+    await db.projects.delete(project.id);
+    void deleteProjectFromCloud(authUser, project.id);
+    setPinnedItems((prev) => prev.filter((item) => item.id !== `project:${project.id}`));
+    if (activeProjectId === project.id) {
+      setActiveProjectId(projects.find((p) => p.id !== project.id)?.id ?? null);
+    }
+
+    showNotify(
+      `Đã xóa dự án “${project.name}”${childIds.length > 0 ? ` (${childIds.length} trang được giữ lại ở mục gốc)` : ''}.`,
+      () => {
+        void (async () => {
+          await db.projects.put(snapshot);
+          void syncProjectToCloud(authUser, snapshot);
+          for (const id of childIds) {
+            await db.pages.update(id, { projectId: snapshot.id, updatedAt: Date.now() });
+            const restoredPage = await db.pages.get(id);
+            if (restoredPage) void syncPageToCloud(authUser, restoredPage);
+          }
+          setActiveProjectId(snapshot.id);
+        })();
+      },
+    );
+  };
+
+  const handleSyncAutomation = (kind: 'pipeline' | 'trigger', item: Pipeline | TriggerItem) => {
+    void syncAutomationToCloud(authUser, kind, item);
+  };
+
+  const handleDeleteAutomation = (itemId: string) => {
+    void deleteAutomationFromCloud(authUser, itemId);
   };
 
   const handleSaveMediaAsset = async (asset: MediaAsset) => {
@@ -707,10 +917,13 @@ export default function App() {
     workspaceView === 'document' &&
     copilotModeRequest?.mode === 'expanded';
 
-  // Quick-pin catalog: allows pinning ANY workspace tool, system domain, site/studio, or page
+  // Quick-pin catalog: allows pinning ANY workspace tool, agent workflow, system domain, site/studio, or page
   const quickPinCandidates = useMemo<Array<Omit<PinnedSidebarItem, 'pinnedAt'>>>(() => {
     const builtIn: Array<Omit<PinnedSidebarItem, 'pinnedAt'>> = [
       { id: 'view:ai-chat', kind: 'view', label: 'AI Chat', targetId: 'ai-chat' },
+      { id: 'view:workforce', kind: 'view', label: 'Đội ngũ AI (Workforce)', targetId: 'workforce' },
+      { id: 'view:teach', kind: 'view', label: 'Dạy AI tác vụ (Teach)', targetId: 'teach' },
+      { id: 'view:office', kind: 'view', label: 'Google Workspace & Office', targetId: 'office' },
       { id: 'view:skills', kind: 'view', label: 'Thư viện Kỹ năng', targetId: 'skills' },
       { id: 'view:live', kind: 'view', label: 'Live Voice / Meetings', targetId: 'live' },
       { id: 'view:automation', kind: 'view', label: 'Tự động hóa', targetId: 'automation' },
@@ -739,6 +952,9 @@ export default function App() {
       return <LayoutGrid className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />;
     }
     if (item.targetId === 'ai-chat') return <Sparkles className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />;
+    if (item.targetId === 'workforce') return <Bot className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />;
+    if (item.targetId === 'teach') return <GraduationCap className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />;
+    if (item.targetId === 'office') return <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />;
     if (item.targetId === 'skills') return <Blocks className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />;
     if (item.targetId === 'live') return <AudioLines className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />;
     if (item.targetId === 'automation') return <Workflow className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />;
@@ -773,16 +989,16 @@ export default function App() {
           <FileText className="h-3.5 w-3.5 shrink-0 opacity-70" strokeWidth={1.75} />
           <span className="truncate">{page.title || 'Trang chưa đặt tên'}</span>
           {page.highPriority && (
-            <Star
-              data-testid="sidebar-high-priority-star"
-              aria-label="High-Priority"
-              className="ml-auto h-3.5 w-3.5 shrink-0 fill-red-500 text-red-500"
+            <Flag
+              data-testid="sidebar-high-priority-flag"
+              aria-label="Ưu tiên cao"
+              className="ml-auto h-3 w-3 shrink-0 fill-amber-500/20 text-amber-400"
               strokeWidth={1.75}
             />
           )}
         </button>
 
-        <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
+        <div className="flex shrink-0 items-center gap-0.5 md:hidden md:group-hover:flex md:group-focus-within:flex">
           <button
             type="button"
             data-testid="sidebar-toggle-high-priority"
@@ -794,24 +1010,24 @@ export default function App() {
               });
               showNotify(
                 nextPriority
-                  ? `Đã đánh dấu High-Priority cho “${page.title || 'Trang chưa đặt tên'}”.`
-                  : `Đã bỏ đánh dấu High-Priority cho “${page.title || 'Trang chưa đặt tên'}”.`,
+                  ? `Đã gắn cờ ưu tiên cao cho “${page.title || 'Trang chưa đặt tên'}”.`
+                  : `Đã bỏ cờ ưu tiên cao cho “${page.title || 'Trang chưa đặt tên'}”.`,
               );
             }}
             aria-label={
               page.highPriority
-                ? `Bỏ High-Priority ${page.title || 'Trang chưa đặt tên'}`
-                : `Đánh dấu High-Priority ${page.title || 'Trang chưa đặt tên'}`
+                ? `Bỏ ưu tiên cao ${page.title || 'Trang chưa đặt tên'}`
+                : `Đánh dấu ưu tiên cao ${page.title || 'Trang chưa đặt tên'}`
             }
-            title={page.highPriority ? 'Bỏ High-Priority' : 'Đánh dấu High-Priority'}
+            title={page.highPriority ? 'Bỏ cờ ưu tiên' : 'Gắn cờ ưu tiên cao'}
             className={`flex h-6 w-6 items-center justify-center rounded-[6px] hover:bg-[var(--bg-active)] ${
               page.highPriority
-                ? 'text-red-500'
-                : 'text-[var(--text-muted)] hover:text-red-500'
+                ? 'text-amber-400'
+                : 'text-[var(--text-muted)] hover:text-amber-400'
             }`}
           >
-            <Star
-              className={`h-3 w-3 ${page.highPriority ? 'fill-red-500 text-red-500' : ''}`}
+            <Flag
+              className={`h-3 w-3 ${page.highPriority ? 'fill-amber-500/20 text-amber-400' : ''}`}
               strokeWidth={1.75}
             />
           </button>
@@ -1049,7 +1265,7 @@ export default function App() {
       </div>
 
       {/* Unified Search Gateway (32px height on Desktop) */}
-      <div className="px-2.5 pb-2">
+      <div className="px-2.5 pb-2" data-tour-target="palette">
         <button
           type="button"
           onClick={() => {
@@ -1161,6 +1377,23 @@ export default function App() {
 
                 {renderNestedNavItem({
                   pinCandidate: {
+                    id: 'view:office',
+                    kind: 'view',
+                    label: 'Google Workspace & Office',
+                    targetId: 'office',
+                  },
+                  icon: <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
+                  label: 'Google Workspace & Office',
+                  active: domain === 'workspace' && workspaceView === 'office',
+                  onClick: () => {
+                    navigateDomain('workspace');
+                    setWorkspaceView('office');
+                    setMobileDrawerOpen(false);
+                  },
+                })}
+
+                {renderNestedNavItem({
+                  pinCandidate: {
                     id: 'view:studio',
                     kind: 'view',
                     label: 'Studio Media',
@@ -1227,8 +1460,45 @@ export default function App() {
                   },
                 })}
 
-                {/* Nested Projects & Pages inside Workspace */}
-                <div className="pt-1">
+                {/* Teamspaces & Team Role Switcher inside Workspace */}
+                <div className="pt-2">
+                  <div className="mb-2 space-y-1 pl-7 pr-1">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-muted)]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Users className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                        <span>Vai trò nhóm</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+                        {ROLE_LABELS[workspaceRole].short}
+                      </span>
+                    </div>
+                    <div
+                      data-testid="sidebar-role-switcher"
+                      role="group"
+                      aria-label="Chọn vai trò nhóm làm việc"
+                      className="grid grid-cols-3 gap-0.5 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-0.5"
+                    >
+                      {(['owner', 'manager', 'member'] as WorkspaceRole[]).map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          onClick={() => {
+                            setWorkspaceRole(r);
+                            showNotify(`Đang xem không gian với vai trò ${ROLE_LABELS[r].label}.`);
+                          }}
+                          title={ROLE_LABELS[r].desc}
+                          className={`rounded-[5px] py-1 text-center text-[10.5px] font-medium transition-colors ${
+                            workspaceRole === r
+                              ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {ROLE_LABELS[r].short}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <div className="flex h-[26px] items-center justify-between pl-7 pr-1">
                     <button
                       type="button"
@@ -1242,15 +1512,17 @@ export default function App() {
                       )}
                       <span>Dự án & Tài liệu</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setNewProjectModalOpen(true)}
-                      aria-label="Thêm dự án mới"
-                      title="Thêm dự án mới"
-                      className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    </button>
+                    {workspaceRole !== 'member' && (
+                      <button
+                        type="button"
+                        onClick={() => setNewProjectModalOpen(true)}
+                        aria-label="Thêm dự án mới"
+                        title="Thêm dự án mới"
+                        className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      </button>
+                    )}
                   </div>
 
                   {projectsSectionOpen && (
@@ -1284,15 +1556,41 @@ export default function App() {
                                 <Folder className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
                                 <span className="truncate">{proj.name}</span>
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => handleCreatePage(proj.id)}
-                                aria-label={`Tạo trang mới trong ${proj.name}`}
-                                title={`Tạo trang mới trong ${proj.name}`}
-                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus:opacity-100"
-                              >
-                                <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-                              </button>
+                              <div className="flex shrink-0 items-center gap-0.5 md:opacity-0 md:transition-opacity md:group-hover:opacity-100 md:group-focus-within:opacity-100">
+                                <button
+                                  type="button"
+                                  onClick={() => handleCreatePage(proj.id)}
+                                  aria-label={`Tạo trang mới trong ${proj.name}`}
+                                  title={`Tạo trang mới trong ${proj.name}`}
+                                  className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                                >
+                                  <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                </button>
+                                {workspaceRole !== 'member' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      data-testid={`rename-project-${proj.id}`}
+                                      onClick={() => setRenamingProject(proj)}
+                                      aria-label={`Đổi tên dự án ${proj.name}`}
+                                      title="Đổi tên dự án"
+                                      className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                                    >
+                                      <Pencil className="h-3 w-3" strokeWidth={1.75} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-testid={`delete-project-${proj.id}`}
+                                      onClick={() => void handleDeleteProject(proj)}
+                                      aria-label={`Xóa dự án ${proj.name}`}
+                                      title="Xóa dự án (giữ lại các trang)"
+                                      className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-red-400"
+                                    >
+                                      <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
                             </div>
 
                             {isExpanded && (
@@ -1343,8 +1641,43 @@ export default function App() {
             )}
           </div>
 
+          {/* AGENTS SECTION (Notion AI-style quick access to AI Workforce & Teach a Task) */}
+          <div className="pt-2">
+            <div className="px-2 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
+              Agents
+            </div>
+            <div className="space-y-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  navigateDomain('workspace');
+                  setWorkspaceView('customize');
+                  setOpenWorkforceNonce((n) => n + 1);
+                  setMobileDrawerOpen(false);
+                }}
+                className="flex min-h-[44px] w-full items-center gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[30px] md:min-h-0"
+              >
+                <Bot className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
+                <span className="truncate">Đội ngũ AI (Workforce)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  navigateDomain('workspace');
+                  setWorkspaceView('skills');
+                  setOpenTeachNonce((n) => n + 1);
+                  setMobileDrawerOpen(false);
+                }}
+                className="flex min-h-[44px] w-full items-center gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[30px] md:min-h-0"
+              >
+                <GraduationCap className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
+                <span className="truncate">Dạy AI tác vụ (Teach)</span>
+              </button>
+            </div>
+          </div>
+
           {/* BLOCK 2: SYSTEM CONTROL */}
-          <div>
+          <div className="pt-1">
             <div
               className={`group flex min-h-[44px] items-center justify-between gap-1 rounded-[8px] px-1.5 transition-colors md:h-[30px] md:min-h-0 ${
                 domain === 'system'
@@ -1370,7 +1703,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setOpenGroups((prev) => ({ ...prev, system: !prev.system }));
+                  setOpenGroups((prev) => ({ ...prev, system: true }));
                   navigateDomain('system');
                   setMobileDrawerOpen(false);
                 }}
@@ -1402,14 +1735,120 @@ export default function App() {
                   pinCandidate: {
                     id: 'domain:system',
                     kind: 'domain',
-                    label: 'Bảng điều khiển hệ thống',
+                    label: '30 Checkpoints Ship',
                     targetId: 'system',
                   },
-                  icon: <Cpu className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />,
-                  label: 'Bảng điều khiển',
-                  active: domain === 'system',
+                  icon: <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" strokeWidth={1.75} />,
+                  label: '30 Checkpoints Ship',
+                  active: domain === 'system' && systemInitialTab === 'checkpoints',
                   onClick: () => {
+                    setSystemInitialTab('checkpoints');
                     navigateDomain('system');
+                    setMobileDrawerOpen(false);
+                  },
+                })}
+                {renderNestedNavItem({
+                  pinCandidate: {
+                    id: 'domain:system:uat',
+                    kind: 'domain',
+                    label: 'Danh mục & Test UAT',
+                    targetId: 'system',
+                  },
+                  icon: <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.75} />,
+                  label: 'Danh mục & Test UAT',
+                  active: domain === 'system' && systemInitialTab === 'uat',
+                  onClick: () => {
+                    setSystemInitialTab('uat');
+                    navigateDomain('system');
+                    setMobileDrawerOpen(false);
+                  },
+                })}
+                {renderNestedNavItem({
+                  pinCandidate: {
+                    id: 'domain:system:runtime',
+                    kind: 'domain',
+                    label: 'Runtime & Kết nối',
+                    targetId: 'system',
+                  },
+                  icon: <ShieldCheck className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />,
+                  label: 'Runtime & Kết nối',
+                  active: domain === 'system' && systemInitialTab === 'runtime',
+                  onClick: () => {
+                    setSystemInitialTab('runtime');
+                    navigateDomain('system');
+                    setMobileDrawerOpen(false);
+                  },
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* BLOCK 3: SITE */}
+          <div>
+            <div
+              className={`group flex min-h-[44px] items-center justify-between gap-1 rounded-[8px] px-1.5 transition-colors md:h-[30px] md:min-h-0 ${
+                domain === 'sites'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenGroups((prev) => ({ ...prev, site: !prev.site }))
+                }
+                aria-expanded={openGroups.site}
+                aria-label="Mở rộng hoặc thu gọn Site"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                {openGroups.site ? (
+                  <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.75} />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  navigateDomain('sites');
+                  setMobileDrawerOpen(false);
+                }}
+                className="flex h-full min-w-0 flex-1 items-center gap-2 text-left text-[13px] font-semibold"
+              >
+                <Globe className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                <span className="truncate">Site</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  handleTogglePin({
+                    id: 'domain:sites',
+                    kind: 'domain',
+                    label: 'Site',
+                    targetId: 'sites',
+                  })
+                }
+                aria-label="Ghim Site"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus:opacity-100"
+              >
+                <Pin className="h-3 w-3" strokeWidth={1.75} />
+              </button>
+            </div>
+
+            {openGroups.site && (
+              <div className="mt-0.5 space-y-0.5">
+                {renderNestedNavItem({
+                  pinCandidate: {
+                    id: 'domain:sites',
+                    kind: 'domain',
+                    label: 'Trang xuất bản Site',
+                    targetId: 'sites',
+                  },
+                  icon: <Globe className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />,
+                  label: 'Trang xuất bản',
+                  active: domain === 'sites',
+                  onClick: () => {
+                    navigateDomain('sites');
                     setMobileDrawerOpen(false);
                   },
                 })}
@@ -1535,10 +1974,10 @@ export default function App() {
                         {renderPinIconForItem(item)}
                         <span className="truncate">{item.label}</span>
                         {pinnedPage?.highPriority && (
-                          <Star
-                            data-testid="sidebar-high-priority-star"
-                            aria-label="High-Priority"
-                            className="ml-auto h-3.5 w-3.5 shrink-0 fill-red-500 text-red-500"
+                          <Flag
+                            data-testid="sidebar-high-priority-flag"
+                            aria-label="Ưu tiên cao"
+                            className="ml-auto h-3 w-3 shrink-0 fill-amber-500/20 text-amber-400"
                             strokeWidth={1.75}
                           />
                         )}
@@ -1548,7 +1987,7 @@ export default function App() {
                         onClick={() => handleTogglePin(item)}
                         aria-label={`Bỏ ghim ${item.label}`}
                         title="Bỏ ghim"
-                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus:opacity-100"
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-muted)] opacity-100 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] md:opacity-0 md:group-hover:opacity-100 md:focus:opacity-100"
                       >
                         <X className="h-3 w-3" strokeWidth={1.75} />
                       </button>
@@ -1561,9 +2000,71 @@ export default function App() {
         </div>
       </div>
 
-      {/* Footer: Cài đặt + Đổi Dark/Light */}
-      <div className="safe-pb shrink-0 border-t border-[var(--border-hairline)] px-2 py-2">
-        <div className="flex items-center justify-between gap-1.5">
+      {/* Footer: Account & Cloud Sync Strip + Cài đặt / Chia sẻ / Đổi Theme */}
+      <div
+        data-tour-target="cloud"
+        className="safe-pb shrink-0 space-y-1.5 border-t border-[var(--border-hairline)] px-2 py-2"
+      >
+        {/* Account / Cloud Status Row */}
+        <div
+          data-testid="sidebar-account-strip"
+          className="flex items-center justify-between gap-2 rounded-[8px] px-2 py-1"
+        >
+          {authUser ? (
+            <>
+              <div className="flex min-w-0 items-center gap-2">
+                {authUser.photoURL ? (
+                  <img
+                    src={authUser.photoURL}
+                    alt={authUser.displayName || 'Người dùng'}
+                    className="h-6 w-6 shrink-0 rounded-full border border-[var(--border-hairline)] object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[10px] font-semibold text-[var(--text-primary)]">
+                    {(authUser.displayName || authUser.email || 'U').slice(0, 1).toUpperCase()}
+                  </span>
+                )}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                      {authUser.displayName || authUser.email}
+                    </span>
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" title="Đã đồng bộ Firestore" />
+                  </div>
+                  <div className="truncate text-[10px] text-[var(--text-muted)]">
+                    {ROLE_LABELS[workspaceRole].short} · Firestore
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleSignOutGoogle()}
+                aria-label="Đăng xuất Google"
+                title="Đăng xuất"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <LogOut className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleSignInGoogle()}
+              className="flex h-8 w-full items-center justify-between gap-2 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            >
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <LogIn className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.75} />
+                <span className="truncate">Đăng nhập Google</span>
+              </span>
+              <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                {ROLE_LABELS[workspaceRole].short}
+              </span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-1">
           <button
             type="button"
             onClick={() => openSettingsAt('providers')}
@@ -1578,6 +2079,16 @@ export default function App() {
                 connectionReady ? 'bg-emerald-500' : 'bg-amber-500'
               }`}
             />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleCopyShareUrl()}
+            aria-label="Sao chép liên kết chia sẻ ứng dụng"
+            title="Chia sẻ liên kết ứng dụng"
+            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[30px] md:w-[30px] md:min-h-0 md:min-w-0"
+          >
+            <Share2 className="h-4 w-4" strokeWidth={1.75} />
           </button>
 
           <button
@@ -1643,6 +2154,7 @@ export default function App() {
       {/* Desktop Locked 270px Collapsible Sidebar (hidden in Focus Mode) */}
       {!focusMode && sidebarOpen && (
         <aside
+          data-tour-target="sidebar"
           aria-label="Thanh điều hướng chính"
           className="hidden h-full w-[270px] shrink-0 border-r border-[var(--border-hairline)] md:block"
         >
@@ -1692,6 +2204,17 @@ export default function App() {
             bridgeConnected={bridgeConnected}
             isOnline={isOnline}
             authSignedIn={Boolean(authUser)}
+            authDisplayName={authUser?.displayName || authUser?.email || null}
+            onRecheckServerStatus={async () => {
+              const st = await recheckServerAiStatus();
+              showNotify(
+                st.serverGeminiConfigured
+                  ? 'Đã kết nối lại Gemini trên máy chủ thành công.'
+                  : 'Máy chủ chưa có GEMINI_API_KEY — bạn có thể nhập khóa trong Cài đặt.',
+              );
+            }}
+            onSyncAutomation={handleSyncAutomation}
+            onDeleteAutomation={handleDeleteAutomation}
             sidebarOpen={sidebarOpen}
             focusMode={focusMode}
             onToggleFocusMode={() => setFocusMode((v) => !v)}
@@ -1704,6 +2227,8 @@ export default function App() {
             copilotModeRequest={copilotModeRequest}
             liveTriggerNonce={liveTriggerNonce}
             pendingPromptRequest={pendingPromptRequest}
+            openTeachNonce={openTeachNonce}
+            openWorkforceNonce={openWorkforceNonce}
             onSelectSession={(id) => setActiveSessionId(id)}
             onCreateOrReuseSession={handleCreateOrReuseSession}
             onSyncSession={handleSyncSession}
@@ -1716,6 +2241,11 @@ export default function App() {
             onOpenSkillLibrary={() => {
               navigateDomain('workspace');
               setWorkspaceView('skills');
+            }}
+            onOpenTeachMode={() => {
+              navigateDomain('workspace');
+              setWorkspaceView('skills');
+              setOpenTeachNonce((n) => n + 1);
             }}
             onSelectPage={(pageId) => {
               const found = pages.find((p) => p.id === pageId);
@@ -1737,8 +2267,12 @@ export default function App() {
                 settings={settings}
                 bridgeConnected={bridgeConnected}
                 serverGeminiConfigured={serverGeminiConfigured}
+                authSignedIn={Boolean(authUser)}
+                authDisplayName={authUser?.displayName || authUser?.email || null}
+                initialTab={systemInitialTab}
                 onOpenSettings={() => openSettingsAt('providers')}
                 onReturnToWorkspace={() => navigateDomain('workspace')}
+                onNotify={(msg) => showNotify(msg)}
               />
             </div>
           </div>
@@ -1828,6 +2362,9 @@ export default function App() {
           } else if (actionId === 'open-studio') {
             navigateDomain('workspace');
             setWorkspaceView('studio');
+          } else if (actionId === 'open-office-hub') {
+            navigateDomain('workspace');
+            setWorkspaceView('office');
           } else if (actionId === 'open-automation') {
             navigateDomain('workspace');
             setWorkspaceView('automation');
@@ -1837,8 +2374,22 @@ export default function App() {
           } else if (actionId === 'open-skills') {
             navigateDomain('workspace');
             setWorkspaceView('skills');
+          } else if (actionId === 'open-teach-task') {
+            navigateDomain('workspace');
+            setWorkspaceView('skills');
+            setOpenTeachNonce((n) => n + 1);
+          } else if (actionId === 'open-workforce') {
+            navigateDomain('workspace');
+            setWorkspaceView('customize');
+            setOpenWorkforceNonce((n) => n + 1);
           } else if (actionId === 'open-settings') openSettingsAt('providers');
-          else if (actionId === 'toggle-focus-mode') {
+          else if (actionId === 'copy-share-url') {
+            void handleCopyShareUrl();
+          } else if (actionId === 'replay-onboarding-tour') {
+            setFocusMode(false);
+            setSidebarOpen(true);
+            setOnboardingOpen(true);
+          } else if (actionId === 'toggle-focus-mode') {
             navigateDomain('workspace');
             setWorkspaceView('document');
             setFocusMode((v) => !v);
@@ -1909,6 +2460,29 @@ export default function App() {
             showNotify(`Đã đổi tên thành “${nextTitle}”.`);
           }
         }}
+      />
+
+      {/* Custom Modal: Rename Project */}
+      <InputModal
+        open={Boolean(renamingProject)}
+        title="Đổi tên dự án"
+        label="Tên dự án"
+        initialValue={renamingProject?.name ?? ''}
+        secondaryLabel="Mô tả ngắn (tùy chọn)"
+        secondaryPlaceholder="Mục tiêu hoặc phạm vi dự án"
+        confirmLabel="Lưu thay đổi"
+        onClose={() => setRenamingProject(null)}
+        onSubmit={(nextName, nextDesc) => {
+          if (renamingProject) {
+            void handleRenameProject(renamingProject, nextName, nextDesc);
+          }
+        }}
+      />
+
+      {/* First-launch Guided Onboarding Tour (dismissible, never repeats) */}
+      <OnboardingTour
+        open={ready && onboardingOpen}
+        onComplete={() => setOnboardingOpen(false)}
       />
 
       {/* 5-second Undo Toast */}

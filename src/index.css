@@ -3,52 +3,54 @@
 
 :root {
   color-scheme: light;
-  --bg-chrome: #f0ede5;
-  --bg-canvas: #faf8f3;
-  --bg-elevated: #f3f0e8;
-  --bg-hover: rgba(24, 54, 41, 0.055);
-  --bg-active: rgba(24, 54, 41, 0.1);
-  --border-hairline: rgba(24, 44, 34, 0.1);
-  --border-strong: rgba(24, 44, 34, 0.2);
-  --text-primary: #18221d;
-  --text-secondary: #4a5750;
-  --text-muted: #6c7771;
-  --btn-primary-bg: #1b4332;
-  --btn-primary-fg: #faf8f3;
-  --accent-forest: #1b4332;
-  --accent-forest-soft: rgba(27, 67, 50, 0.1);
-  --accent-rust: #b4532a;
-  --accent-rust-soft: rgba(180, 83, 42, 0.1);
-  --code-bg: #ece8de;
-  --ai-highlight-bg: rgba(27, 67, 50, 0.055);
-  --ai-highlight-border: rgba(27, 67, 50, 0.24);
-  --ai-highlight-label: #1b4332;
-  --shadow-popover: 0 12px 32px rgba(18, 28, 22, 0.09), 0 1px 2px rgba(18, 28, 22, 0.05);
+  --bg-chrome: #f7f7f5;
+  --bg-canvas: #ffffff;
+  --bg-elevated: #f3f3f1;
+  --bg-hover: rgba(15, 15, 15, 0.048);
+  --bg-active: rgba(15, 15, 15, 0.082);
+  --border-hairline: rgba(15, 15, 15, 0.08);
+  --border-strong: rgba(15, 15, 15, 0.17);
+  --text-primary: #37352f;
+  --text-secondary: #6b6b66;
+  --text-muted: #9a9994;
+  --btn-primary-bg: #2383e2;
+  --btn-primary-fg: #ffffff;
+  --accent-primary: #2383e2;
+  --accent-forest: #2383e2;
+  --accent-forest-soft: rgba(35, 131, 226, 0.1);
+  --accent-rust: #c9643b;
+  --accent-rust-soft: rgba(201, 100, 59, 0.1);
+  --code-bg: #f7f6f3;
+  --ai-highlight-bg: rgba(35, 131, 226, 0.06);
+  --ai-highlight-border: rgba(35, 131, 226, 0.25);
+  --ai-highlight-label: #2383e2;
+  --shadow-popover: 0 12px 32px rgba(15, 15, 15, 0.1), 0 1px 2px rgba(15, 15, 15, 0.06);
 }
 
 .dark {
   color-scheme: dark;
-  --bg-chrome: #111513;
-  --bg-canvas: #171c19;
-  --bg-elevated: #1f2622;
-  --bg-hover: rgba(236, 232, 222, 0.055);
-  --bg-active: rgba(236, 232, 222, 0.1);
-  --border-hairline: rgba(236, 232, 222, 0.09);
-  --border-strong: rgba(236, 232, 222, 0.18);
-  --text-primary: #f1efea;
-  --text-secondary: #adb5ae;
-  --text-muted: #7a857d;
-  --btn-primary-bg: #e9e4d8;
-  --btn-primary-fg: #111513;
-  --accent-forest: #52b788;
-  --accent-forest-soft: rgba(82, 183, 136, 0.14);
+  --bg-chrome: #202020;
+  --bg-canvas: #191919;
+  --bg-elevated: #252525;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.09);
+  --border-hairline: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #e6e6e5;
+  --text-secondary: #9b9b99;
+  --text-muted: #6f6f6d;
+  --btn-primary-bg: #2383e2;
+  --btn-primary-fg: #ffffff;
+  --accent-primary: #529cca;
+  --accent-forest: #529cca;
+  --accent-forest-soft: rgba(82, 156, 202, 0.14);
   --accent-rust: #d97745;
   --accent-rust-soft: rgba(217, 119, 69, 0.14);
-  --code-bg: #121714;
-  --ai-highlight-bg: rgba(82, 183, 136, 0.08);
-  --ai-highlight-border: rgba(82, 183, 136, 0.26);
-  --ai-highlight-label: #74c69d;
-  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.32);
+  --code-bg: #202020;
+  --ai-highlight-bg: rgba(35, 131, 226, 0.085);
+  --ai-highlight-border: rgba(82, 156, 202, 0.3);
+  --ai-highlight-label: #68b5e8;
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.56), 0 1px 2px rgba(0, 0, 0, 0.36);
 }
 
 html,
@@ -57,7 +59,7 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
-  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   background-color: var(--bg-chrome);
   color: var(--text-primary);
   overscroll-behavior: contain;
@@ -66,12 +68,12 @@ body,
 }
 
 .dark body {
-  letter-spacing: 0.005em;
+  letter-spacing: -0.004em;
 }
 
 .font-editorial {
-  font-family: 'Fraunces', Georgia, serif;
-  font-variation-settings: 'opsz' 32;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  letter-spacing: -0.028em;
 }
 
 code,
@@ -87,8 +89,8 @@ kbd,
 
 @layer base {
   *:focus-visible {
-    outline: 2px solid var(--text-primary);
-    outline-offset: 2px;
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 1px;
   }
 }
 
@@ -137,16 +139,16 @@ kbd,
 
 /* Markdown Typography inside Assistant replies & Documents */
 .ron-markdown {
-  font-size: 0.9375rem;
-  line-height: 1.65;
+  font-size: 0.9rem;
+  line-height: 1.62;
   color: var(--text-primary);
   word-break: break-word;
 }
 
-/* Notion-calibrated 4-step Document Reading Typography */
+/* Notion-calibrated clean Document Reading Typography */
 .ron-doc-prose {
-  font-size: 16px;
-  line-height: 1.6;
+  font-size: 15.5px;
+  line-height: 1.68;
   color: var(--text-primary);
   word-break: break-word;
 }
@@ -162,13 +164,13 @@ kbd,
 }
 
 .ron-markdown p {
-  margin: 0.75rem 0;
+  margin: 0.7rem 0;
 }
 
 .ron-doc-prose p {
-  margin: 0.85rem 0;
-  font-size: 16px;
-  line-height: 1.6;
+  margin: 0.8rem 0;
+  font-size: 15.5px;
+  line-height: 1.68;
 }
 
 .ron-markdown h1,
@@ -177,42 +179,42 @@ kbd,
 .ron-markdown h4 {
   font-weight: 600;
   letter-spacing: -0.015em;
-  margin: 1.25rem 0 0.5rem;
+  margin: 1.15rem 0 0.45rem;
   line-height: 1.35;
 }
 
-.ron-markdown h1 { font-size: 1.25rem; }
-.ron-markdown h2 { font-size: 1.1rem; }
-.ron-markdown h3 { font-size: 1rem; }
+.ron-markdown h1 { font-size: 1.2rem; }
+.ron-markdown h2 { font-size: 1.05rem; }
+.ron-markdown h3 { font-size: 0.95rem; }
 
 .ron-doc-prose h1 {
-  font-size: 32px;
+  font-size: 30px;
   font-weight: 700;
-  line-height: 1.15;
-  letter-spacing: -0.025em;
-  margin: 1.75rem 0 0.75rem;
+  line-height: 1.18;
+  letter-spacing: -0.028em;
+  margin: 1.6rem 0 0.7rem;
 }
 
 @media (min-width: 768px) {
   .ron-doc-prose h1 {
-    font-size: 40px;
+    font-size: 36px;
   }
 }
 
 .ron-doc-prose h2 {
-  font-size: 22px;
+  font-size: 21px;
   font-weight: 600;
   line-height: 1.3;
-  letter-spacing: -0.018em;
-  margin: 1.6rem 0 0.55rem;
+  letter-spacing: -0.02em;
+  margin: 1.5rem 0 0.5rem;
 }
 
 .ron-doc-prose h3 {
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 600;
   line-height: 1.35;
-  letter-spacing: -0.012em;
-  margin: 1.25rem 0 0.45rem;
+  letter-spacing: -0.014em;
+  margin: 1.2rem 0 0.4rem;
 }
 
 .ron-doc-prose h4 {

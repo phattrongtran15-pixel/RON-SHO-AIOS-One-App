@@ -13,6 +13,7 @@ import {
   MicOff,
   Paperclip,
   Plus,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Target,
@@ -40,6 +41,7 @@ import {
 } from '../../core/workspaceV3';
 
 interface ChatComposerProps {
+  sessionId?: string | null;
   draft: string;
   onDraftChange: (val: string) => void;
   attachments: Attachment[];
@@ -61,7 +63,7 @@ interface ChatComposerProps {
   onSelectModel: (model: string) => void;
   settings: AppSettings;
   isStreaming: boolean;
-  onSend: () => void;
+  onSend: (text?: string) => void;
   onStop: () => void;
   onOpenLive: () => void;
   experienceMode?: AiExperienceMode;
@@ -70,12 +72,16 @@ interface ChatComposerProps {
   onSelectActiveSkill?: (skillId: string | null) => void;
   onOpenSkillLibrary?: () => void;
   hasActivePage?: boolean;
+  activePageTitle?: string | null;
+  includeActivePage?: boolean;
+  onToggleIncludeActivePage?: (include: boolean) => void;
   hasActiveArtifact?: boolean;
   runtimeSnapshot?: RuntimeProbeSnapshot;
   onNotify: (msg: string) => void;
 }
 
 export const ChatComposer: React.FC<ChatComposerProps> = ({
+  sessionId = null,
   draft,
   onDraftChange,
   attachments,
@@ -106,6 +112,9 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   onSelectActiveSkill,
   onOpenSkillLibrary,
   hasActivePage = false,
+  activePageTitle = null,
+  includeActivePage = true,
+  onToggleIncludeActivePage,
   hasActiveArtifact = false,
   runtimeSnapshot,
   onNotify,
@@ -117,6 +126,73 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+
+  // Synchronous local draft prevents async IndexedDB/useLiveQuery feedback loops that jump cursor & break Vietnamese IME
+  const [localDraft, setLocalDraft] = useState(draft);
+  const localDraftRef = useRef(localDraft);
+  localDraftRef.current = localDraft;
+  const isComposingRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const lastPersistedRef = useRef(draft);
+  const lastSessionIdRef = useRef<string | null>(sessionId);
+  const persistTimerRef = useRef<number | null>(null);
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+
+  const schedulePersistDraft = (nextVal: string, immediate = false) => {
+    if (persistTimerRef.current) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    if (immediate) {
+      lastPersistedRef.current = nextVal;
+      dirtyRef.current = false;
+      onDraftChangeRef.current(nextVal);
+      return;
+    }
+    persistTimerRef.current = window.setTimeout(() => {
+      persistTimerRef.current = null;
+      if (isComposingRef.current) return;
+      const latest = localDraftRef.current;
+      lastPersistedRef.current = latest;
+      dirtyRef.current = false;
+      onDraftChangeRef.current(latest);
+    }, 280);
+  };
+
+  // Reset localDraft cleanly when switching sessions
+  useEffect(() => {
+    if (lastSessionIdRef.current !== sessionId) {
+      if (persistTimerRef.current) {
+        window.clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+      lastSessionIdRef.current = sessionId;
+      dirtyRef.current = false;
+      isComposingRef.current = false;
+      lastPersistedRef.current = draft;
+      setLocalDraft(draft);
+    }
+  }, [sessionId, draft]);
+
+  // Accept external draft updates (e.g. cleared after send or pre-filled prompt) without overwriting active keystrokes
+  useEffect(() => {
+    if (lastSessionIdRef.current !== sessionId) return;
+    if (dirtyRef.current || isComposingRef.current) return;
+    if (draft !== lastPersistedRef.current && draft !== localDraftRef.current) {
+      lastPersistedRef.current = draft;
+      setLocalDraft(draft);
+    }
+  }, [draft, sessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (persistTimerRef.current) {
+        window.clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const [plusOpen, setPlusOpen] = useState(false);
   const [plusSubView, setPlusSubView] = useState<'root' | 'roles' | 'contexts'>('root');
@@ -131,7 +207,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [dismissedSkillSuggestionId, setDismissedSkillSuggestionId] = useState<string | null>(null);
 
-  const slashMatches = useMemo(() => filterSlashCommands(draft, commands), [draft, commands]);
+  const slashMatches = useMemo(() => filterSlashCommands(localDraft, commands), [localDraft, commands]);
   const showSlashMenu = !slashDismissed && slashMatches.length > 0;
 
   const activeSkill = useMemo(
@@ -140,7 +216,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   );
 
   const workflowAnalysis = useMemo(() => {
-    if (!draft.trim()) return null;
+    if (!localDraft.trim()) return null;
     const runtime: RuntimeProbeSnapshot = runtimeSnapshot ?? {
       settings,
       serverGeminiConfigured: true,
@@ -151,7 +227,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       authSignedIn: false,
     };
     const analyzed = analyzeDemandWorkflow({
-      demandText: draft,
+      demandText: localDraft,
       hasActivePage,
       enabledSourcesCount: activeSourcesCount,
       webSearchEnabled,
@@ -165,7 +241,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     if (!analyzed.primarySkill && analyzed.recommendedMode === 'ask') return null;
     return analyzed;
   }, [
-    draft,
+    localDraft,
     activeSkillId,
     dismissedSkillSuggestionId,
     hasActivePage,
@@ -192,7 +268,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   useEffect(() => {
     setSlashIndex(0);
     setSlashDismissed(false);
-  }, [draft]);
+  }, [localDraft]);
 
   // Auto-grow textarea cleanly
   useEffect(() => {
@@ -200,7 +276,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
-  }, [draft]);
+  }, [localDraft]);
 
   // Close popovers on outside click / Escape
   useEffect(() => {
@@ -244,8 +320,18 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     [contexts, activeContextIds],
   );
 
-  // Progressive disclosure: hide chip row completely when nothing extra is active
+  const activeToolsCount =
+    (webSearchEnabled ? 1 : 0) +
+    (activeSourcesCount > 0 ? 1 : 0) +
+    (isNonDefaultRole ? 1 : 0) +
+    activeContexts.length +
+    (activeSkill ? 1 : 0) +
+    (experienceMode !== 'auto' ? 1 : 0);
+
+  // Notion AI-style quiet top chip row (active page chip + attached/active items)
+  const showActivePageChip = Boolean(hasActivePage && activePageTitle && includeActivePage);
   const hasOptionalChips =
+    showActivePageChip ||
     attachments.length > 0 ||
     webSearchEnabled ||
     activeSourcesCount > 0 ||
@@ -313,14 +399,30 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     }
   };
 
+  const triggerSend = () => {
+    const textToSend = localDraftRef.current;
+    if (isStreaming || (!textToSend.trim() && attachments.length === 0)) return;
+    if (persistTimerRef.current) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    dirtyRef.current = false;
+    lastPersistedRef.current = '';
+    setLocalDraft('');
+    onSend(textToSend);
+  };
+
   const applySlashCommand = (cmd: SlashCommand) => {
-    onDraftChange(cmd.template);
+    setLocalDraft(cmd.template);
+    schedulePersistDraft(cmd.template, true);
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
     });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || isComposingRef.current) return;
+
     if (showSlashMenu) {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -346,9 +448,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!isStreaming && (draft.trim() || attachments.length > 0)) {
-        onSend();
-      }
+      triggerSend();
     }
   };
 
@@ -408,7 +508,10 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           });
 
           if (result.text.trim()) {
-            onDraftChange(draft ? `${draft.trimEnd()} ${result.text.trim()}` : result.text.trim());
+            const current = localDraftRef.current;
+            const nextVal = current ? `${current.trimEnd()} ${result.text.trim()}` : result.text.trim();
+            setLocalDraft(nextVal);
+            schedulePersistDraft(nextVal, true);
           } else {
             onNotify('Không nhận diện được lời nói trong đoạn ghi âm.');
           }
@@ -434,7 +537,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     return found ? found.label : model === 'auto' ? 'Auto' : model;
   }, [settings.activeProvider, settings.ollamaModel, model]);
 
-  const canSend = !isStreaming && (draft.trim().length > 0 || attachments.length > 0);
+  const canSend = !isStreaming && (localDraft.trim().length > 0 || attachments.length > 0);
 
   return (
     <div
@@ -451,7 +554,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         ref={fileInputRef}
         type="file"
         multiple
-        accept="image/*,.txt,.md,.csv,.json,.pdf,.ts,.tsx,.js,.py,.html,.css"
+        accept="image/*,.txt,.md,.csv,.json,.pdf,.xlsx,.xls,.docx,.ts,.tsx,.js,.py,.html,.css"
         className="hidden"
         onChange={(e) => {
           if (e.target.files) processFiles(e.target.files);
@@ -507,9 +610,27 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             : 'border-[var(--border-hairline)] focus-within:border-[var(--border-strong)]'
         }`}
       >
-        {/* Optional Active Chips Row (Progressive Disclosure: completely hidden when empty) */}
+        {/* Notion-style Top Context Chip Row (Active page chip + active attachments/overrides) */}
         {hasOptionalChips && (
-          <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-3">
+          <div className="flex flex-wrap items-center gap-1.5 px-3 pt-2.5">
+            {showActivePageChip && (
+              <div className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/90 px-2 py-0.5 text-[11.5px] text-[var(--text-secondary)]">
+                <FileText className="h-3 w-3 shrink-0 text-[var(--text-muted)]" strokeWidth={1.75} />
+                <span className="max-w-[160px] truncate text-[var(--text-primary)]">
+                  {activePageTitle}
+                </span>
+                {onToggleIncludeActivePage && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleIncludeActivePage(false)}
+                    aria-label="Tách trang hiện tại khỏi ngữ cảnh AI"
+                    className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-3 w-3" strokeWidth={1.75} />
+                  </button>
+                )}
+              </div>
+            )}
             {attachments.map((att) => (
               <div
                 key={att.id}
@@ -709,8 +830,30 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           <textarea
             ref={textareaRef}
             rows={2}
-            value={draft}
-            onChange={(e) => onDraftChange(e.target.value)}
+            value={localDraft}
+            onChange={(e) => {
+              const val = e.target.value;
+              dirtyRef.current = true;
+              setLocalDraft(val);
+              if (!isComposingRef.current) {
+                schedulePersistDraft(val);
+              }
+            }}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              isComposingRef.current = false;
+              const val = e.currentTarget.value;
+              dirtyRef.current = true;
+              setLocalDraft(val);
+              schedulePersistDraft(val);
+            }}
+            onBlur={() => {
+              if (dirtyRef.current && !isComposingRef.current) {
+                schedulePersistDraft(localDraftRef.current, true);
+              }
+            }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             placeholder="Hỏi bất cứ điều gì, gõ / để mở lệnh tắt…"
@@ -719,28 +862,119 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           />
         </div>
 
-        {/* Strictly Minimal Bottom Toolbar */}
-        <div className="flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-1">
-          {/* Left: ONE "+" menu button + Voice Mic + Live waveform */}
-          <div className="flex items-center gap-1">
-            {/* + Menu Popover */}
+        {/* Notion AI Minimal Single-Row Bottom Toolbar: + (Attach/Voice) · Sliders (All AI Controls) | Auto v · Send */}
+        <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1">
+          <div className="flex items-center gap-0.5">
+            {/* + Quick Attach & Voice Menu */}
             <div ref={plusMenuRef} className="relative">
               <button
                 type="button"
                 onClick={() => {
                   setPlusOpen((v) => !v);
+                  setModeOpen(false);
                   setPlusSubView('root');
                 }}
                 aria-expanded={plusOpen}
-                aria-label="Mở menu tùy chọn đầu vào"
-                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0 md:min-w-0 md:h-8 md:w-8"
+                aria-label="Đính kèm tệp hoặc giọng nói"
+                title="Đính kèm tệp, ảnh hoặc giọng nói"
+                className={`flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] transition-colors md:min-h-0 md:min-w-0 md:h-7 md:w-7 ${
+                  isRecording
+                    ? 'bg-red-500/15 text-red-400'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
               >
-                <Plus className="h-4 w-4" strokeWidth={1.75} />
+                {isTranscribing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.75} />
+                ) : (
+                  <Plus className="h-4 w-4" strokeWidth={1.75} />
+                )}
               </button>
 
               {plusOpen && (
                 <div
-                  className="absolute bottom-full left-0 z-30 mb-2 w-64 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
+                  className="absolute bottom-full left-0 z-30 mb-2 w-60 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
+                  style={{ boxShadow: 'var(--shadow-popover)' }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlusOpen(false);
+                      fileInputRef.current?.click();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <Paperclip className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>Đính kèm ảnh / tệp / PDF</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlusOpen(false);
+                      void toggleVoiceDictation();
+                    }}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      {isRecording ? (
+                        <MicOff className="h-3.5 w-3.5 text-red-400" strokeWidth={1.75} />
+                      ) : (
+                        <Mic className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                      )}
+                      <span>{isRecording ? 'Dừng ghi âm micro' : 'Nhập bằng giọng nói'}</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlusOpen(false);
+                      onOpenLive();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    <AudioLines className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>Live Voice & Vision</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Single Unified AI Controls Drawer (Sliders — Notion AI compaction) */}
+            <div ref={modeMenuRef} className="relative">
+              <button
+                type="button"
+                data-testid="experience-mode-selector"
+                onClick={() => {
+                  setModeOpen((v) => !v);
+                  setPlusOpen(false);
+                  setPlusSubView('root');
+                }}
+                aria-expanded={modeOpen}
+                aria-label="Ngăn công cụ AI (Chế độ, Kỹ năng, Web, Nguồn, Vai trò)"
+                title={`Công cụ AI · ${currentModeSpec.code}`}
+                className={`relative flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-[8px] px-1.5 transition-colors md:min-h-0 md:min-w-0 md:h-7 ${
+                  activeToolsCount > 0
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                {experienceMode !== 'auto' && (
+                  <span className="font-mono text-[10px] font-semibold">
+                    {currentModeSpec.code}
+                  </span>
+                )}
+                {activeToolsCount > 0 && experienceMode === 'auto' && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]" />
+                )}
+              </button>
+
+              {modeOpen && (
+                <div
+                  role="menu"
+                  aria-label="Ngăn công cụ và chế độ AI"
+                  className="absolute bottom-full left-0 z-30 mb-2 w-[280px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
                   style={{ boxShadow: 'var(--shadow-popover)' }}
                 >
                   {plusSubView === 'root' && (
@@ -748,63 +982,46 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setPlusOpen(false);
-                          fileInputRef.current?.click();
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                      >
-                        <Paperclip className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.75} />
-                        <span>Đính kèm ảnh / tệp</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPlusOpen(false);
-                          onOpenNotebook();
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                      >
-                        <span className="flex items-center gap-2.5">
-                          <BookOpen className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.75} />
-                          <span>Nguồn tài liệu (Notebook)</span>
-                        </span>
-                        {activeSourcesCount > 0 && (
-                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                            {activeSourcesCount}
-                          </span>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
                           onToggleWebSearch(!webSearchEnabled);
-                          setPlusOpen(false);
                         }}
                         className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                       >
-                        <span className="flex items-center gap-2.5">
-                          <Globe className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                        <span className="flex items-center gap-2">
+                          <Globe className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
                           <span>Tìm kiếm Web</span>
                         </span>
-                        <span className="text-[11px] text-[var(--text-muted)]">
+                        <span className={`text-[11px] font-medium ${webSearchEnabled ? 'text-[var(--accent-primary)]' : 'text-[var(--text-muted)]'}`}>
                           {webSearchEnabled ? 'Bật' : 'Tắt'}
                         </span>
                       </button>
 
-                      <div className="my-1 border-t border-[var(--border-hairline)]" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModeOpen(false);
+                          onOpenNotebook();
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                      >
+                        <span className="flex items-center gap-2">
+                          <BookOpen className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                          <span>Nguồn tài liệu (Notebook)</span>
+                        </span>
+                        <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                          {activeSourcesCount > 0 ? activeSourcesCount : 'Tắt'}
+                        </span>
+                      </button>
 
                       <button
                         type="button"
                         onClick={() => setPlusSubView('roles')}
                         className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                       >
-                        <span className="flex items-center gap-2.5">
-                          <UserCog className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.75} />
-                          <span>Chọn Vai trò AI</span>
+                        <span className="flex items-center gap-2">
+                          <UserCog className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                          <span>Vai trò AI</span>
                         </span>
-                        <span className="max-w-[90px] truncate text-[11px] text-[var(--text-muted)]">
+                        <span className="max-w-[100px] truncate text-[11px] text-[var(--text-muted)]">
                           {activeRole?.name || 'Mặc định'}
                         </span>
                       </button>
@@ -814,16 +1031,120 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                         onClick={() => setPlusSubView('contexts')}
                         className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                       >
-                        <span className="flex items-center gap-2.5">
-                          <Layers className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                        <span className="flex items-center gap-2">
+                          <Layers className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
                           <span>Tri thức nền cố định</span>
                         </span>
-                        {activeContextIds.length > 0 && (
-                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                            {activeContextIds.length}
-                          </span>
-                        )}
+                        <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                          {activeContextIds.length > 0 ? activeContextIds.length : '0'}
+                        </span>
                       </button>
+
+                      {onSelectExperienceMode && (
+                        <>
+                          <div className="my-1 border-t border-[var(--border-hairline)]" />
+                          <div className="px-2.5 py-1 text-[10px] font-mono uppercase tracking-wider text-[var(--text-muted)]">
+                            Chế độ vận hành
+                          </div>
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={experienceMode === 'auto'}
+                            data-testid="experience-mode-opt-auto"
+                            onClick={() => {
+                              onSelectExperienceMode('auto');
+                              setModeOpen(false);
+                            }}
+                            className="flex w-full items-start justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono text-[11px] font-semibold text-[var(--accent-primary)]">
+                                  {autoModeSpec.code}
+                                </span>
+                                <span className="text-xs text-[var(--text-primary)]">
+                                  · {autoModeSpec.label}
+                                </span>
+                              </div>
+                            </div>
+                            {experienceMode === 'auto' && (
+                              <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.75} />
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            data-testid="operator-modes-toggle"
+                            onClick={() => setOperatorModesOpen((v) => !v)}
+                            aria-expanded={operatorModesOpen || experienceMode !== 'auto'}
+                            className="flex w-full items-center justify-between rounded-[8px] px-2.5 py-1.5 text-left text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <span>Chế độ chuyên sâu (7 Operator)</span>
+                            <ChevronDown
+                              className={`h-3.5 w-3.5 transition-transform ${
+                                operatorModesOpen || experienceMode !== 'auto' ? 'rotate-180' : ''
+                              }`}
+                              strokeWidth={1.75}
+                            />
+                          </button>
+
+                          {(operatorModesOpen || experienceMode !== 'auto') && (
+                            <div
+                              data-testid="operator-modes-list"
+                              className="mt-0.5 max-h-48 space-y-0.5 overflow-y-auto"
+                            >
+                              {operatorModeSpecs.map((m) => (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={experienceMode === m.id}
+                                  data-testid={`experience-mode-opt-${m.id}`}
+                                  onClick={() => {
+                                    onSelectExperienceMode(m.id);
+                                    setModeOpen(false);
+                                  }}
+                                  className="flex w-full items-start justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                                        {m.code}
+                                      </span>
+                                      <span className="text-xs text-[var(--text-secondary)]">
+                                        · {m.label}
+                                      </span>
+                                    </div>
+                                    <p className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
+                                      {m.shortHint}
+                                    </p>
+                                  </div>
+                                  {experienceMode === m.id && (
+                                    <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.75} />
+                                  )}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {onOpenSkillLibrary && (
+                        <>
+                          <div className="my-1 border-t border-[var(--border-hairline)]" />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setModeOpen(false);
+                              onOpenSkillLibrary();
+                            }}
+                            className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            <span>Thư viện Kỹ năng (01–07)</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   )}
 
@@ -845,8 +1166,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                             type="button"
                             onClick={() => {
                               onSelectRole(r.isDefault ? null : r.id);
-                              setPlusOpen(false);
                               setPlusSubView('root');
+                              setModeOpen(false);
                             }}
                             className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                           >
@@ -897,184 +1218,6 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 </div>
               )}
             </div>
-
-            <button
-              type="button"
-              onClick={() => void toggleVoiceDictation()}
-              disabled={isTranscribing}
-              aria-label={
-                isTranscribing
-                  ? 'Đang chuyển âm thanh thành văn bản'
-                  : isRecording
-                    ? 'Dừng ghi âm để chuyển thành văn bản'
-                    : 'Nhập bằng giọng nói (Gemini Transcribe)'
-              }
-              title="Ghi âm chuyển thành văn bản (Gemini 3.5 Transcribe)"
-              className={`flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] transition-colors md:min-h-0 md:min-w-0 md:h-8 md:w-8 ${
-                isRecording
-                  ? 'bg-red-500/15 text-red-400'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {isTranscribing ? (
-                <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.75} />
-              ) : isRecording ? (
-                <MicOff className="h-4 w-4" strokeWidth={1.75} />
-              ) : (
-                <Mic className="h-4 w-4" strokeWidth={1.75} />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenLive}
-              aria-label="Mở chế độ Live Voice và Vision"
-              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[8px] px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap md:min-h-0 md:h-8"
-            >
-              <AudioLines className="h-4 w-4" strokeWidth={1.75} />
-              <span className="hidden sm:inline">Live</span>
-            </button>
-
-            {/* Progressive Disclosure Experience Mode Selector (AUTO default + collapsible 7 Operator modes) */}
-            {onSelectExperienceMode && (
-              <div ref={modeMenuRef} className="relative">
-                <button
-                  type="button"
-                  data-testid="experience-mode-selector"
-                  onClick={() => setModeOpen((v) => !v)}
-                  aria-expanded={modeOpen}
-                  aria-label="Chọn chế độ trải nghiệm AI"
-                  title={`${currentModeSpec.code} — ${currentModeSpec.shortHint}`}
-                  className={`inline-flex min-h-[44px] items-center gap-1 rounded-[8px] px-2 text-[11px] font-mono font-semibold transition-colors whitespace-nowrap md:min-h-0 md:h-8 ${
-                    experienceMode === 'ron'
-                      ? 'bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]'
-                      : experienceMode !== 'auto' && experienceMode !== 'ask'
-                        ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {experienceMode === 'ron' && (
-                    <Target className="h-3 w-3 shrink-0" strokeWidth={1.75} />
-                  )}
-                  <span>{currentModeSpec.code}</span>
-                  <ChevronDown className="h-3 w-3 shrink-0 opacity-70" strokeWidth={1.75} />
-                </button>
-
-                {modeOpen && (
-                  <div
-                    role="menu"
-                    aria-label="Danh sách chế độ trải nghiệm AI"
-                    className="absolute bottom-full -left-28 z-30 mb-2 w-[280px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
-                    style={{ boxShadow: 'var(--shadow-popover)' }}
-                  >
-                    <div className="px-2.5 py-1 text-[10px] font-mono uppercase tracking-wider text-[var(--text-muted)]">
-                      Mặc định thông minh
-                    </div>
-                    <button
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={experienceMode === 'auto'}
-                      data-testid="experience-mode-opt-auto"
-                      onClick={() => {
-                        onSelectExperienceMode('auto');
-                        setModeOpen(false);
-                      }}
-                      className="flex min-h-[38px] w-full items-start justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] md:min-h-0"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono text-[11px] font-semibold text-[var(--accent-primary)]">
-                            {autoModeSpec.code}
-                          </span>
-                          <span className="text-xs text-[var(--text-primary)]">
-                            · {autoModeSpec.label}
-                          </span>
-                        </div>
-                        <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                          {autoModeSpec.shortHint}
-                        </p>
-                      </div>
-                      {experienceMode === 'auto' && (
-                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.75} />
-                      )}
-                    </button>
-
-                    <div className="my-1 border-t border-[var(--border-hairline)]" />
-
-                    <button
-                      type="button"
-                      data-testid="operator-modes-toggle"
-                      onClick={() => setOperatorModesOpen((v) => !v)}
-                      aria-expanded={operatorModesOpen || experienceMode !== 'auto'}
-                      className="flex w-full items-center justify-between rounded-[8px] px-2.5 py-1.5 text-left text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <span>Chế độ chuyên sâu (Operator · 7 chế độ)</span>
-                      <ChevronDown
-                        className={`h-3.5 w-3.5 transition-transform ${
-                          operatorModesOpen || experienceMode !== 'auto' ? 'rotate-180' : ''
-                        }`}
-                        strokeWidth={1.75}
-                      />
-                    </button>
-
-                    {(operatorModesOpen || experienceMode !== 'auto') && (
-                      <div
-                        data-testid="operator-modes-list"
-                        className="mt-1 max-h-56 space-y-0.5 overflow-y-auto"
-                      >
-                        {operatorModeSpecs.map((m) => (
-                          <button
-                            key={m.id}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={experienceMode === m.id}
-                            data-testid={`experience-mode-opt-${m.id}`}
-                            onClick={() => {
-                              onSelectExperienceMode(m.id);
-                              setModeOpen(false);
-                            }}
-                            className="flex min-h-[38px] w-full items-start justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] md:min-h-0"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="font-mono text-[11px] font-semibold text-[var(--text-primary)]">
-                                  {m.code}
-                                </span>
-                                <span className="text-xs text-[var(--text-secondary)]">
-                                  · {m.label}
-                                </span>
-                              </div>
-                              <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                                {m.shortHint}
-                              </p>
-                            </div>
-                            {experienceMode === m.id && (
-                              <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.75} />
-                            )}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    {onOpenSkillLibrary && (
-                      <>
-                        <div className="my-1 border-t border-[var(--border-hairline)]" />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setModeOpen(false);
-                            onOpenSkillLibrary();
-                          }}
-                          className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]"
-                        >
-                          <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />
-                          <span>Mở Thư viện Kỹ năng (01–07)</span>
-                        </button>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
           </div>
 
           {/* Right: Compact Auto / Model Picker neatly beside Circular Send / Stop */}
@@ -1143,7 +1286,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={onSend}
+                onClick={triggerSend}
                 disabled={!canSend}
                 aria-label="Gửi tin nhắn"
                 className="ml-0.5 flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-30 md:min-h-0 md:min-w-0 md:h-8 md:w-8"

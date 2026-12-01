@@ -730,6 +730,12 @@ export function searchCommandPalette(params: {
       desc: 'Tạo/sửa ảnh, tạo video 16:9 / 9:16 và chuyển ghi âm',
     },
     {
+      id: 'open-office-hub',
+      scope: 'docs' as const,
+      label: 'Mở Google Workspace & Office',
+      desc: 'Google Drive, Google Sheets, Google Slides, Excel (.xlsx) và Word (.docx)',
+    },
+    {
       id: 'open-automation',
       scope: 'work' as const,
       label: 'Mở Tự động hóa',
@@ -748,10 +754,34 @@ export function searchCommandPalette(params: {
       desc: '7 nhóm năng lực RON-SHO & ma trận trạng thái Runtime thật',
     },
     {
+      id: 'open-teach-task',
+      scope: 'ai' as const,
+      label: 'Dạy AI một công việc (Teach a Task)',
+      desc: 'Ghi nhận thao tác thật, trích xuất quy trình, Replay & kiểm chứng trước khi chấp nhận',
+    },
+    {
+      id: 'open-workforce',
+      scope: 'work' as const,
+      label: 'Đội AI & Phân công (Workforce)',
+      desc: 'Tái sử dụng Vai trò AI hiện hữu, phê duyệt Recruiter, bàn giao Read-back & Auditor',
+    },
+    {
       id: 'open-settings',
       scope: 'work' as const,
       label: 'Mở Cài đặt',
-      desc: 'Nhà cung cấp AI, API Key, Sao lưu & Nhật ký',
+      desc: 'Nhà cung cấp AI, API Key, Firestore Sync, Sao lưu & Nhật ký',
+    },
+    {
+      id: 'copy-share-url',
+      scope: 'work' as const,
+      label: 'Sao chép liên kết chia sẻ ứng dụng',
+      desc: 'Lấy URL trực tiếp của không gian làm việc để chia sẻ và kiểm thử ngay',
+    },
+    {
+      id: 'replay-onboarding-tour',
+      scope: 'work' as const,
+      label: 'Xem lại hướng dẫn làm quen (Guided Tour)',
+      desc: 'Mở lại hướng dẫn từng bước giới thiệu Sidebar, Command Palette và AI Chat',
     },
     {
       id: 'toggle-focus-mode',

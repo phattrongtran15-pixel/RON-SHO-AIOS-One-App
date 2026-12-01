@@ -1,0 +1,337 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private profile document for an authenticated RON-SHO workspace user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display name shown inside the user's private workspace."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Private email address strictly restricted to owner access."
+        },
+        "createdAt": {
+          "type": "number",
+          "description": "Creation epoch timestamp in milliseconds."
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Last update epoch timestamp in milliseconds."
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-validated Firestore timestamp."
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt", "syncedAt"]
+    },
+    "WorkspaceProject": {
+      "title": "WorkspaceProject",
+      "description": "A project folder grouping workspace documents and chat sessions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "name", "description", "createdAt", "updatedAt", "syncedAt"]
+    },
+    "WorkspacePage": {
+      "title": "WorkspacePage",
+      "description": "A Markdown document page persisted inside a user's workspace.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 200000
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 12 short string tags."
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "highPriority": {
+          "type": "boolean"
+        },
+        "versions": {
+          "type": "array",
+          "description": "Up to 10 compact version snapshots."
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "projectId", "title", "content", "tags", "pinned", "highPriority", "versions", "createdAt", "updatedAt", "syncedAt"]
+    },
+    "ChatSession": {
+      "title": "ChatSession",
+      "description": "An AI Co-Pilot conversation thread synced across devices.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "roleId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "webSearchEnabled": {
+          "type": "boolean"
+        },
+        "strictSourcesOnly": {
+          "type": "boolean"
+        },
+        "activeContextIds": {
+          "type": "array",
+          "description": "Up to 20 context block IDs."
+        },
+        "messages": {
+          "type": "array",
+          "description": "Up to 60 compact conversation turns without raw binary payloads."
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "projectId",
+        "title",
+        "pinned",
+        "model",
+        "roleId",
+        "webSearchEnabled",
+        "strictSourcesOnly",
+        "activeContextIds",
+        "messages",
+        "createdAt",
+        "updatedAt",
+        "syncedAt"
+      ]
+    },
+    "MediaAssetMeta": {
+      "title": "MediaAssetMeta",
+      "description": "Metadata and text transcript record for generated studio assets (no raw binary blobs).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["image", "video", "transcript"]
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "aspectRatio": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "summaryText": {
+          "type": "string",
+          "maxLength": 50000
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "kind", "prompt", "model", "aspectRatio", "mimeType", "summaryText", "createdAt", "syncedAt"]
+    },
+    "AutomationItem": {
+      "title": "AutomationItem",
+      "description": "Synced automation Pipeline or Trigger configuration owned by a user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["pipeline", "trigger"]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "payloadJson": {
+          "type": "string",
+          "maxLength": 50000
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "kind", "name", "payloadJson", "createdAt", "updatedAt", "syncedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile root document enforcing owner isolation and parent existence."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/WorkspaceProject" },
+      "description": "User-owned workspace projects."
+    },
+    "/users/{userId}/pages/{pageId}": {
+      "schema": { "$ref": "#/entities/WorkspacePage" },
+      "description": "User-owned workspace Markdown pages."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/ChatSession" },
+      "description": "User-owned AI Co-Pilot conversation sessions."
+    },
+    "/users/{userId}/media_assets/{assetId}": {
+      "schema": { "$ref": "#/entities/MediaAssetMeta" },
+      "description": "User-owned metadata records for Studio Media outputs."
+    },
+    "/users/{userId}/automations/{automationId}": {
+      "schema": { "$ref": "#/entities/AutomationItem" },
+      "description": "User-owned automation pipelines and triggers."
+    }
+  }
+}

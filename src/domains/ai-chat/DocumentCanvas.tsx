@@ -5,15 +5,19 @@ import {
   AlertTriangle,
   ArrowLeft,
   BarChart3,
+  Bold,
   Check,
   CheckSquare,
   Code2,
+  Columns2,
   Copy,
   Download,
   Edit3,
+  Eraser,
   Eye,
   FileText,
   FileUp,
+  Flag,
   Focus,
   GitBranch,
   Heading1,
@@ -23,8 +27,10 @@ import {
   History,
   Image as ImageIcon,
   Info,
+  Italic,
   Lightbulb,
   Link2,
+  List,
   ListTree,
   Loader2,
   Maximize2,
@@ -35,8 +41,10 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Plus,
+  Redo2,
   RotateCcw,
   Save,
+  Search,
   Settings,
   Sparkles,
   Star,
@@ -44,6 +52,7 @@ import {
   Tag,
   Trash2,
   Type,
+  Undo2,
   X,
 } from 'lucide-react';
 import {
@@ -63,12 +72,19 @@ import {
   removeDocumentTag,
   splitContentByAiAuthorship,
   stripAiContentMarkers,
-  toggleChecklistItemInMarkdown,
   wrapAiGeneratedContent,
   type TocHeading,
 } from '../../core/logic';
+import {
+  detectExternalEditConflict,
+  sanitizeOrphanedAiMarkers,
+  shouldCreateAutoVersion,
+  toggleChecklistItemSafely,
+} from '../../core/shipCheckpoints';
 import { extractTextFromFile, readFileAsDataUrl } from '../../core/pdfExtract';
+import { buildWordDocxBlob } from '../../core/officeCodec';
 import type { Project, WorkspacePage } from '../../core/types';
+import type { RecordedActionType } from '../../core/teachTask';
 import { computeLineDiff } from '../../core/workspaceV3';
 import { DiagramBlock } from './DiagramBlock';
 import { DocumentAnalyticsPanel } from './DocumentAnalyticsPanel';
@@ -100,6 +116,16 @@ interface DocumentCanvasProps {
   onCreatePage: () => void;
   onOpenSettings: () => void;
   onNotify: (msg: string) => void;
+  onRecordWorkspaceEvent?: (event: {
+    actionType: RecordedActionType;
+    semanticTarget: string;
+    inputRef: string;
+    beforeState: string;
+    afterState: string;
+    expectedEffect: string;
+    actualObservedEffect: string;
+    evidenceRef: string;
+  }) => void;
 }
 
 interface EditorSlashItem {
@@ -137,8 +163,9 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   onCreatePage,
   onOpenSettings,
   onNotify,
+  onRecordWorkspaceEvent,
 }) => {
-  const [mode, setMode] = useState<'view' | 'edit'>('view');
+  const [mode, setMode] = useState<'view' | 'split' | 'edit'>('view');
   const [fullWidth, setFullWidth] = useState<boolean>(() => {
     try {
       return localStorage.getItem(FULL_WIDTH_STORAGE_KEY) === 'true';
@@ -162,6 +189,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   });
   const [customTagOpen, setCustomTagOpen] = useState(false);
   const [customTagInput, setCustomTagInput] = useState('');
+  const [tagsPanelOpen, setTagsPanelOpen] = useState(false);
   const [dismissedTags, setDismissedTags] = useState<string[]>([]);
   const [mobileTocOpen, setMobileTocOpen] = useState(false);
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
@@ -169,6 +197,13 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [compareVersionNum, setCompareVersionNum] = useState<number | null>(null);
   const [analyticsOpen, setAnalyticsOpen] = useState(false);
+  const [findBarOpen, setFindBarOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findMatchIdx, setFindMatchIdx] = useState(0);
+  const [externalConflict, setExternalConflict] = useState<{
+    remoteTitle: string;
+    remoteContent: string;
+  } | null>(null);
   const [copiedCodeIdx, setCopiedCodeIdx] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [embedModalOpen, setEmbedModalOpen] = useState(false);
@@ -178,23 +213,45 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     query: string;
     startIndex: number;
     cursorIndex: number;
-  }>({ open: false, query: '', startIndex: -1, cursorIndex: 0 });
+    topPx: number;
+  }>({ open: false, query: '', startIndex: -1, cursorIndex: 0, topPx: 44 });
   const [slashIndex, setSlashIndex] = useState(0);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const docContainerRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const lastPageIdRef = useRef<string | null>(null);
+
+  // Per-page Undo/Redo stacks & auto-version timestamp
+  const undoStackRef = useRef<string[]>([]);
+  const redoStackRef = useRef<string[]>([]);
+  const [undoRedoTick, setUndoRedoTick] = useState(0);
+  const lastAutoVersionAtRef = useRef<number>(0);
 
   // Debounced auto-save draft state & reading progress
   const [draftTitle, setDraftTitle] = useState(page?.title ?? '');
   const [draftContent, setDraftContent] = useState(page?.content ?? '');
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [scrollProgressPct, setScrollProgressPct] = useState(0);
+
+  const draftTitleRef = useRef(draftTitle);
+  draftTitleRef.current = draftTitle;
+  const draftContentRef = useRef(draftContent);
+  draftContentRef.current = draftContent;
+
+  const dirtyTitleRef = useRef(false);
+  const dirtyContentRef = useRef(false);
+  const isComposingRef = useRef(false);
+  const inFlightSaveCountRef = useRef(0);
+  const lastSavedTitleRef = useRef<string>(page?.title ?? '');
+  const lastSavedContentRef = useRef<string>(page?.content ?? '');
+  const pageRef = useRef(page);
+  pageRef.current = page;
 
   const pendingPatchRef = useRef<{
     pageId: string;
@@ -204,7 +261,38 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const onUpdatePageRef = useRef(onUpdatePage);
   onUpdatePageRef.current = onUpdatePage;
 
+  const onRecordRef = useRef(onRecordWorkspaceEvent);
+  onRecordRef.current = onRecordWorkspaceEvent;
+
+  const pushUndoSnapshot = (prevVal: string) => {
+    const stack = undoStackRef.current;
+    if (stack[stack.length - 1] === prevVal) return;
+    stack.push(prevVal);
+    if (stack.length > 50) stack.shift();
+    redoStackRef.current = [];
+    setUndoRedoTick((t) => t + 1);
+  };
+
+  const applyUndo = () => {
+    const prevVal = undoStackRef.current.pop();
+    if (prevVal === undefined) return;
+    redoStackRef.current.push(draftContentRef.current);
+    dirtyContentRef.current = true;
+    setDraftContent(prevVal);
+    setUndoRedoTick((t) => t + 1);
+  };
+
+  const applyRedo = () => {
+    const nextVal = redoStackRef.current.pop();
+    if (nextVal === undefined) return;
+    undoStackRef.current.push(draftContentRef.current);
+    dirtyContentRef.current = true;
+    setDraftContent(nextVal);
+    setUndoRedoTick((t) => t + 1);
+  };
+
   const flushPendingSave = async () => {
+    if (isComposingRef.current) return;
     if (debounceTimerRef.current) {
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
@@ -212,22 +300,114 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     const pending = pendingPatchRef.current;
     if (!pending) return;
     pendingPatchRef.current = null;
+
+    const prevTitle = lastSavedTitleRef.current;
+    const prevContent = lastSavedContentRef.current;
+    const savedTitle = pending.patch.title;
+    const rawSavedContent = pending.patch.content;
+    const savedContent =
+      rawSavedContent !== undefined ? sanitizeOrphanedAiMarkers(rawSavedContent) : undefined;
+
+    const finalPatch: Partial<WorkspacePage> = {
+      ...pending.patch,
+      updatedAt: Date.now(),
+    };
+    if (savedContent !== undefined) {
+      finalPatch.content = savedContent;
+      if (savedContent !== rawSavedContent) {
+        setDraftContent(savedContent);
+      }
+    }
+
+    // Auto-create version snapshot during sustained human editing
+    const currentPageObj = pageRef.current;
+    if (
+      currentPageObj &&
+      currentPageObj.id === pending.pageId &&
+      savedContent !== undefined &&
+      shouldCreateAutoVersion({
+        lastVersionAt: lastAutoVersionAtRef.current,
+        prevContent,
+        nextContent: savedContent,
+      })
+    ) {
+      const nextVersions = createRevisionSnapshot(
+        {
+          ...currentPageObj,
+          title: savedTitle ?? currentPageObj.title,
+          content: prevContent,
+        },
+        'Tự động lưu mốc chỉnh sửa',
+      );
+      finalPatch.versions = nextVersions;
+      lastAutoVersionAtRef.current = Date.now();
+    }
+
+    if (savedTitle !== undefined) lastSavedTitleRef.current = savedTitle;
+    if (savedContent !== undefined) lastSavedContentRef.current = savedContent;
+
+    inFlightSaveCountRef.current += 1;
     try {
-      await onUpdatePageRef.current(pending.pageId, {
-        ...pending.patch,
-        updatedAt: Date.now(),
-      });
-      setSaveStatus('saved');
+      await onUpdatePageRef.current(pending.pageId, finalPatch);
+      if (savedTitle !== undefined && draftTitleRef.current === savedTitle) {
+        dirtyTitleRef.current = false;
+      }
+      if (
+        savedContent !== undefined &&
+        (draftContentRef.current === savedContent || draftContentRef.current === rawSavedContent)
+      ) {
+        dirtyContentRef.current = false;
+      }
+      if (!dirtyTitleRef.current && !dirtyContentRef.current && !pendingPatchRef.current) {
+        setSaveStatus('saved');
+      }
+      if (onRecordRef.current) {
+        if (savedTitle !== undefined && savedTitle !== prevTitle) {
+          onRecordRef.current({
+            actionType: 'set_title',
+            semanticTarget: 'Tiêu đề trang tài liệu',
+            inputRef: savedTitle,
+            beforeState: `title="${prevTitle || '(trống)'}"`,
+            afterState: `title="${savedTitle}"`,
+            expectedEffect: 'Tiêu đề trang được lưu vào IndexedDB',
+            actualObservedEffect: `Đã lưu tiêu đề "${savedTitle}"`,
+            evidenceRef: `page:${pending.pageId}`,
+          });
+        }
+        if (savedContent !== undefined && savedContent !== prevContent) {
+          const prevChecks = (prevContent.match(/^\s*[-*]\s+\[[ xX]\]/gm) ?? []).length;
+          const nextChecks = (savedContent.match(/^\s*[-*]\s+\[[ xX]\]/gm) ?? []).length;
+          const isChecklistAdd = nextChecks > prevChecks;
+          onRecordRef.current({
+            actionType: isChecklistAdd ? 'generate_checklist' : 'set_content',
+            semanticTarget: isChecklistAdd
+              ? 'Danh sách kiểm tra (Checklist) trong tài liệu'
+              : 'Nội dung chính của trang tài liệu',
+            inputRef: savedContent.slice(0, 140),
+            beforeState: `${prevContent.length} ký tự (${prevChecks} mục checklist)`,
+            afterState: `${savedContent.length} ký tự (${nextChecks} mục checklist)`,
+            expectedEffect: isChecklistAdd
+              ? 'Chèn danh sách checklist vào trang'
+              : 'Lưu nội dung Markdown vào trang',
+            actualObservedEffect: `Trang hiện có ${savedContent.length} ký tự và ${nextChecks} mục checklist`,
+            evidenceRef: `page:${pending.pageId}`,
+          });
+        }
+      }
     } catch {
       setSaveStatus('idle');
+    } finally {
+      inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
     }
   };
 
-  // Debounced auto-save via useEffect watching draftTitle & draftContent -> Dexie.js
+  // Debounced auto-save triggered ONLY by local user edits (never bounced by Dexie echoes)
   useEffect(() => {
     if (!page || lastPageIdRef.current !== page.id) return;
-    const titleDirty = draftTitle !== page.title;
-    const contentDirty = draftContent !== page.content;
+    if (isComposingRef.current) return;
+
+    const titleDirty = dirtyTitleRef.current && draftTitle !== lastSavedTitleRef.current;
+    const contentDirty = dirtyContentRef.current && draftContent !== lastSavedContentRef.current;
 
     if (!titleDirty && !contentDirty) {
       if (pendingPatchRef.current?.pageId === page.id) {
@@ -254,7 +434,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         debounceTimerRef.current = null;
       }
     };
-  }, [page?.id, page?.title, page?.content, draftTitle, draftContent]);
+  }, [page?.id, draftTitle, draftContent]);
 
   // Flush any pending draft cleanly on unmount
   useEffect(() => {
@@ -274,21 +454,39 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     };
   }, []);
 
-  // Sync external updates (AI tools, version restore, checkbox toggles) when no local dirty keystrokes are pending
+  // Sync external updates (AI tools, cloud sync, version restore, checkbox toggles) + detect unsaved local conflicts
   useEffect(() => {
-    if (!page) return;
+    if (!page || lastPageIdRef.current !== page.id) return;
+    if (inFlightSaveCountRef.current > 0 || isComposingRef.current) return;
+
+    const hasConflict = detectExternalEditConflict({
+      isLocalDirty: dirtyContentRef.current || dirtyTitleRef.current,
+      remoteContent: page.content,
+      lastSavedContent: lastSavedContentRef.current,
+      localDraftContent: draftContentRef.current,
+    });
+    if (hasConflict) {
+      setExternalConflict({
+        remoteTitle: page.title,
+        remoteContent: page.content,
+      });
+      return;
+    }
+
     if (
-      !pendingPatchRef.current ||
-      pendingPatchRef.current.pageId !== page.id ||
-      pendingPatchRef.current.patch.title === undefined
+      !dirtyTitleRef.current &&
+      page.title !== lastSavedTitleRef.current &&
+      page.title !== draftTitleRef.current
     ) {
+      lastSavedTitleRef.current = page.title;
       setDraftTitle(page.title);
     }
     if (
-      !pendingPatchRef.current ||
-      pendingPatchRef.current.pageId !== page.id ||
-      pendingPatchRef.current.patch.content === undefined
+      !dirtyContentRef.current &&
+      page.content !== lastSavedContentRef.current &&
+      page.content !== draftContentRef.current
     ) {
+      lastSavedContentRef.current = page.content;
       setDraftContent(page.content);
     }
   }, [page?.id, page?.title, page?.content]);
@@ -352,9 +550,14 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     if (lastPageIdRef.current !== page.id) {
       // Flush previous page edits before switching
       if (pendingPatchRef.current && pendingPatchRef.current.pageId !== page.id) {
+        isComposingRef.current = false;
         void flushPendingSave();
       }
       lastPageIdRef.current = page.id;
+      dirtyTitleRef.current = false;
+      dirtyContentRef.current = false;
+      lastSavedTitleRef.current = page.title;
+      lastSavedContentRef.current = page.content;
       setDraftTitle(page.title);
       setDraftContent(page.content);
       setSaveStatus('idle');
@@ -364,17 +567,43 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
       setMoreMenuOpen(false);
       setMobileTocOpen(false);
       setCustomTagOpen(false);
+      setTagsPanelOpen(false);
       setCustomTagInput('');
       setDismissedTags([]);
+      setExternalConflict(null);
+      setFindBarOpen(false);
+      setFindQuery('');
+      setFindMatchIdx(0);
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      lastAutoVersionAtRef.current = 0;
+      setUndoRedoTick((t) => t + 1);
       setScannedHeadings([]);
       setActiveHeadingId(null);
-      setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0 });
+      setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0, topPx: 44 });
       setMode(page.content.trim().length === 0 ? 'edit' : 'view');
       if (scrollContainerRef.current) {
         scrollContainerRef.current.scrollTop = 0;
       }
     }
   }, [page?.id]);
+
+  // Keyboard shortcuts: Ctrl+E (cycle View / Split / Edit), Ctrl+F (Find in page)
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        void flushPendingSave();
+        setMode((m) => (m === 'view' ? 'split' : m === 'split' ? 'edit' : 'view'));
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setFindBarOpen(true);
+        requestAnimationFrame(() => findInputRef.current?.focus());
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, []);
 
   // Reading progress is tracked and rendered by <ProgressBar /> below the topbar.
 
@@ -422,13 +651,21 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     };
   }, [moreMenuOpen]);
 
-  // Auto-grow editor textarea smoothly with spacious Notion-grade height
+  // Auto-grow editor textarea smoothly while preserving scroll position (prevents jump while typing)
   useEffect(() => {
-    if (mode !== 'edit') return;
+    if (mode !== 'edit' && mode !== 'split') return;
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.max(el.scrollHeight, 520)}px`;
+    const scroller = scrollContainerRef.current;
+    const prevScrollTop = scroller?.scrollTop ?? 0;
+    const nextHeight = Math.max(el.scrollHeight, 520);
+    if (el.offsetHeight < nextHeight || Math.abs(el.offsetHeight - nextHeight) > 48) {
+      el.style.height = 'auto';
+      el.style.height = `${Math.max(el.scrollHeight, 520)}px`;
+      if (scroller) {
+        scroller.scrollTop = prevScrollTop;
+      }
+    }
   }, [draftContent, mode]);
 
   const sortedVersions = useMemo(() => {
@@ -519,6 +756,21 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     }
   };
 
+  const findMatches = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!q) return [] as number[];
+    const haystack = draftContent.toLowerCase();
+    const indices: number[] = [];
+    let pos = 0;
+    while (pos < haystack.length) {
+      const idx = haystack.indexOf(q, pos);
+      if (idx === -1) break;
+      indices.push(idx);
+      pos = idx + Math.max(1, q.length);
+    }
+    return indices;
+  }, [draftContent, findQuery]);
+
   if (!page) {
     return (
       <div className="flex h-full flex-col bg-[var(--bg-canvas)]">
@@ -581,7 +833,10 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     const start = slashState.startIndex >= 0 ? slashState.startIndex : base.length;
     const end = slashState.cursorIndex >= start ? slashState.cursorIndex : start;
     const next = base.slice(0, start) + snippet + base.slice(end);
-    setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0 });
+    setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0, topPx: 44 });
+    pushUndoSnapshot(base);
+    dirtyContentRef.current = false;
+    lastSavedContentRef.current = next;
     setDraftContent(next);
     pendingPatchRef.current = null;
     if (debounceTimerRef.current) {
@@ -589,8 +844,13 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
       debounceTimerRef.current = null;
     }
     setSaveStatus('saving');
-    await onUpdatePage(page.id, { content: next, updatedAt: Date.now() });
-    setSaveStatus('saved');
+    inFlightSaveCountRef.current += 1;
+    try {
+      await onUpdatePage(page.id, { content: next, updatedAt: Date.now() });
+      setSaveStatus('saved');
+    } finally {
+      inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
+    }
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (el) {
@@ -607,18 +867,29 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     const start = slashState.startIndex;
     const end = Math.max(start, slashState.cursorIndex);
     const next = base.slice(0, start) + base.slice(end);
-    setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0 });
+    setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0, topPx: 44 });
+    pushUndoSnapshot(base);
+    dirtyContentRef.current = false;
+    lastSavedContentRef.current = next;
     setDraftContent(next);
-    await onUpdatePage(page.id, { content: next, updatedAt: Date.now() });
+    inFlightSaveCountRef.current += 1;
+    try {
+      await onUpdatePage(page.id, { content: next, updatedAt: Date.now() });
+    } finally {
+      inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
+    }
   };
 
   const insertSnippet = async (snippet: string) => {
     const el = textareaRef.current;
     const base = draftContent;
-    if (mode === 'edit' && el) {
+    pushUndoSnapshot(base);
+    if ((mode === 'edit' || mode === 'split') && el) {
       const start = el.selectionStart ?? base.length;
       const end = el.selectionEnd ?? base.length;
       const next = base.slice(0, start) + snippet + base.slice(end);
+      dirtyContentRef.current = false;
+      lastSavedContentRef.current = next;
       setDraftContent(next);
       pendingPatchRef.current = null;
       if (debounceTimerRef.current) {
@@ -626,8 +897,13 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         debounceTimerRef.current = null;
       }
       setSaveStatus('saving');
-      await onUpdatePage(page.id, { content: next, updatedAt: Date.now() });
-      setSaveStatus('saved');
+      inFlightSaveCountRef.current += 1;
+      try {
+        await onUpdatePage(page.id, { content: next, updatedAt: Date.now() });
+        setSaveStatus('saved');
+      } finally {
+        inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
+      }
       requestAnimationFrame(() => {
         el.focus();
         el.setSelectionRange(start + snippet.length, start + snippet.length);
@@ -635,13 +911,20 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     } else {
       const sep = base.trim() ? '\n\n' : '';
       const next = `${base.trimEnd()}${sep}${snippet}`;
+      dirtyContentRef.current = false;
+      lastSavedContentRef.current = next;
       setDraftContent(next);
       setSaveStatus('saving');
-      await onUpdatePage(page.id, {
-        content: next,
-        updatedAt: Date.now(),
-      });
-      setSaveStatus('saved');
+      inFlightSaveCountRef.current += 1;
+      try {
+        await onUpdatePage(page.id, {
+          content: next,
+          updatedAt: Date.now(),
+        });
+        setSaveStatus('saved');
+      } finally {
+        inFlightSaveCountRef.current = Math.max(0, inFlightSaveCountRef.current - 1);
+      }
       setMode('edit');
     }
   };
@@ -871,37 +1154,112 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const basicSlashItems = filteredSlashItems.filter((i) => i.tier === 'basic');
   const orderedSlashItems = [...aiSlashItems, ...basicSlashItems];
 
+  const wrapEditorSelection = (prefix: string, suffix: string, placeholder: string) => {
+    const el = textareaRef.current;
+    const base = draftContentRef.current;
+    pushUndoSnapshot(base);
+    const start = el?.selectionStart ?? base.length;
+    const end = el?.selectionEnd ?? base.length;
+    const selected = base.slice(start, end) || placeholder;
+    const next = base.slice(0, start) + prefix + selected + suffix + base.slice(end);
+    dirtyContentRef.current = true;
+    setDraftContent(next);
+    requestAnimationFrame(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(start + prefix.length, start + prefix.length + selected.length);
+      }
+    });
+  };
+
+  const jumpToFindMatch = (nextIdx: number) => {
+    if (findMatches.length === 0) return;
+    const normalized = ((nextIdx % findMatches.length) + findMatches.length) % findMatches.length;
+    setFindMatchIdx(normalized);
+    const charPos = findMatches[normalized];
+    if (mode === 'view') {
+      setMode('split');
+    }
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(charPos, charPos + findQuery.trim().length);
+      }
+    });
+  };
+
   const handleEditorChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
     const cursor = e.target.selectionStart ?? val.length;
+    pushUndoSnapshot(draftContentRef.current);
+    dirtyContentRef.current = true;
     setDraftContent(val);
+
+    if (isComposingRef.current) return;
 
     const detected = detectEditorSlashQuery(val, cursor);
     if (detected.active) {
+      const linesBefore = val.slice(0, cursor).split('\n').length;
+      const lineHeight = focusMode ? 31 : 26;
+      const computedTop = Math.min(Math.max(linesBefore * lineHeight + 8, 36), 460);
       setSlashState({
         open: true,
         query: detected.query,
         startIndex: detected.startIndex,
         cursorIndex: cursor,
+        topPx: computedTop,
       });
       setSlashIndex(0);
     } else if (slashState.open) {
-      setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0 });
+      setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0, topPx: 44 });
     }
   };
 
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || isComposingRef.current) return;
+
+    // Formatting & Undo/Redo keyboard shortcuts
+    if (e.ctrlKey || e.metaKey) {
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        applyUndo();
+        return;
+      }
+      if ((key === 'z' && e.shiftKey) || key === 'y') {
+        e.preventDefault();
+        applyRedo();
+        return;
+      }
+      if (key === 'b') {
+        e.preventDefault();
+        wrapEditorSelection('**', '**', 'chữ đậm');
+        return;
+      }
+      if (key === 'i') {
+        e.preventDefault();
+        wrapEditorSelection('*', '*', 'chữ nghiêng');
+        return;
+      }
+      if (key === 'l' && e.shiftKey) {
+        e.preventDefault();
+        wrapEditorSelection('[', '](https://)', 'liên kết');
+        return;
+      }
+    }
+
     if (!slashState.open || orderedSlashItems.length === 0) {
       if (e.key === 'Escape' && slashState.open) {
         e.preventDefault();
-        setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0 });
+        setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0, topPx: 44 });
       }
       return;
     }
 
     if (e.key === 'Escape') {
       e.preventDefault();
-      setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0 });
+      setSlashState({ open: false, query: '', startIndex: -1, cursorIndex: 0, topPx: 44 });
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSlashIndex((i) => (i + 1) % orderedSlashItems.length);
@@ -944,6 +1302,12 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         const tableMd = csvToMarkdownTable(extracted);
         await insertSnippet(`\n\n### Bảng dữ liệu: ${file.name}\n\n${tableMd}\n\n`);
         onNotify(`Đã chuyển đổi CSV “${file.name}” thành bảng Markdown.`);
+      } else if (ext === 'xlsx' || ext === 'xls') {
+        await insertSnippet(`\n\n### Bảng tính Excel: ${file.name}\n\n${extracted.slice(0, 24000).trim()}\n\n`);
+        onNotify(`Đã nhập dữ liệu Excel “${file.name}” vào tài liệu.`);
+      } else if (ext === 'docx') {
+        await insertSnippet(`\n\n### Tài liệu Word: ${file.name}\n\n${extracted.slice(0, 24000).trim()}\n\n`);
+        onNotify(`Đã trích xuất nội dung Word “${file.name}” vào tài liệu.`);
       } else if (ext === 'md' || ext === 'markdown' || ext === 'txt') {
         await insertSnippet(`\n\n${extracted.trim()}\n\n`);
         onNotify(`Đã nhập nội dung từ “${file.name}”.`);
@@ -1017,8 +1381,19 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const handleSaveRevision = async () => {
     const versions = createRevisionSnapshot(page, 'Lưu thủ công');
     await onUpdatePage(page.id, { versions, updatedAt: Date.now() });
+    const latestVer = versions[versions.length - 1].version;
+    onRecordRef.current?.({
+      actionType: 'save_document',
+      semanticTarget: `Lưu mốc lịch sử v${latestVer}`,
+      inputRef: `v${latestVer}`,
+      beforeState: `${page.versions.length} phiên bản`,
+      afterState: `${versions.length} phiên bản (v${latestVer})`,
+      expectedEffect: 'Lưu bản chụp phiên bản tài liệu vào IndexedDB',
+      actualObservedEffect: `Đã lưu mốc lịch sử v${latestVer}`,
+      evidenceRef: `page:${page.id}@v${latestVer}`,
+    });
     setMoreMenuOpen(false);
-    onNotify(`Đã lưu mốc lịch sử v${versions[versions.length - 1].version}.`);
+    onNotify(`Đã lưu mốc lịch sử v${latestVer}.`);
   };
 
   const handleRestoreVersion = async (versionNumber: number) => {
@@ -1052,7 +1427,40 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     a.download = `${slug}.md`;
     a.click();
     URL.revokeObjectURL(url);
+    onRecordRef.current?.({
+      actionType: 'export_markdown',
+      semanticTarget: `Xuất tệp Markdown ${slug}.md`,
+      inputRef: `${slug}.md`,
+      beforeState: `Tài liệu "${page.title || 'Trang chưa đặt tên'}"`,
+      afterState: `Đã xuất ${slug}.md (${fullMd.length} ký tự)`,
+      expectedEffect: 'Tạo và tải tệp Markdown khớp tài liệu hiện tại',
+      actualObservedEffect: `Đã xuất tệp ${slug}.md (${fullMd.length} ký tự)`,
+      evidenceRef: `export:${slug}.md`,
+    });
     onNotify(`Đã xuất tệp ${slug}.md.`);
+  };
+
+  const handleExportDocx = async () => {
+    try {
+      const cleanBody = stripAiContentMarkers(page.content);
+      const blob = await buildWordDocxBlob(page.title || 'Trang chưa đặt tên', cleanBody);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const slug =
+        (page.title || 'tai-lieu')
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/(^-|-$)/g, '') || 'tai-lieu';
+      a.href = url;
+      a.download = `${slug}.docx`;
+      a.click();
+      URL.revokeObjectURL(url);
+      onNotify(`Đã xuất tệp Word ${slug}.docx.`);
+    } catch {
+      onNotify('Không thể xuất tệp Word (.docx).');
+    }
   };
 
   const handleAddTag = async (rawTag: string) => {
@@ -1150,7 +1558,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*,.pdf,.md,.markdown,.txt,.csv,.json,.ts,.tsx,.js,.jsx,.py,.html,.css,.sql,.yaml,.yml"
+        accept="image/*,.pdf,.xlsx,.xls,.docx,.md,.markdown,.txt,.csv,.json,.ts,.tsx,.js,.jsx,.py,.html,.css,.sql,.yaml,.yml"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -1167,7 +1575,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               Thả tệp vào trang tài liệu
             </p>
             <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-              Hỗ trợ Ảnh, PDF, bảng CSV, Markdown, JSON và mã nguồn
+              Hỗ trợ Ảnh, PDF, Excel (.xlsx), Word (.docx), CSV, Markdown và mã nguồn
             </p>
           </div>
         </div>
@@ -1274,32 +1682,69 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
           </nav>
         </div>
 
-        {/* Right: Max 4 Primary Actions (Xem/Soạn · Yêu thích · Xuất .md · AI Co-Pilot) + (...) + Mobile 1-tap Settings */}
-        <div className="flex shrink-0 items-center gap-0.5 md:gap-1">
-          {/* 1. Chế độ Xem / Soạn */}
-          <button
-            type="button"
-            onClick={() => {
-              void flushPendingSave();
-              setMode((m) => (m === 'view' ? 'edit' : 'view'));
-            }}
-            aria-label={mode === 'view' ? 'Chuyển sang chế độ Soạn thảo' : 'Chuyển sang chế độ Xem'}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] whitespace-nowrap md:min-h-0 md:min-w-0 md:h-[30px] md:px-2.5"
+        {/* Right: Serene Notion-Style Topbar (View/Split/Edit switch · Star · Co-Pilot · ...) */}
+        <div className="flex shrink-0 items-center gap-1">
+          {/* 1. 3-Way Segmented Switch: Xem · Chia đôi · Soạn (Ctrl+E) */}
+          <div
+            role="group"
+            aria-label="Chế độ hiển thị tài liệu"
+            className="inline-flex items-center rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-0.5"
           >
-            {mode === 'view' ? (
-              <>
-                <Edit3 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span className="hidden sm:inline">Soạn thảo</span>
-              </>
-            ) : (
-              <>
-                <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span className="hidden sm:inline">Xem</span>
-              </>
-            )}
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                void flushPendingSave();
+                setMode('view');
+              }}
+              aria-pressed={mode === 'view'}
+              title="Chế độ Xem (Ctrl+E)"
+              className={`inline-flex h-[26px] items-center gap-1 rounded-[6px] px-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                mode === 'view'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span className="hidden sm:inline">Xem</span>
+            </button>
+            <button
+              type="button"
+              data-testid="mode-split-btn"
+              onClick={() => {
+                void flushPendingSave();
+                setMode('split');
+              }}
+              aria-pressed={mode === 'split'}
+              title="Chia đôi: Soạn + Xem trực tiếp (Ctrl+E)"
+              className={`hidden h-[26px] items-center gap-1 rounded-[6px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:inline-flex ${
+                mode === 'split'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Columns2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>Chia đôi</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void flushPendingSave();
+                setMode('edit');
+              }}
+              aria-pressed={mode === 'edit'}
+              title="Chế độ Soạn thảo (Ctrl+E)"
+              className={`inline-flex h-[26px] items-center gap-1 rounded-[6px] px-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                mode === 'edit'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Edit3 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span className="hidden sm:inline">Soạn</span>
+            </button>
+          </div>
 
-          {/* 2. Yêu thích */}
+          {/* 2. Yêu thích (Star) */}
           <button
             type="button"
             onClick={() => onUpdatePage(page.id, { pinned: !page.pinned })}
@@ -1315,19 +1760,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             />
           </button>
 
-          {/* 3. Xuất .md */}
-          <button
-            type="button"
-            onClick={handleExportMd}
-            aria-label="Xuất tệp Markdown"
-            title="Xuất .md"
-            className="hidden h-[30px] items-center gap-1.5 rounded-[8px] px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap lg:inline-flex"
-          >
-            <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
-            <span>Xuất .md</span>
-          </button>
-
-          {/* 4. Mở / Đóng AI Co-Pilot */}
+          {/* 3. Mở / Đóng AI Co-Pilot */}
           <button
             type="button"
             onClick={onToggleCopilot}
@@ -1336,7 +1769,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-[8px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:min-h-0 md:min-w-0 md:h-[30px] md:px-2.5 ${
               copilotOpen
                 ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                : 'border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             {copilotOpen ? (
@@ -1358,14 +1791,14 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             <Settings className="h-4 w-4" strokeWidth={1.75} />
           </button>
 
-          {/* Secondary Actions Menu (...) */}
+          {/* All Secondary Page Tools tucked neatly inside (...) */}
           <div ref={moreMenuRef} className="relative">
             <button
               type="button"
               onClick={() => setMoreMenuOpen((v) => !v)}
               aria-expanded={moreMenuOpen}
               aria-label="Tùy chọn trang"
-              title="Tùy chọn thêm"
+              title="Tùy chọn trang"
               className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0 md:min-w-0 md:h-[30px] md:w-[30px]"
             >
               <MoreHorizontal className="h-4 w-4" strokeWidth={1.75} />
@@ -1373,15 +1806,56 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
 
             {moreMenuOpen && (
               <div
-                className="absolute right-0 top-full z-30 mt-1.5 w-56 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
+                className="absolute right-0 top-full z-30 mt-1.5 w-60 max-h-[80vh] overflow-y-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
                 style={{ boxShadow: 'var(--shadow-popover)' }}
                 role="menu"
               >
+                <div className="px-2.5 py-1 text-[10px] text-[var(--text-muted)] tabular-nums">
+                  Cập nhật {formatViDateTime(page.updatedAt)} · {docAnalytics.wordCount} từ · {docAnalytics.readingTimeLabel}
+                  {scrollProgressPct > 0 ? ` · ${scrollProgressPct}%` : ''}
+                </div>
+                <div className="my-1 border-t border-[var(--border-hairline)]" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setFindBarOpen(true);
+                    requestAnimationFrame(() => findInputRef.current?.focus());
+                  }}
+                  className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0 md:py-1.5"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Search className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>Tìm trong trang</span>
+                  </span>
+                  <kbd className="font-mono text-[10px] text-[var(--text-muted)]">Ctrl+F</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setTagsPanelOpen((v) => !v);
+                  }}
+                  className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0 md:py-1.5"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Tag className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>Quản lý thẻ tài liệu</span>
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                    {(page.tags ?? []).length}
+                  </span>
+                </button>
+
                 <button
                   type="button"
                   role="menuitem"
                   onClick={toggleFullWidth}
-                  className="flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0 md:py-2"
+                  className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0 md:py-1.5"
                 >
                   <span className="inline-flex items-center gap-2">
                     {fullWidth ? (
@@ -1402,10 +1876,10 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                   aria-checked={Boolean(page.highPriority)}
                   data-testid="menu-high-priority"
                   onClick={() => void handleToggleHighPriority(true)}
-                  className="flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0 md:py-2"
+                  className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0 md:py-1.5"
                 >
                   <span className="inline-flex items-center gap-2">
-                    <Star
+                    <Flag
                       className={`h-3.5 w-3.5 ${
                         page.highPriority
                           ? 'fill-red-500 text-red-500'
@@ -1413,7 +1887,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                       }`}
                       strokeWidth={1.75}
                     />
-                    <span>High-Priority</span>
+                    <span>Ưu tiên cao (High-Priority)</span>
                   </span>
                   <span
                     aria-hidden="true"
@@ -1627,10 +2101,23 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     setMoreMenuOpen(false);
                     handleExportMd();
                   }}
-                  className="flex min-h-[40px] w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] lg:hidden md:min-h-0 md:py-2"
+                  className="flex min-h-[40px] w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0 md:py-2"
                 >
                   <Download className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
-                  <span>Xuất tệp .md</span>
+                  <span>Xuất tệp Markdown (.md)</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    void handleExportDocx();
+                  }}
+                  className="flex min-h-[40px] w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0 md:py-2"
+                >
+                  <Download className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                  <span>Xuất tệp Word (.docx)</span>
                 </button>
 
                 {onDeletePage && (
@@ -1664,41 +2151,178 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         onProgressChange={setScrollProgressPct}
       />
 
-      {/* Multi-Input Rich Block Insert Bar (shown in Edit mode when not in Focus Mode) */}
-      {!focusMode && mode === 'edit' && (
+      {/* External Edit Conflict Banner (Non-Destructive) */}
+      {externalConflict && (
+        <div
+          role="alert"
+          data-testid="external-conflict-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/35 bg-amber-500/10 px-4 py-2 text-xs text-[var(--text-primary)] md:px-6"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" strokeWidth={1.75} />
+            <span>Trang này vừa có bản cập nhật mới từ Cloud hoặc AI trong khi bạn đang gõ dở.</span>
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setExternalConflict(null)}
+              className="rounded-md border border-[var(--border-strong)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-hover)]"
+            >
+              Giữ bản đang gõ
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                dirtyTitleRef.current = false;
+                dirtyContentRef.current = false;
+                lastSavedTitleRef.current = externalConflict.remoteTitle;
+                lastSavedContentRef.current = externalConflict.remoteContent;
+                setDraftTitle(externalConflict.remoteTitle);
+                setDraftContent(externalConflict.remoteContent);
+                setExternalConflict(null);
+                onNotify('Đã áp dụng bản cập nhật mới nhất.');
+              }}
+              className="rounded-md bg-[var(--btn-primary-bg)] px-2.5 py-1 text-xs font-semibold text-[var(--btn-primary-fg)]"
+            >
+              Áp dụng bản mới
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Inline Find-in-Page Bar (Ctrl+F) */}
+      {findBarOpen && (
+        <div
+          data-testid="doc-find-bar"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-1.5 text-xs md:px-6"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" strokeWidth={1.75} />
+            <input
+              ref={findInputRef}
+              type="text"
+              value={findQuery}
+              onChange={(e) => {
+                setFindQuery(e.target.value);
+                setFindMatchIdx(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  jumpToFindMatch(e.shiftKey ? findMatchIdx - 1 : findMatchIdx + 1);
+                } else if (e.key === 'Escape') {
+                  setFindBarOpen(false);
+                }
+              }}
+              placeholder="Tìm từ khóa trong tài liệu…"
+              aria-label="Tìm trong tài liệu"
+              className="w-full max-w-xs rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none"
+            />
+            <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+              {findQuery.trim()
+                ? `${findMatches.length > 0 ? findMatchIdx + 1 : 0}/${findMatches.length}`
+                : '0 kết quả'}
+            </span>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={findMatches.length === 0}
+              onClick={() => jumpToFindMatch(findMatchIdx - 1)}
+              className="rounded px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            >
+              Trước
+            </button>
+            <button
+              type="button"
+              disabled={findMatches.length === 0}
+              onClick={() => jumpToFindMatch(findMatchIdx + 1)}
+              className="rounded px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            >
+              Tiếp
+            </button>
+            <button
+              type="button"
+              onClick={() => setFindBarOpen(false)}
+              aria-label="Đóng thanh tìm kiếm"
+              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Quiet Compact Edit Formatting Strip (shown ONLY in Edit / Split mode) */}
+      {!focusMode && (mode === 'edit' || mode === 'split') && (
         <div
           data-testid="edit-rich-toolbar"
-          className="flex items-center justify-between gap-2 overflow-x-auto whitespace-nowrap border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/50 px-4 py-1.5 md:px-6"
+          data-undo-tick={undoRedoTick}
+          className="flex items-center justify-between gap-2 overflow-x-auto whitespace-nowrap border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/40 px-4 py-1 md:px-6"
         >
           <div className="flex shrink-0 items-center gap-0.5">
             <button
               type="button"
-              onClick={() => insertSnippet('\n# Tiêu đề chính\n')}
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0"
+              onClick={applyUndo}
+              disabled={undoStackRef.current.length === 0}
+              title="Hoàn tác (Ctrl+Z)"
+              aria-label="Hoàn tác"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
             >
-              <Heading1 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>H1</span>
+              <Undo2 className="h-3.5 w-3.5" strokeWidth={1.75} />
             </button>
             <button
               type="button"
-              onClick={() => insertSnippet('\n## Mục con\n')}
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0"
+              onClick={applyRedo}
+              disabled={redoStackRef.current.length === 0}
+              title="Làm lại (Ctrl+Shift+Z)"
+              aria-label="Làm lại"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
             >
-              <Heading2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>H2</span>
+              <Redo2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+            <span className="mx-1 h-3.5 w-px bg-[var(--border-hairline)]" />
+            <button
+              type="button"
+              onClick={() => wrapEditorSelection('**', '**', 'chữ đậm')}
+              title="In đậm (Ctrl+B)"
+              aria-label="In đậm"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Bold className="h-3.5 w-3.5" strokeWidth={1.75} />
             </button>
             <button
               type="button"
-              onClick={() => insertSnippet('\n### Tiểu mục\n')}
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0"
+              onClick={() => wrapEditorSelection('*', '*', 'chữ nghiêng')}
+              title="In nghiêng (Ctrl+I)"
+              aria-label="In nghiêng"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              <Heading3 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>H3</span>
+              <Italic className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              onClick={() => wrapEditorSelection('[', '](https://)', 'liên kết')}
+              title="Chèn liên kết (Ctrl+Shift+L)"
+              aria-label="Chèn liên kết"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+            <button
+              type="button"
+              onClick={() => insertSnippet('\n- Mục mới\n')}
+              title="Danh sách gạch đầu dòng"
+              aria-label="Chèn danh sách"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <List className="h-3.5 w-3.5" strokeWidth={1.75} />
             </button>
             <button
               type="button"
               onClick={() => insertSnippet('\n- [ ] Việc cần làm\n')}
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0"
+              title="Chèn Checklist"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <CheckSquare className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>Checklist</span>
@@ -1707,84 +2331,51 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               type="button"
               onClick={() =>
                 insertSnippet(
-                  '\n| Hạng mục | Người phụ trách | Trạng thái |\n| :--- | :--- | :--- |\n| Mục 1 | Ron | Đang làm |\n',
+                  '\n```mermaid\nflowchart LR\n  A[Đầu vào] --> B[Xử lý]\n  B --> C[Kiểm chứng]\n```\n',
                 )
               }
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0"
-            >
-              <Table className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>Bảng</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                insertSnippet(
-                  '\n```mermaid\nflowchart LR\n  A[Tín hiệu / Đầu vào] --> B[Cloud Lab]\n  B --> C[Kiểm chứng]\n  C --> D[Triển khai]\n```\n',
-                )
-              }
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0"
+              title="Chèn Sơ đồ Mermaid"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <GitBranch className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>Sơ đồ</span>
             </button>
             <button
               type="button"
-              onClick={() =>
-                insertSnippet('\n> [!NOTE]\n> Ghi chú quan trọng tại đây.\n')
-              }
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0"
-            >
-              <MessageSquareQuote className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>Callout</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => insertSnippet('\n```ts\n// Mã nguồn\n```\n')}
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0"
-            >
-              <Code2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>Khối mã</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => imageInputRef.current?.click()}
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0"
-            >
-              <ImageIcon className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>Ảnh</span>
-            </button>
-            <button
-              type="button"
               onClick={() => fileInputRef.current?.click()}
-              title="Nhập PDF, CSV, Markdown, JSON hoặc tệp mã nguồn"
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0"
+              title="Nhập PDF, CSV, Word, Excel hoặc mã nguồn"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <FileUp className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>Tệp / PDF</span>
+              <span>Nhập tệp</span>
             </button>
             <button
               type="button"
-              onClick={() => setEmbedModalOpen((v) => !v)}
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0"
+              onClick={() => {
+                setFindBarOpen((v) => !v);
+                requestAnimationFrame(() => findInputRef.current?.focus());
+              }}
+              title="Tìm trong trang (Ctrl+F)"
+              aria-label="Tìm trong trang"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>Nhúng</span>
+              <Search className="h-3.5 w-3.5" strokeWidth={1.75} />
             </button>
-            <button
-              type="button"
-              onClick={() =>
-                onAskCopilotWithPrompt(
-                  'Hãy giúp tôi viết tiếp, hoàn thiện cấu trúc và bổ sung sơ đồ hoặc bảng biểu phù hợp trực tiếp vào tài liệu đang mở bằng các công cụ chỉnh sửa tài liệu.',
-                )
-              }
-              className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0"
-            >
-              <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>AI Viết</span>
-            </button>
+            {aiSegmentsCount > 0 && (
+              <button
+                type="button"
+                data-testid="clean-ai-tags-btn"
+                onClick={() => void handleAcceptAllAiSegments()}
+                title="Gỡ toàn bộ thẻ đánh dấu AI và giữ nguyên văn bản sạch"
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <Eraser className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>Dọn thẻ AI ({aiSegmentsCount})</span>
+              </button>
+            )}
           </div>
-          <span className="hidden shrink-0 text-[11px] text-[var(--text-muted)] 2xl:inline">
-            Gõ <kbd className="rounded border border-[var(--border-hairline)] px-1 font-mono">/</kbd> hoặc kéo thả tệp
+          <span className="hidden shrink-0 text-[11px] text-[var(--text-muted)] xl:inline">
+            Gõ <kbd className="rounded border border-[var(--border-hairline)] px-1 font-mono">/</kbd> để chèn khối
           </span>
         </div>
       )}
@@ -1854,21 +2445,30 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               focusMode ? 'max-w-[760px]' : fullWidth ? 'max-w-none' : 'max-w-[920px]'
             }`}
           >
-          {/* Real Semantic <h1> 40px Editorial Bold (46px in Focus Mode) + Compact Auto-Save Status Indicator */}
+          {/* Real Semantic <h1> Notion-Calibrated Clean Bold Title */}
           <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
             <h1
               data-doc-title="true"
-              className={`font-editorial m-0 min-w-0 flex-1 scroll-mt-6 break-words font-bold leading-[1.15] tracking-[-0.02em] text-[var(--text-primary)] transition-[font-size] duration-200 ${
-                focusMode ? 'text-[36px] md:text-[46px]' : 'text-[32px] md:text-[40px]'
+              className={`font-editorial m-0 min-w-0 flex-1 scroll-mt-6 break-words font-bold leading-[1.18] tracking-[-0.028em] text-[var(--text-primary)] transition-[font-size] duration-200 ${
+                focusMode ? 'text-[34px] md:text-[42px]' : 'text-[30px] md:text-[36px]'
               }`}
             >
-              {mode === 'edit' ? (
+              {mode === 'edit' || mode === 'split' ? (
                 <input
                   ref={titleInputRef}
                   type="text"
                   value={draftTitle}
                   onChange={(e) => {
+                    dirtyTitleRef.current = true;
                     setDraftTitle(e.target.value);
+                  }}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={(e) => {
+                    isComposingRef.current = false;
+                    dirtyTitleRef.current = true;
+                    setDraftTitle(e.currentTarget.value);
                   }}
                   onBlur={() => void flushPendingSave()}
                   placeholder="Tiêu đề trang…"
@@ -1891,7 +2491,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               )}
             </h1>
 
-            {(saveStatus !== 'idle' || mode === 'edit') && (
+            {(saveStatus !== 'idle' || mode !== 'view') && (
               <span
                 role="status"
                 aria-live="polite"
@@ -1913,135 +2513,31 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             )}
           </div>
 
-          {/* Quiet Unboxed Metadata Line (hidden in Focus Mode for pure reading/writing) */}
-          {!focusMode && (
-            <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)] tabular-nums">
-              <span>Cập nhật {formatViDateTime(page.updatedAt)}</span>
-              {scrollProgressPct > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono text-[11px] text-[var(--accent-primary)]">
-                    Đã đọc {scrollProgressPct}%
-                  </span>
-                </>
-              )}
-              <span aria-hidden="true">·</span>
-              <span>{page.versions.length} bản lưu</span>
-              <span aria-hidden="true">·</span>
-              <button
-                type="button"
-                onClick={toggleFullWidth}
-                className="rounded-[6px] text-xs text-[var(--text-secondary)] underline-offset-4 transition-colors hover:text-[var(--text-primary)] hover:underline"
-              >
-                {fullWidth ? 'Toàn chiều rộng' : 'Khổ rộng 920px'}
-              </button>
-              <span aria-hidden="true">·</span>
-              <button
-                type="button"
-                data-testid="meta-analytics-toggle"
-                aria-expanded={analyticsOpen}
-                onClick={() => {
-                  setHistoryOpen(false);
-                  setAnalyticsOpen((v) => !v);
-                }}
-                className={`inline-flex items-center gap-1 rounded-[6px] text-xs underline-offset-4 transition-colors hover:underline whitespace-nowrap ${
-                  analyticsOpen
-                    ? 'font-medium text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <BarChart3 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>
-                  Analytics · {docAnalytics.wordCount.toLocaleString('vi-VN')} từ · {docAnalytics.readingTimeLabel}
-                </span>
-              </button>
-              <span aria-hidden="true">·</span>
-              <button
-                type="button"
-                data-testid="meta-high-priority-toggle"
-                aria-pressed={Boolean(page.highPriority)}
-                onClick={() => void handleToggleHighPriority(false)}
-                className={`inline-flex items-center gap-1 rounded-[6px] text-xs underline-offset-4 transition-colors hover:underline whitespace-nowrap ${
-                  page.highPriority
-                    ? 'font-medium text-red-500'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <Star
-                  className={`h-3.5 w-3.5 ${page.highPriority ? 'fill-red-500 text-red-500' : ''}`}
-                  strokeWidth={1.75}
-                />
-                <span>{page.highPriority ? 'High-Priority' : 'Đánh dấu High-Priority'}</span>
-              </button>
-              {effectiveHeadings.length > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (window.innerWidth < 1024) {
-                        setMobileTocOpen(true);
-                      } else {
-                        toggleTocEnabled(true);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 rounded-[6px] text-xs text-[var(--text-secondary)] underline-offset-4 transition-colors hover:text-[var(--text-primary)] hover:underline"
-                  >
-                    <ListTree className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    <span>
-                      {tocEnabled
-                        ? `Mục lục (${effectiveHeadings.length})`
-                        : `Hiện mục lục (${effectiveHeadings.length})`}
-                    </span>
-                  </button>
-                </>
-              )}
-              {aiSegmentsCount > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    data-testid="meta-ai-highlight-toggle"
-                    onClick={() => toggleHighlightAiContent(false)}
-                    className={`inline-flex items-center gap-1 rounded-[6px] text-xs underline-offset-4 transition-colors hover:underline ${
-                      highlightAiContent
-                        ? 'text-[var(--ai-highlight-label)]'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    <Sparkles className="h-3 w-3" strokeWidth={1.75} />
-                    <span>
-                      {aiSegmentsCount} đoạn AI ({highlightAiContent ? 'Đang nổi bật' : 'Đang ẩn'})
-                    </span>
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-
-          {/* Auto-Suggested Document Classification Tags Bar (hidden in Focus Mode) */}
-          {!focusMode && (
+          {/* Discreet Active Tags ONLY if applied or explicitly opened from "..." menu (Notion AI calm canvas) */}
+          {!focusMode && ((page.tags ?? []).length > 0 || tagsPanelOpen || page.highPriority) && (
             <div
               data-testid="document-tags-bar"
-              className="mt-3 flex flex-wrap items-center gap-1.5 text-xs"
+              className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs"
             >
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)]">
-                <Tag className="h-3 w-3" strokeWidth={1.75} />
-                <span>Thẻ:</span>
-              </span>
+              {page.highPriority && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-red-400">
+                  <Flag className="h-3 w-3 fill-red-500 text-red-500" strokeWidth={1.75} />
+                  <span>Ưu tiên cao</span>
+                </span>
+              )}
 
               {(page.tags ?? []).map((tag) => (
                 <span
                   key={tag}
                   data-testid="applied-tag-btn"
-                  className="inline-flex min-h-[26px] items-center overflow-hidden rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] whitespace-nowrap"
+                  className="inline-flex min-h-[24px] items-center overflow-hidden rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] whitespace-nowrap"
                 >
                   <button
                     type="button"
                     data-testid="applied-tag-filter-btn"
                     onClick={() => onFilterByTag?.(tag)}
-                    title={`Tìm kiếm tài liệu theo thẻ #${tag} trong CommandPalette`}
-                    className="inline-flex h-full items-center pl-2 pr-1 py-0.5 transition-colors hover:bg-[var(--bg-hover)]"
+                    title={`Lọc tài liệu theo thẻ #${tag}`}
+                    className="inline-flex h-full items-center pl-2 pr-1 py-0.5 hover:text-[var(--text-primary)]"
                   >
                     <span>#{tag}</span>
                   </button>
@@ -2049,67 +2545,59 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     type="button"
                     data-testid="applied-tag-remove-btn"
                     aria-label={`Gỡ thẻ ${tag}`}
-                    title={`Gỡ thẻ #${tag}`}
                     onClick={() => void handleRemoveTag(tag)}
-                    className="inline-flex h-full items-center px-1.5 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    className="inline-flex h-full items-center px-1 py-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                   >
                     <X className="h-3 w-3" strokeWidth={1.75} />
                   </button>
                 </span>
               ))}
 
-              {customTagOpen ? (
-                <input
-                  type="text"
-                  autoFocus
-                  value={customTagInput}
-                  onChange={(e) => setCustomTagInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      void handleSubmitCustomTag();
-                    } else if (e.key === 'Escape') {
-                      setCustomTagInput('');
-                      setCustomTagOpen(false);
-                    }
-                  }}
-                  onBlur={() => void handleSubmitCustomTag()}
-                  placeholder="Nhập thẻ mới…"
-                  aria-label="Nhập tên thẻ mới"
-                  className="h-[26px] w-32 rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-                />
-              ) : (
-                <button
-                  type="button"
-                  data-testid="add-custom-tag-btn"
-                  onClick={() => setCustomTagOpen(true)}
-                  className="inline-flex min-h-[26px] items-center gap-1 rounded-[7px] px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
-                >
-                  <Plus className="h-3 w-3" strokeWidth={1.75} />
-                  <span>Thêm thẻ</span>
-                </button>
-              )}
-
-              {suggestedTagEntries.length > 0 && (
+              {tagsPanelOpen && (
                 <>
-                  <span aria-hidden="true" className="mx-0.5 text-[var(--text-muted)]/60">
-                    ·
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
-                    <Sparkles className="h-3 w-3" strokeWidth={1.75} />
-                    <span>Đề xuất tự động:</span>
-                  </span>
+                  {customTagOpen ? (
+                    <input
+                      type="text"
+                      autoFocus
+                      value={customTagInput}
+                      onChange={(e) => setCustomTagInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSubmitCustomTag();
+                        } else if (e.key === 'Escape') {
+                          setCustomTagInput('');
+                          setCustomTagOpen(false);
+                        }
+                      }}
+                      onBlur={() => void handleSubmitCustomTag()}
+                      placeholder="Nhập thẻ mới…"
+                      aria-label="Nhập tên thẻ mới"
+                      className="h-[24px] w-32 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="add-custom-tag-btn"
+                      onClick={() => setCustomTagOpen(true)}
+                      className="inline-flex h-[24px] items-center gap-1 rounded-md px-2 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                    >
+                      <Plus className="h-3 w-3" strokeWidth={1.75} />
+                      <span>Thêm thẻ</span>
+                    </button>
+                  )}
+
                   {suggestedTagEntries.map((entry) => (
                     <span
                       key={entry.tag}
-                      className="inline-flex min-h-[26px] items-center overflow-hidden rounded-[7px] border border-dashed border-[var(--border-strong)] text-[11px] text-[var(--text-secondary)] transition-colors hover:border-solid whitespace-nowrap"
+                      className="inline-flex h-[24px] items-center overflow-hidden rounded-md border border-dashed border-[var(--border-strong)] text-[11px] text-[var(--text-muted)] whitespace-nowrap"
                     >
                       <button
                         type="button"
                         data-testid="suggested-tag-btn"
                         onClick={() => void handleAddTag(entry.tag)}
                         title={`${entry.reason} — Nhấn để gắn thẻ #${entry.tag}`}
-                        className="inline-flex h-full items-center gap-1 pl-2 pr-1 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        className="inline-flex h-full items-center gap-1 pl-2 pr-1 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
                         <Plus className="h-2.5 w-2.5" strokeWidth={2} />
                         <span>{entry.tag}</span>
@@ -2118,53 +2606,48 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                         type="button"
                         data-testid="dismiss-suggested-tag-btn"
                         aria-label={`Bỏ qua gợi ý thẻ ${entry.tag}`}
-                        title={`Bỏ qua gợi ý #${entry.tag}`}
                         onClick={() => handleDismissSuggestedTag(entry.tag)}
-                        className="inline-flex h-full items-center px-1 py-0.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        className="inline-flex h-full items-center px-1 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
                         <X className="h-2.5 w-2.5" strokeWidth={1.75} />
                       </button>
                     </span>
                   ))}
+
                   {suggestedTagEntries.length >= 2 && (
                     <button
                       type="button"
                       data-testid="apply-all-suggested-tags-btn"
                       onClick={() => void handleAcceptAllSuggestedTags()}
-                      className="ml-0.5 text-[11px] font-medium text-[var(--text-secondary)] underline-offset-4 transition-colors hover:text-[var(--text-primary)] hover:underline whitespace-nowrap"
+                      className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline whitespace-nowrap"
                     >
                       Áp dụng hết
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => setTagsPanelOpen(false)}
+                    className="ml-auto text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    Xong
+                  </button>
                 </>
-              )}
-
-              {dismissedTags.length > 0 && (
-                <button
-                  type="button"
-                  data-testid="reanalyze-tags-btn"
-                  onClick={() => setDismissedTags([])}
-                  title="Hiện lại các thẻ đã bỏ qua từ bộ phân tích tự động"
-                  className="inline-flex min-h-[26px] items-center gap-1 rounded-[7px] px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
-                >
-                  <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
-                  <span>Phân tích lại</span>
-                </button>
               )}
             </div>
           )}
 
-          <div className={`${focusMode ? 'my-8' : 'my-6'} border-t border-[var(--border-hairline)]`} />
+          <div className={`${focusMode ? 'my-7' : 'my-5'} border-t border-[var(--border-hairline)]`} />
 
-          {/* Document Body */}
-          {mode === 'edit' ? (
+          {/* Document Body: View / Split Live Preview / Edit */}
+          <div className={mode === 'split' ? 'grid grid-cols-1 gap-6 lg:grid-cols-2' : ''}>
+          {(mode === 'edit' || mode === 'split') && (
             <div className="relative">
               {!focusMode && aiSegmentsCount > 0 && (
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-[var(--ai-highlight-border)] bg-[var(--ai-highlight-bg)] px-3.5 py-2 text-xs text-[var(--text-secondary)]">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-[var(--ai-highlight-border)] bg-[var(--ai-highlight-bg)] px-3 py-1.5 text-xs text-[var(--text-secondary)]">
                   <span className="inline-flex items-center gap-1.5">
                     <Sparkles className="h-3.5 w-3.5 text-[var(--ai-highlight-label)]" strokeWidth={1.75} />
                     <span>
-                      Đang có <strong className="font-semibold text-[var(--text-primary)]">{aiSegmentsCount}</strong> đoạn nội dung do AI đề xuất (được bọc thẻ đánh dấu AI).
+                      Đang có <strong className="font-semibold text-[var(--text-primary)]">{aiSegmentsCount}</strong> đoạn AI đề xuất.
                     </span>
                   </span>
                   <button
@@ -2172,7 +2655,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     onClick={() => void handleAcceptAllAiSegments()}
                     className="rounded-[6px] px-2 py-0.5 text-xs font-medium text-[var(--ai-highlight-label)] hover:bg-[var(--bg-hover)]"
                   >
-                    Chấp nhận tất cả
+                    Dọn thẻ AI
                   </button>
                 </div>
               )}
@@ -2180,24 +2663,32 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                 ref={textareaRef}
                 value={draftContent}
                 onChange={handleEditorChange}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  isComposingRef.current = false;
+                  dirtyContentRef.current = true;
+                  setDraftContent(e.currentTarget.value);
+                }}
                 onKeyDown={handleEditorKeyDown}
                 onBlur={() => void flushPendingSave()}
                 placeholder="Gõ / để chèn khối hoặc gọi AI, kéo thả Ảnh / PDF / CSV / mã nguồn, hoặc viết Markdown & sơ đồ Mermaid trực tiếp…"
                 aria-label="Nội dung tài liệu Markdown"
                 className={`min-h-[520px] w-full resize-none border-0 bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus-visible:outline-none ${
                   focusMode
-                    ? 'text-[17.5px] leading-[1.82] md:text-[18.5px]'
-                    : 'text-[16px] leading-[1.65]'
+                    ? 'text-[17px] leading-[1.8] md:text-[18px]'
+                    : 'text-[15.5px] leading-[1.68]'
                 }`}
               />
 
-              {/* 2-Tier Notion Slash Command Menu (/) */}
+              {/* Caret-positioned 2-Tier Notion Slash Command Menu (/) */}
               {slashState.open && orderedSlashItems.length > 0 && (
                 <div
                   role="listbox"
                   aria-label="Trình đơn lệnh gạch chéo"
-                  className="sticky bottom-4 z-30 mt-2 max-h-[340px] w-full max-w-sm overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5"
-                  style={{ boxShadow: 'var(--shadow-popover)' }}
+                  style={{ top: `${slashState.topPx}px`, boxShadow: 'var(--shadow-popover)' }}
+                  className="absolute left-0 z-30 max-h-[320px] w-full max-w-sm overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5"
                 >
                   {aiSlashItems.length > 0 && (
                     <div className="mb-1">
@@ -2292,14 +2783,22 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                 </div>
               )}
             </div>
-          ) : (
+          )}
+
+          {(mode === 'view' || mode === 'split') && (
             <div
               data-testid="document-prose-body"
-              className={`ron-doc-prose min-h-[320px] ${focusMode ? 'ron-doc-focus' : ''}`}
-              onDoubleClick={() => setMode('edit')}
-              title="Nhấp đúp để chỉnh sửa nhanh"
+              className={`ron-doc-prose min-h-[320px] ${
+                mode === 'split'
+                  ? 'rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/30 p-5'
+                  : ''
+              } ${focusMode ? 'ron-doc-focus' : ''}`}
+              onDoubleClick={() => {
+                if (mode === 'view') setMode('edit');
+              }}
+              title={mode === 'view' ? 'Nhấp đúp để chỉnh sửa nhanh' : undefined}
             >
-              {page.content.trim().length === 0 ? (
+              {draftContent.trim().length === 0 ? (
                 <button
                   type="button"
                   onClick={() => setMode('edit')}
@@ -2360,13 +2859,25 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                             type="checkbox"
                             checked={Boolean(checked)}
                             onChange={() => {
-                              const nextMd = toggleChecklistItemInMarkdown(
-                                page.content,
-                                currentIdx,
-                              );
-                              onUpdatePage(page.id, {
+                              const baseMd = draftContentRef.current;
+                              const nextMd = toggleChecklistItemSafely(baseMd, currentIdx);
+                              pushUndoSnapshot(baseMd);
+                              dirtyContentRef.current = false;
+                              lastSavedContentRef.current = nextMd;
+                              setDraftContent(nextMd);
+                              void onUpdatePage(page.id, {
                                 content: nextMd,
                                 updatedAt: Date.now(),
+                              });
+                              onRecordRef.current?.({
+                                actionType: 'toggle_checklist_item',
+                                semanticTarget: `Đánh dấu mục checklist #${currentIdx + 1}`,
+                                inputRef: String(currentIdx),
+                                beforeState: checked ? '[x]' : '[ ]',
+                                afterState: checked ? '[ ]' : '[x]',
+                                expectedEffect: `Cập nhật trạng thái mục checklist #${currentIdx + 1}`,
+                                actualObservedEffect: `Mục #${currentIdx + 1} chuyển sang ${checked ? '[ ]' : '[x]'}`,
+                                evidenceRef: `page:${page.id}#check-${currentIdx}`,
                               });
                             }}
                             className="h-[18px] w-[18px] cursor-pointer rounded accent-[var(--text-primary)] md:h-4 md:w-4"
@@ -2632,17 +3143,18 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               )}
             </div>
           )}
+          </div>
 
           </div>
 
-          {/* Sticky Right-Side Table of Contents Sidebar (Auto-collapses in Focus Mode or when Artifact Canvas is open) */}
-          {!focusMode && !artifactOpen && !historyOpen && !analyticsOpen && tocEnabled && (
+          {/* Sticky Right-Side Table of Contents Sidebar (Auto-collapses in Focus/Split Mode or when Artifact Canvas is open) */}
+          {!focusMode && !artifactOpen && !historyOpen && !analyticsOpen && mode !== 'split' && tocEnabled && (
             <TableOfContents
               containerRef={docContainerRef}
               scrollContainerRef={scrollContainerRef}
               pageTitle={page.title}
               content={page.content}
-              mode={mode}
+              mode={mode === 'edit' ? 'edit' : 'view'}
               activeHeadingId={activeHeadingId}
               onActiveHeadingChange={setActiveHeadingId}
               onSelectHeading={handleJumpToHeading}
@@ -2652,7 +3164,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
           )}
 
           {/* Minimal Notion-style Collapsed Edge Handle when TOC is hidden */}
-          {!focusMode && !artifactOpen && !historyOpen && !analyticsOpen && !tocEnabled && (
+          {!focusMode && !artifactOpen && !historyOpen && !analyticsOpen && mode !== 'split' && !tocEnabled && (
             <CollapsedTocTrigger
               headings={effectiveHeadings}
               activeHeadingId={activeHeadingId}

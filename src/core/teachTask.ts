@@ -652,7 +652,7 @@ export function generateSkillCandidateContract(
       s.actionType === 'export_markdown',
   );
   const matchedExisting = hasDocWrite
-    ? existingSkills.find((s) => s.id === 'skill_doc_synthesis') ?? null
+    ? existingSkills.find((s) => s.id === 'skill_product_spec') ?? null
     : null;
 
   const verifiedRuns = session.replayRuns

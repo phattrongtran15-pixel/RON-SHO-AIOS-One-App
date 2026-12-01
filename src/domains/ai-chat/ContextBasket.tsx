@@ -113,38 +113,36 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
   return (
     <div
       data-testid="context-basket"
-      className="border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70"
+      className="border-b border-[var(--border-hairline)] bg-transparent"
     >
-      {/* Compact Header Row */}
-      <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px]">
+      {/* Ultra-Quiet Single-Line Provenance Trigger (Expands on Click) */}
+      <div className="flex items-center justify-between gap-2 px-3 py-1 text-[11px]">
         <button
           type="button"
           data-testid="context-basket-toggle"
           onClick={() => setExpanded((v) => !v)}
           aria-expanded={expanded}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
         >
           {expanded ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" strokeWidth={1.75} />
+            <ChevronDown className="h-3 w-3 shrink-0" strokeWidth={1.75} />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" strokeWidth={1.75} />
+            <ChevronRight className="h-3 w-3 shrink-0" strokeWidth={1.75} />
           )}
-          <span className="shrink-0 whitespace-nowrap font-medium text-[var(--text-primary)]">
-            Ngữ cảnh gửi AI
+          <span className="shrink-0 whitespace-nowrap font-medium text-[var(--text-secondary)]">
+            Ngữ cảnh
           </span>
-          <span className="shrink-0 whitespace-nowrap font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+          <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums">
             ({totalItems})
           </span>
           {totalItems > 0 && !(showOperatorMeta && activeMission) && (
             <span
               data-testid="context-overall-confidence"
               title={`Độ tin cậy ngữ cảnh trung bình: ${provenance.overallConfidenceLabel} (${provenance.overallConfidenceScore}%)`}
-              className={`hidden shrink-0 items-center gap-1 whitespace-nowrap font-mono text-[10px] font-semibold tabular-nums sm:inline-flex ${CONFIDENCE_TEXT_COLOR[provenance.overallConfidenceLevel]}`}
+              className={`hidden shrink-0 items-center gap-1 whitespace-nowrap font-mono text-[10px] tabular-nums sm:inline-flex ${CONFIDENCE_TEXT_COLOR[provenance.overallConfidenceLevel]}`}
             >
               <ShieldCheck className="h-3 w-3 shrink-0" strokeWidth={1.75} />
-              <span>
-                {provenance.overallConfidenceLabel} {provenance.overallConfidenceScore}%
-              </span>
+              <span>{provenance.overallConfidenceScore}%</span>
             </span>
           )}
           {provenance.anyTruncated && (
@@ -158,7 +156,7 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
           )}
         </button>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
           {showOperatorMeta && activeMission && (
             <span
               className="whitespace-nowrap font-mono text-[10px] text-[var(--accent-rust)] tabular-nums"
@@ -174,7 +172,7 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
               onClick={() => onToggleIncludeActivePage(!includeActivePage)}
               className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors whitespace-nowrap ${
                 includeActivePage
-                  ? 'text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]'
+                  ? 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                   : 'text-[var(--text-muted)] line-through hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
               }`}
               title={

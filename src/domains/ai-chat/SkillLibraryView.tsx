@@ -1,16 +1,18 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Check,
   ChevronDown,
   ChevronUp,
   Cpu,
+  GraduationCap,
   Search,
   Settings,
   Shield,
   Sparkles,
   Wrench,
 } from 'lucide-react';
+import { TeachTaskStudio } from './TeachTaskStudio';
 import type {
   AuditLog,
   PipelineRun,
@@ -30,9 +32,13 @@ interface SkillLibraryViewProps {
   auditLogs: AuditLog[];
   pipelineRuns: PipelineRun[];
   activeSkillId: string | null;
+  activeProjectId?: string | null;
+  openTeachNonce?: number;
   onActivateSkill: (skillId: string | null) => void;
+  onJumpToWorkspace?: (pageId?: string) => void;
   onOpenSettings: () => void;
   onOpenNotebook: () => void;
+  onNotify?: (msg: string) => void;
 }
 
 const RUNTIME_STATUS_STYLE: Record<RuntimeCapabilityItem['status'], string> = {
@@ -53,14 +59,24 @@ export const SkillLibraryView: React.FC<SkillLibraryViewProps> = ({
   auditLogs,
   pipelineRuns,
   activeSkillId,
+  activeProjectId = null,
+  openTeachNonce = 0,
   onActivateSkill,
+  onJumpToWorkspace,
   onOpenSettings,
   onOpenNotebook,
+  onNotify,
 }) => {
-  const [activeTab, setActiveTab] = useState<'skills' | 'runtime'>('skills');
+  const [activeTab, setActiveTab] = useState<'skills' | 'runtime' | 'teach'>('skills');
   const [selectedGroup, setSelectedGroup] = useState<SkillGroupId | 'all'>('all');
   const [query, setQuery] = useState('');
   const [expandedCardIds, setExpandedCardIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (openTeachNonce > 0) {
+      setActiveTab('teach');
+    }
+  }, [openTeachNonce]);
 
   const skills = useMemo(
     () => resolveSkillCatalog(runtime, auditLogs, pipelineRuns),
@@ -113,18 +129,29 @@ export const SkillLibraryView: React.FC<SkillLibraryViewProps> = ({
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
-            >
-              <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>Cấu hình Runtime</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="skill-header-teach-btn"
+                onClick={() => setActiveTab('teach')}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 text-xs font-semibold text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 whitespace-nowrap"
+              >
+                <GraduationCap className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>Dạy AI một công việc</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+              >
+                <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>Cấu hình Runtime</span>
+              </button>
+            </div>
           </div>
 
           {/* Primary Tabs */}
-          <div className="mt-6 flex items-center gap-6">
+          <div className="mt-6 flex flex-wrap items-center gap-6">
             <button
               type="button"
               data-testid="skill-tab-catalog"
@@ -140,6 +167,20 @@ export const SkillLibraryView: React.FC<SkillLibraryViewProps> = ({
               <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
                 {skills.length}
               </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="skill-tab-teach"
+              onClick={() => setActiveTab('teach')}
+              className={`inline-flex items-center gap-2 border-b-2 pb-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
+                activeTab === 'teach'
+                  ? 'border-[var(--accent-primary)] text-[var(--text-primary)]'
+                  : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <GraduationCap className="h-4 w-4" strokeWidth={1.75} />
+              <span>Dạy AI (Teach Mode)</span>
             </button>
 
             <button
@@ -449,6 +490,15 @@ export const SkillLibraryView: React.FC<SkillLibraryViewProps> = ({
               ))}
             </div>
           </section>
+        )}
+
+        {/* TAB 3: Teach a Task & Capability Learning v0.4 */}
+        {activeTab === 'teach' && (
+          <TeachTaskStudio
+            activeProjectId={activeProjectId}
+            onJumpToWorkspace={(pageId) => onJumpToWorkspace?.(pageId)}
+            onNotify={(msg) => onNotify?.(msg)}
+          />
         )}
       </div>
     </div>

@@ -1,6 +1,11 @@
 import { GoogleGenAI, Type, type FunctionDeclaration } from '@google/genai';
+import { auth } from '../lib/firebase';
 import { isStaticHostedOrigin, resolveAutoModel } from './logic';
 import type { ProxyTargetKind } from './securityPolicy';
+import {
+  mergeStreamModelParts,
+  type BackendCheckpointsPayload,
+} from './shipCheckpoints';
 import type {
   AppSettings,
   ChatMessage,
@@ -8,6 +13,60 @@ import type {
   GroundingSource,
   PendingApproval,
 } from './types';
+
+async function getApiHeaders(includeJsonContentType = true): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'X-RON-CLIENT': 'ron-sho-web',
+  };
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  try {
+    const user = auth.currentUser;
+    if (user) {
+      const token = await user.getIdToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    }
+  } catch {
+    // Continue without bearer token if auth refresh fails
+  }
+  return headers;
+}
+
+const BROWSER_AGENT_TOOLS: FunctionDeclaration[] = [
+  {
+    name: 'call_bridge_pc',
+    description:
+      'Gửi lệnh đến RON-SHO Bridge PC của người dùng (luôn yêu cầu người dùng phê duyệt trước khi chạy).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        endpoint: { type: Type.STRING, description: 'Đường dẫn API tương đối trên Bridge PC' },
+        method: { type: Type.STRING, description: 'GET hoặc POST' },
+        payload: { type: Type.STRING, description: 'Chuỗi JSON payload (nếu POST)' },
+        reason: { type: Type.STRING, description: 'Lý do ngắn gọn bằng tiếng Việt' },
+      },
+      required: ['endpoint', 'method', 'reason'],
+    },
+  },
+  {
+    name: 'call_http_webhook',
+    description:
+      'Gửi yêu cầu HTTP GET/POST tới Webhook bên ngoài (luôn cần người dùng phê duyệt trước khi chạy).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: { type: Type.STRING, description: 'URL đầy đủ bắt đầu bằng http:// hoặc https://' },
+        method: { type: Type.STRING, description: 'GET hoặc POST' },
+        body: { type: Type.STRING, description: 'Nội dung JSON body (tùy chọn)' },
+        reason: { type: Type.STRING, description: 'Mục đích ngắn gọn bằng tiếng Việt' },
+      },
+      required: ['url', 'method', 'reason'],
+    },
+  },
+];
 
 export const WORKSPACE_DOCUMENT_TOOL_NAMES = new Set([
   'update_document_title',
@@ -166,6 +225,8 @@ export interface HttpProxyResult {
   statusText: string;
   durationMs: number;
   body: string;
+  truncated?: boolean;
+  redirectCount?: number;
   error?: string;
 }
 
@@ -183,9 +244,10 @@ export async function issueServerApprovalReceipt(params: {
     };
   }
   try {
+    const headers = await getApiHeaders(true);
     const res = await fetch('/api/approvals/issue', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(params),
     });
     const data = (await res.json()) as { ok?: boolean; receipt?: string; error?: string };
@@ -212,9 +274,10 @@ export async function executeHttpViaProxy(params: {
   approvalReceipt?: string;
 }): Promise<HttpProxyResult> {
   try {
+    const headers = await getApiHeaders(true);
     const res = await fetch('/api/proxy/http', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(params),
     });
     const data = (await res.json()) as HttpProxyResult;
@@ -419,10 +482,14 @@ async function streamDirectlyInBrowser(
     config.systemInstruction = params.systemInstruction;
   }
   const browserTools: Array<Record<string, unknown>> = [];
+  const activeDecls: FunctionDeclaration[] = [...BROWSER_DOCUMENT_TOOLS];
+  if (params.enableTools && params.settings.enableAgentTools && !isRunningOnStaticHost()) {
+    activeDecls.push(...BROWSER_AGENT_TOOLS);
+  }
   if (params.enableWebSearch) {
     browserTools.push({ googleSearch: {} });
   }
-  browserTools.push({ functionDeclarations: BROWSER_DOCUMENT_TOOLS });
+  browserTools.push({ functionDeclarations: activeDecls });
   config.tools = browserTools;
 
   const stream = await ai.models.generateContentStream({
@@ -435,7 +502,7 @@ async function streamDirectlyInBrowser(
   const sourcesMap = new Map<string, GroundingSource>();
   const queriesSet = new Set<string>();
   const collectedCalls: Array<{ id?: string; name: string; args: Record<string, unknown> }> = [];
-  let lastModelParts: unknown[] | undefined;
+  let accumulatedModelParts: Array<Record<string, unknown>> = [];
 
   for await (const chunk of stream) {
     if (params.signal?.aborted) {
@@ -461,7 +528,10 @@ async function streamDirectlyInBrowser(
       | undefined;
 
     if (candidate?.content?.parts) {
-      lastModelParts = candidate.content.parts;
+      accumulatedModelParts = mergeStreamModelParts(
+        accumulatedModelParts,
+        candidate.content.parts,
+      );
     }
 
     const gm = candidate?.groundingMetadata;
@@ -497,16 +567,27 @@ async function streamDirectlyInBrowser(
   }
 
   if (collectedCalls.length > 0 && params.onFunctionCalls) {
-    const proposals: PendingApproval[] = collectedCalls.map((c, idx) => ({
-      id: `doc_tool_${Date.now()}_${idx}`,
-      callId: c.id,
-      toolName: c.name,
-      target: 'Tài liệu hiện tại',
-      method: 'EDIT',
-      params: c.args,
-      reason: String(c.args.summary || c.args.title || 'Cập nhật nội dung tài liệu'),
-      modelParts: lastModelParts,
-    }));
+    const proposals: PendingApproval[] = collectedCalls.map((c, idx) => {
+      const isDocTool = WORKSPACE_DOCUMENT_TOOL_NAMES.has(c.name);
+      const isBridge = c.name === 'call_bridge_pc';
+      const target = isDocTool
+        ? 'Tài liệu hiện tại'
+        : isBridge
+          ? `${params.settings.bridgeBaseUrl || '(Chưa cấu hình Bridge PC)'}${String(c.args.endpoint || '')}`
+          : String(c.args.url || '');
+      return {
+        id: `tool_${Date.now()}_${idx}`,
+        callId: c.id,
+        toolName: c.name,
+        target,
+        method: isDocTool ? 'EDIT' : String(c.args.method || 'GET').toUpperCase(),
+        params: c.args,
+        reason: String(
+          c.args.reason || c.args.summary || c.args.title || 'Thực thi thao tác theo yêu cầu',
+        ),
+        modelParts: accumulatedModelParts.length > 0 ? accumulatedModelParts : undefined,
+      };
+    });
     params.onFunctionCalls(proposals);
   }
 
@@ -533,9 +614,7 @@ async function streamViaGeminiCloud(params: StreamChatParams): Promise<string> {
     return streamDirectlyInBrowser(params, resolvedModel);
   }
 
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
+  const headers = await getApiHeaders(true);
 
   const contents = buildGeminiContents(params.messages, params.extraContents);
 
@@ -775,9 +854,10 @@ export async function transcribeAudioFile(params: {
     return { text: response.text ?? '', model: 'gemini-3.5-transcribe' };
   }
 
+  const headers = await getApiHeaders(true);
   const res = await fetch('/api/ai/transcribe', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({
       audioBase64: params.audioBase64,
       mimeType: params.mimeType,
@@ -804,9 +884,10 @@ export async function generateOrEditImage(params: {
   model: string;
   aspectRatio: string;
 }> {
+  const headers = await getApiHeaders(true);
   const res = await fetch('/api/ai/image', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(params),
   });
   const data = (await res.json()) as {
@@ -834,9 +915,10 @@ export async function startVideoGeneration(params: {
   aspectRatio: '16:9' | '9:16';
   duration?: '5s' | '10s';
 }): Promise<{ interactionId: string; status: string; model: string; aspectRatio: string }> {
+  const headers = await getApiHeaders(true);
   const res = await fetch('/api/ai/video', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(params),
   });
   const data = (await res.json()) as {
@@ -863,7 +945,8 @@ export async function pollVideoGeneration(interactionId: string): Promise<{
   mimeType?: string;
   error?: string;
 }> {
-  const res = await fetch(`/api/ai/video/${encodeURIComponent(interactionId)}`);
+  const headers = await getApiHeaders(false);
+  const res = await fetch(`/api/ai/video/${encodeURIComponent(interactionId)}`, { headers });
   const data = (await res.json()) as {
     status?: 'in_progress' | 'completed' | 'failed';
     videoUrl?: string;
@@ -879,5 +962,137 @@ export async function pollVideoGeneration(interactionId: string): Promise<{
     mimeType: data.mimeType,
     error: data.error,
   };
+}
+
+export interface ServerAutomationJobItem {
+  id: string;
+  name: string;
+  kind: 'interval' | 'inbound_webhook';
+  enabled: boolean;
+  intervalMinutes: number;
+  actionType: 'gemini_prompt' | 'outbound_webhook';
+  promptTemplate: string;
+  webhookUrl?: string;
+  webhookMethod?: 'GET' | 'POST';
+  hookSecret: string;
+  lastRunAt?: number;
+  lastStatus?: 'ok' | 'error';
+  lastSummary?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ServerAutomationRunItem {
+  id: string;
+  jobId: string;
+  jobName: string;
+  triggerSource: 'scheduler' | 'inbound_webhook' | 'manual';
+  status: 'ok' | 'error';
+  summary: string;
+  durationMs: number;
+  timestamp: number;
+}
+
+export async function fetchBackendCheckpoints(): Promise<BackendCheckpointsPayload | null> {
+  if (isRunningOnStaticHost()) return null;
+  try {
+    const res = await fetch('/api/health/checkpoints');
+    if (!res.ok) return null;
+    return (await res.json()) as BackendCheckpointsPayload;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchServerAutomationJobs(): Promise<{
+  ok: boolean;
+  jobs: ServerAutomationJobItem[];
+  runs: ServerAutomationRunItem[];
+  error?: string;
+}> {
+  if (isRunningOnStaticHost()) {
+    return { ok: false, jobs: [], runs: [], error: 'Chế độ tĩnh không có bộ lập lịch máy chủ.' };
+  }
+  try {
+    const headers = await getApiHeaders(false);
+    const res = await fetch('/api/automation/jobs', { headers });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      jobs?: ServerAutomationJobItem[];
+      runs?: ServerAutomationRunItem[];
+      error?: string;
+    };
+    if (!res.ok) {
+      return { ok: false, jobs: [], runs: [], error: data.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, jobs: data.jobs ?? [], runs: data.runs ?? [] };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      jobs: [],
+      runs: [],
+      error: err instanceof Error ? err.message : 'Không thể tải danh sách tác vụ máy chủ.',
+    };
+  }
+}
+
+export async function saveServerAutomationJob(payload: {
+  id?: string;
+  name: string;
+  kind: 'interval' | 'inbound_webhook';
+  enabled: boolean;
+  intervalMinutes: number;
+  actionType: 'gemini_prompt' | 'outbound_webhook';
+  promptTemplate: string;
+  webhookUrl?: string;
+  webhookMethod?: 'GET' | 'POST';
+}): Promise<{ ok: boolean; job?: ServerAutomationJobItem; hookPath?: string; error?: string }> {
+  const headers = await getApiHeaders(true);
+  const res = await fetch('/api/automation/jobs', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    job?: ServerAutomationJobItem;
+    hookPath?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.job) {
+    return { ok: false, error: data.error || `HTTP ${res.status}` };
+  }
+  return { ok: true, job: data.job, hookPath: data.hookPath };
+}
+
+export async function deleteServerAutomationJob(id: string): Promise<{ ok: boolean; error?: string }> {
+  const headers = await getApiHeaders(false);
+  const res = await fetch(`/api/automation/jobs/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers,
+  });
+  const data = (await res.json()) as { ok?: boolean; error?: string };
+  return { ok: res.ok && Boolean(data.ok), error: data.error };
+}
+
+export async function runServerAutomationJob(id: string): Promise<{
+  ok: boolean;
+  run?: ServerAutomationRunItem;
+  job?: ServerAutomationJobItem;
+  error?: string;
+}> {
+  const headers = await getApiHeaders(true);
+  const res = await fetch(`/api/automation/jobs/${encodeURIComponent(id)}/run`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    run?: ServerAutomationRunItem;
+    job?: ServerAutomationJobItem;
+    error?: string;
+  };
+  return { ok: Boolean(data.ok), run: data.run, job: data.job, error: data.error };
 }
 

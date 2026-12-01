@@ -1,8 +1,39 @@
+import {
+  gridToMarkdownTable,
+  parseExcelArrayBuffer,
+  parseWordArrayBuffer,
+} from './officeCodec';
+
 export async function extractTextFromFile(file: File): Promise<string> {
   const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
 
   if (ext === 'pdf' || file.type === 'application/pdf') {
     return extractPdfText(file);
+  }
+
+  if (
+    ext === 'xlsx' ||
+    ext === 'xls' ||
+    file.type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+    file.type === 'application/vnd.ms-excel'
+  ) {
+    const buffer = await file.arrayBuffer();
+    const workbook = parseExcelArrayBuffer(buffer, file.name);
+    return workbook.sheets
+      .map((sheet) => {
+        const tableMd = gridToMarkdownTable(sheet.rows);
+        return `### Trang tính: ${sheet.name}\n\n${tableMd || '*(Trang tính trống)*'}`;
+      })
+      .join('\n\n');
+  }
+
+  if (
+    ext === 'docx' ||
+    file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  ) {
+    const buffer = await file.arrayBuffer();
+    const parsed = await parseWordArrayBuffer(buffer);
+    return parsed.text || '(Tệp Word không có nội dung văn bản có thể trích xuất.)';
   }
 
   return await file.text();

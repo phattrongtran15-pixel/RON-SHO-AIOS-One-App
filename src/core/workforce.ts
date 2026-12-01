@@ -306,15 +306,42 @@ export function isRuntimeReadyForWorkforce(runtime: WorkforceRuntimeCheck): {
 /* A01: Match Eligible Existing Specialist Before Recruiting                  */
 /* -------------------------------------------------------------------------- */
 
+const VI_STOP_WORDS = new Set([
+  'cho',
+  'cua',
+  'cac',
+  'voi',
+  'theo',
+  'mot',
+  'nhung',
+  'trong',
+  'nay',
+  'hay',
+  'can',
+  'lam',
+  'giup',
+  'toi',
+  'cung',
+  'nhu',
+  'khi',
+  'vao',
+  'tu',
+  'va',
+]);
+
 export function matchSpecialistForDemand(
   demand: string,
   roles: AiRole[],
   profiles: Record<string, SpecialistProfile>,
   runtime: WorkforceRuntimeCheck,
 ): SpecialistMatchResult {
-  const tokens = normVi(demand)
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 3);
+  const tokens = Array.from(
+    new Set(
+      normVi(demand)
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 3 && !VI_STOP_WORDS.has(t)),
+    ),
+  );
   const rt = isRuntimeReadyForWorkforce(runtime);
 
   let best: { role: AiRole; profile: SpecialistProfile; score: number; hits: string[] } | null =
@@ -324,20 +351,24 @@ export function matchSpecialistForDemand(
     const profile = profiles[role.id] ?? deriveDefaultProfileForRole(role);
     if (profile.suspended) continue;
 
-    const haystack = normVi(
-      `${role.name} ${role.description} ${role.systemPrompt} ${profile.job} ${profile.requiredSkills.join(' ')}`,
+    const haystackWords = new Set(
+      normVi(
+        `${role.name} ${role.description} ${role.systemPrompt} ${profile.job} ${profile.requiredSkills.join(' ')}`,
+      )
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 3 && !VI_STOP_WORDS.has(w)),
     );
-    const hits = tokens.filter((t) => haystack.includes(t));
+    const hits = tokens.filter((t) => haystackWords.has(t));
     let score = hits.length * 15;
-    if (profile.verifiedOutcomesCount > 0) score += 12;
-    if (profile.lifecycle === 'verified_performance') score += 10;
+    if (hits.length > 0 && profile.verifiedOutcomesCount > 0) score += 12;
+    if (hits.length > 0 && profile.lifecycle === 'verified_performance') score += 10;
 
     if (!best || score > best.score) {
       best = { role, profile, score, hits };
     }
   }
 
-  if (best && best.score >= 15) {
+  if (best && best.score >= 30) {
     return {
       matched: true,
       role: best.role,

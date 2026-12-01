@@ -1,0 +1,320 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptionalId(id) {
+      return id is string && (id.size() == 0 || (id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$')));
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isValidTagList(tags) {
+      return tags is list &&
+        tags.size() <= 12 &&
+        (tags.size() == 0 || (tags[0] is string && tags[0].size() <= 40));
+    }
+
+    function isValidContextIdList(ids) {
+      return ids is list &&
+        ids.size() <= 20 &&
+        (ids.size() == 0 || (ids[0] is string && ids[0].size() <= 128));
+    }
+
+    function isValidMessageList(msgs) {
+      return msgs is list &&
+        msgs.size() <= 60 &&
+        (msgs.size() == 0 || msgs[0] is map);
+    }
+
+    function isValidVersionList(vers) {
+      return vers is list &&
+        vers.size() <= 10 &&
+        (vers.size() == 0 || vers[0] is map);
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt', 'syncedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'createdAt', 'updatedAt', 'syncedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.uid == request.auth.uid &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        data.email is string && data.email.size() <= 254 &&
+        data.createdAt is number &&
+        data.updatedAt is number &&
+        data.syncedAt == request.time;
+    }
+
+    function isValidProject(data, userId, projectId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'description', 'createdAt', 'updatedAt', 'syncedAt']) &&
+        data.keys().hasOnly(['id', 'ownerId', 'name', 'description', 'createdAt', 'updatedAt', 'syncedAt']) &&
+        isValidId(data.id) &&
+        data.id == projectId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+        data.description is string && data.description.size() <= 1000 &&
+        data.createdAt is number &&
+        data.updatedAt is number &&
+        data.syncedAt == request.time;
+    }
+
+    function isValidPage(data, userId, pageId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'title', 'content', 'tags',
+          'pinned', 'highPriority', 'versions', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'title', 'content', 'tags',
+          'pinned', 'highPriority', 'versions', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == pageId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        isOptionalId(data.projectId) &&
+        data.title is string && data.title.size() <= 300 &&
+        data.content is string && data.content.size() <= 200000 &&
+        isValidTagList(data.tags) &&
+        data.pinned is bool &&
+        data.highPriority is bool &&
+        isValidVersionList(data.versions) &&
+        data.createdAt is number &&
+        data.updatedAt is number &&
+        data.syncedAt == request.time;
+    }
+
+    function isValidSession(data, userId, sessionId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'title', 'pinned', 'model', 'roleId',
+          'webSearchEnabled', 'strictSourcesOnly', 'activeContextIds',
+          'messages', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'title', 'pinned', 'model', 'roleId',
+          'webSearchEnabled', 'strictSourcesOnly', 'activeContextIds',
+          'messages', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == sessionId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        isOptionalId(data.projectId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+        data.pinned is bool &&
+        data.model is string && data.model.size() <= 80 &&
+        isOptionalId(data.roleId) &&
+        data.webSearchEnabled is bool &&
+        data.strictSourcesOnly is bool &&
+        isValidContextIdList(data.activeContextIds) &&
+        isValidMessageList(data.messages) &&
+        data.createdAt is number &&
+        data.updatedAt is number &&
+        data.syncedAt == request.time;
+    }
+
+    function isValidMediaAsset(data, userId, assetId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'kind', 'prompt', 'model', 'aspectRatio',
+          'mimeType', 'summaryText', 'createdAt', 'syncedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'kind', 'prompt', 'model', 'aspectRatio',
+          'mimeType', 'summaryText', 'createdAt', 'syncedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == assetId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        data.kind is string && data.kind in ['image', 'video', 'transcript'] &&
+        data.prompt is string && data.prompt.size() <= 2000 &&
+        data.model is string && data.model.size() <= 120 &&
+        data.aspectRatio is string && data.aspectRatio.size() <= 20 &&
+        data.mimeType is string && data.mimeType.size() <= 100 &&
+        data.summaryText is string && data.summaryText.size() <= 50000 &&
+        data.createdAt is number &&
+        data.syncedAt == request.time;
+    }
+
+    function isValidAutomationItem(data, userId, automationId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'kind', 'name', 'payloadJson', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'kind', 'name', 'payloadJson', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == automationId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        data.kind is string && data.kind in ['pipeline', 'trigger'] &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+        data.payloadJson is string && data.payloadJson.size() <= 50000 &&
+        data.createdAt is number &&
+        data.updatedAt is number &&
+        data.syncedAt == request.time;
+    }
+
+    // Private User Root Profile (PII strictly isolated to verified owner; no list)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow create: if isOwner(userId) && isValidId(userId) && isValidUserProfile(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt', 'syncedAt']);
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // Workspace Projects
+      match /projects/{projectId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(projectId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(projectId) &&
+          isValidProject(incoming(), userId, projectId) &&
+          parentUserExists(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(projectId) &&
+          isValidProject(incoming(), userId, projectId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'updatedAt', 'syncedAt']);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(projectId);
+      }
+
+      // Workspace Document Pages
+      match /pages/{pageId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(pageId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(pageId) &&
+          isValidPage(incoming(), userId, pageId) &&
+          parentUserExists(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(pageId) &&
+          isValidPage(incoming(), userId, pageId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'projectId', 'title', 'content', 'tags', 'pinned', 'highPriority', 'versions', 'updatedAt', 'syncedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(pageId);
+      }
+
+      // AI Co-Pilot Sessions
+      match /sessions/{sessionId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(sessionId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(sessionId) &&
+          isValidSession(incoming(), userId, sessionId) &&
+          parentUserExists(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(sessionId) &&
+          isValidSession(incoming(), userId, sessionId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'projectId', 'title', 'pinned', 'model', 'roleId',
+            'webSearchEnabled', 'strictSourcesOnly', 'activeContextIds',
+            'messages', 'updatedAt', 'syncedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sessionId);
+      }
+
+      // Studio Media Asset Metadata
+      match /media_assets/{assetId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(assetId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(assetId) &&
+          isValidMediaAsset(incoming(), userId, assetId) &&
+          parentUserExists(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(assetId) &&
+          isValidMediaAsset(incoming(), userId, assetId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'prompt', 'model', 'aspectRatio', 'mimeType', 'summaryText', 'syncedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(assetId);
+      }
+
+      // Synced Automation Pipelines & Triggers
+      match /automations/{automationId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(automationId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(automationId) &&
+          isValidAutomationItem(incoming(), userId, automationId) &&
+          parentUserExists(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(automationId) &&
+          isValidAutomationItem(incoming(), userId, automationId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().kind == existing().kind &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'payloadJson', 'updatedAt', 'syncedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(automationId);
+      }
+    }
+  }
+}

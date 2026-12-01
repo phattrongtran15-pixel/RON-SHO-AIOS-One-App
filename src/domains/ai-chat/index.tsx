@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertCircle,
   ArrowDown,
@@ -10,17 +11,22 @@ import {
   ExternalLink,
   FilePlus2,
   FileText,
+  GitBranch,
   Globe,
   Maximize2,
   Minimize2,
   PanelLeft,
   PanelRightClose,
+  Pause,
+  Play,
   Plus,
+  Radio,
   RefreshCw,
   Replace,
   Settings,
   ShieldAlert,
   Sparkles,
+  Square,
   Target,
   Terminal,
   X,
@@ -54,6 +60,11 @@ import {
   wrapAiGeneratedContent,
 } from '../../core/logic';
 import { resolveSafeBridgeUrl } from '../../core/securityPolicy';
+import {
+  resolveOneApprovalInBatch,
+  resolvePersonalizedGreeting,
+  type SessionApprovalBatch,
+} from '../../core/shipCheckpoints';
 import type {
   AiExperienceMode,
   AiRole,
@@ -84,12 +95,17 @@ import {
   buildMissionHandoffMarkdown,
   buildWorkspaceV3Directive,
   createMissionRecord,
+  forkSessionFromMessage,
   linkMissionAsset,
   recordMissionExecution,
   recordMissionReceipt,
   SKILL_CATALOG,
   verifyMissionStage,
 } from '../../core/workspaceV3';
+import {
+  recordExperienceEvent,
+  type RecordedActionType,
+} from '../../core/teachTask';
 import { ArtifactCanvas } from './ArtifactCanvas';
 import { ChatComposer } from './ChatComposer';
 import { ContextBasket } from './ContextBasket';
@@ -102,6 +118,7 @@ import { SkillLibraryView } from './SkillLibraryView';
 import { StudioMedia } from './StudioMedia';
 import { WorkbenchAutomation } from './WorkbenchAutomation';
 import { WorkbenchCustomize } from './WorkbenchCustomize';
+import { WorkspaceOfficeHub } from './WorkspaceOfficeHub';
 
 interface WorkspaceDomainProps {
   workspaceView: ChatWorkspaceView;
@@ -128,6 +145,10 @@ interface WorkspaceDomainProps {
   bridgeConnected: boolean | null;
   isOnline: boolean;
   authSignedIn: boolean;
+  authDisplayName?: string | null;
+  onRecheckServerStatus?: () => Promise<void> | void;
+  onSyncAutomation?: (kind: 'pipeline' | 'trigger', item: Pipeline | TriggerItem) => void;
+  onDeleteAutomation?: (itemId: string) => void;
   sidebarOpen: boolean;
   focusMode?: boolean;
   onToggleFocusMode?: () => void;
@@ -137,6 +158,8 @@ interface WorkspaceDomainProps {
   copilotModeRequest?: { mode: 'split' | 'expanded'; nonce: number } | null;
   liveTriggerNonce?: number;
   pendingPromptRequest?: { prompt: string; nonce: number } | null;
+  openTeachNonce?: number;
+  openWorkforceNonce?: number;
   onSelectSession: (id: string) => void;
   onCreateOrReuseSession: (projectId: string | null) => Promise<Session>;
   onSyncSession: (session: Session) => void;
@@ -144,6 +167,7 @@ interface WorkspaceDomainProps {
   onDeleteMediaAsset: (assetId: string) => Promise<void>;
   onOpenDocumentView: () => void;
   onOpenSkillLibrary: () => void;
+  onOpenTeachMode?: () => void;
   onSelectPage?: (pageId: string) => void;
   onUpdatePage: (pageId: string, patch: Partial<WorkspacePage>) => Promise<void>;
   onDeletePage?: (page: WorkspacePage) => void;
@@ -221,6 +245,10 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   bridgeConnected,
   isOnline,
   authSignedIn,
+  authDisplayName = null,
+  onRecheckServerStatus,
+  onSyncAutomation,
+  onDeleteAutomation,
   sidebarOpen,
   focusMode = false,
   onToggleFocusMode,
@@ -230,6 +258,8 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   copilotModeRequest,
   liveTriggerNonce,
   pendingPromptRequest,
+  openTeachNonce = 0,
+  openWorkforceNonce = 0,
   onSelectSession,
   onCreateOrReuseSession,
   onSyncSession,
@@ -237,6 +267,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   onDeleteMediaAsset,
   onOpenDocumentView,
   onOpenSkillLibrary,
+  onOpenTeachMode,
   onSelectPage,
   onUpdatePage,
   onDeletePage,
@@ -244,12 +275,12 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   onOpenSettings,
   onNotify,
 }) => {
-  // Co-Pilot layout states (380-440px resizable, collapsible, expandable fullscreen)
+  // Co-Pilot layout states (400px default resizable, collapsible, expandable fullscreen)
   const [copilotOpen, setCopilotOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
   const [copilotExpanded, setCopilotExpanded] = useState(false);
-  const [copilotWidth, setCopilotWidth] = useState(370);
+  const [copilotWidth, setCopilotWidth] = useState(400);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
 
   // Composer & Chat states
@@ -258,13 +289,20 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   const [streamingContent, setStreamingContent] = useState('');
   const [streamingSources, setStreamingSources] = useState<GroundingSource[]>([]);
   const [streamingQueries, setStreamingQueries] = useState<string[]>([]);
-  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
-  const [activeToolSteps, setActiveToolSteps] = useState<ToolExecutionStep[]>([]);
+  const [approvalBatchBySession, setApprovalBatchBySession] = useState<
+    Record<string, SessionApprovalBatch>
+  >({});
   const [expandedStepsMsgIds, setExpandedStepsMsgIds] = useState<Record<string, boolean>>({});
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [recheckingServer, setRecheckingServer] = useState(false);
+
+  const activeApprovalBatch = activeSession
+    ? approvalBatchBySession[activeSession.id] ?? null
+    : null;
+  const pendingApprovals = activeApprovalBatch?.proposals ?? [];
 
   // Capability drawers & overlays
   const [notebookOpen, setNotebookOpen] = useState(false);
@@ -273,10 +311,40 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   const [artifactWidthPercent, setArtifactWidthPercent] = useState(48);
 
   const [keySetupPromptOpen, setKeySetupPromptOpen] = useState(false);
-  const [missionPanelOpen, setMissionPanelOpen] = useState(false);
+  const [missionPanelMode, setMissionPanelMode] = useState<'auto' | 'open' | 'closed'>('auto');
   const [missionsBySession, setMissionsBySession] = useState<Record<string, MissionRecord>>(() =>
     loadStoredMissions(),
   );
+
+  // Live Teach a Task active recorder session (persisted in IndexedDB)
+  const activeLearningSession = useLiveQuery(
+    async () => {
+      const all = await db.learning_sessions.orderBy('updatedAt').reverse().toArray();
+      return all.find((s) => s.status === 'recording' || s.status === 'paused') ?? null;
+    },
+    [],
+  ) ?? null;
+
+  const handleRecordWorkspaceEvent = async (eventInput: {
+    actionType: RecordedActionType;
+    semanticTarget: string;
+    inputRef: string;
+    beforeState: string;
+    afterState: string;
+    expectedEffect: string;
+    actualObservedEffect: string;
+    evidenceRef: string;
+  }) => {
+    const all = await db.learning_sessions.orderBy('updatedAt').reverse().toArray();
+    const recording = all.find((s) => s.status === 'recording');
+    if (!recording) return;
+    const updated = recordExperienceEvent(recording, {
+      ...eventInput,
+      targetContext: 'Document Workspace (RON-SHO One-App)',
+      permissionScope: recording.permissionScope,
+    });
+    await db.learning_sessions.put(updated);
+  };
 
   useEffect(() => {
     try {
@@ -288,6 +356,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
   const sessionMenuRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const resizingCopilotRef = useRef(false);
@@ -478,6 +547,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   const scrollToBottom = (smooth = true) => {
     const el = scrollRef.current;
     if (!el) return;
+    isNearBottomRef.current = true;
     el.scrollTo({
       top: el.scrollHeight,
       behavior: smooth ? 'smooth' : 'auto',
@@ -485,7 +555,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   };
 
   useEffect(() => {
-    if (isStreaming) {
+    if (isStreaming && isNearBottomRef.current) {
       scrollToBottom(false);
     }
   }, [streamingContent, isStreaming]);
@@ -494,6 +564,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     const el = scrollRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isNearBottomRef.current = distanceFromBottom <= 80;
     setShowScrollBottom(distanceFromBottom > 120);
   };
 
@@ -779,8 +850,12 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     setStreamingContent('');
     setStreamingSources([]);
     setStreamingQueries([]);
-    setPendingApprovals([]);
-    setActiveToolSteps(accumulatedSteps);
+    setApprovalBatchBySession((prev) => {
+      if (!(session.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[session.id];
+      return next;
+    });
 
     const freshActivePage =
       session.includeActivePageContext !== false && activePage
@@ -892,8 +967,6 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             });
           }
 
-          setActiveToolSteps(nextSteps);
-
           const nextExtra: Array<Record<string, unknown>> = [...(extraContents ?? [])];
           if (docProposals[0].modelParts) {
             nextExtra.push({ role: 'model', parts: docProposals[0].modelParts });
@@ -914,7 +987,6 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         }
 
         if (externalProposals.length > 0) {
-          setPendingApprovals(externalProposals);
           const newSteps: ToolExecutionStep[] = externalProposals.map((p) => ({
             id: p.id,
             name: p.toolName,
@@ -927,7 +999,16 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             params: p.params,
             timestamp: Date.now(),
           }));
-          setActiveToolSteps([...accumulatedSteps, ...newSteps]);
+          const batch: SessionApprovalBatch = {
+            proposals: externalProposals,
+            resolvedResponses: [],
+            modelParts: externalProposals[0]?.modelParts,
+            steps: [...accumulatedSteps, ...newSteps],
+          };
+          setApprovalBatchBySession((prev) => ({
+            ...prev,
+            [session.id]: batch,
+          }));
           setMissionsBySession((prev) => {
             const m = prev[session.id];
             if (!m) return prev;
@@ -1055,6 +1136,8 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           await persistSessionUpdate(session.id, {
             messages: [...(latest?.messages ?? historyMessages), stoppedMsg],
           });
+          const synced = await db.sessions.get(session.id);
+          if (synced) onSyncSession(synced);
         }
         setMissionsBySession((prev) => {
           const m = prev[session.id];
@@ -1097,6 +1180,8 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         await persistSessionUpdate(session.id, {
           messages: [...(latest?.messages ?? historyMessages), errMsg],
         });
+        const synced = await db.sessions.get(session.id);
+        if (synced) onSyncSession(synced);
         setMissionsBySession((prev) => {
           const m = prev[session.id];
           if (!m) return prev;
@@ -1116,7 +1201,9 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       setStreamingContent('');
       setStreamingSources([]);
       setStreamingQueries([]);
-      requestAnimationFrame(() => scrollToBottom(true));
+      if (isNearBottomRef.current) {
+        requestAnimationFrame(() => scrollToBottom(true));
+      }
     }
   };
 
@@ -1157,7 +1244,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     await persistSessionUpdate(session.id, {
       title: nextTitle,
       messages: nextMessages,
-      draft: overrideText !== undefined ? session.draft : '',
+      draft: '',
     });
 
     setAttachments([]);
@@ -1183,17 +1270,90 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     abortRef.current?.abort();
   };
 
-  // Human-in-the-loop Approval handlers
+  const finalizeApprovalResolution = async (
+    session: Session,
+    proposal: PendingApproval,
+    stepPatch: Partial<ToolExecutionStep>,
+    responsePayload: Record<string, unknown>,
+  ) => {
+    const batch = approvalBatchBySession[session.id];
+    if (!batch) return;
+
+    const existingStep = batch.steps.find((s) => s.id === proposal.id);
+    const updatedStep: ToolExecutionStep = {
+      id: proposal.id,
+      name: proposal.toolName,
+      label: existingStep?.label || proposal.toolName,
+      status: stepPatch.status ?? existingStep?.status ?? 'completed',
+      target: existingStep?.target || proposal.target,
+      params: existingStep?.params ?? proposal.params,
+      resultSummary: stepPatch.resultSummary ?? existingStep?.resultSummary,
+      timestamp: Date.now(),
+    };
+
+    const resolved = resolveOneApprovalInBatch(
+      batch,
+      proposal.id,
+      {
+        functionResponse: {
+          id: proposal.callId,
+          name: proposal.toolName,
+          response: responsePayload,
+        },
+      },
+      updatedStep,
+    );
+
+    if (!resolved.readyToContinue && resolved.nextBatch) {
+      const remainingBatch = resolved.nextBatch;
+      setApprovalBatchBySession((prev) => ({
+        ...prev,
+        [session.id]: remainingBatch,
+      }));
+      return;
+    }
+
+    setApprovalBatchBySession((prev) => {
+      const next = { ...prev };
+      delete next[session.id];
+      return next;
+    });
+
+    const extraContents: Array<Record<string, unknown>> = [];
+    if (resolved.modelParts) {
+      extraContents.push({ role: 'model', parts: resolved.modelParts });
+    }
+    extraContents.push({
+      role: 'user',
+      parts: resolved.allResponses,
+    });
+
+    await runAssistantTurn(
+      session,
+      session.messages,
+      extraContents,
+      resolved.allSteps,
+    );
+  };
+
+  // Human-in-the-loop Approval handlers (session-scoped multi-tool safe)
   const handleApproveTool = async (proposal: PendingApproval) => {
     const session = activeSession;
     if (!session) return;
 
-    setPendingApprovals((prev) => prev.filter((p) => p.id !== proposal.id));
-
-    const runningSteps: ToolExecutionStep[] = activeToolSteps.map((s) =>
-      s.id === proposal.id ? { ...s, status: 'running' } : s,
-    );
-    setActiveToolSteps(runningSteps);
+    setApprovalBatchBySession((prev) => {
+      const curr = prev[session.id];
+      if (!curr) return prev;
+      return {
+        ...prev,
+        [session.id]: {
+          ...curr,
+          steps: curr.steps.map((s) =>
+            s.id === proposal.id ? { ...s, status: 'running' as const } : s,
+          ),
+        },
+      };
+    });
 
     const headers: Record<string, string> = {};
     let targetUrl = proposal.target;
@@ -1206,18 +1366,21 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       const ep = String(proposal.params.endpoint || '/api/v2/chatbot/health');
       const safeBridge = resolveSafeBridgeUrl(settings.bridgeBaseUrl, ep);
       if (!safeBridge.ok || !safeBridge.url || !safeBridge.origin) {
-        const failMsg = safeBridge.error || 'Chưa cấu hình URL RON-SHO Bridge PC hợp lệ trong Cài đặt.';
+        const failMsg =
+          safeBridge.error || 'Chưa cấu hình URL RON-SHO Bridge PC hợp lệ trong Cài đặt.';
         await logAudit({
           action: 'Bridge PC Tool Call',
           target: ep,
           decision: 'error',
           detail: failMsg,
         });
-        const updated = runningSteps.map((s) =>
-          s.id === proposal.id ? { ...s, status: 'error' as const, resultSummary: failMsg } : s,
-        );
-        setActiveToolSteps(updated);
         onNotify(failMsg);
+        await finalizeApprovalResolution(
+          session,
+          proposal,
+          { status: 'error', resultSummary: failMsg },
+          { ok: false, error: failMsg },
+        );
         return;
       }
       targetUrl = safeBridge.url;
@@ -1246,11 +1409,13 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         decision: 'error',
         detail: failMsg,
       });
-      const updated = runningSteps.map((s) =>
-        s.id === proposal.id ? { ...s, status: 'error' as const, resultSummary: failMsg } : s,
-      );
-      setActiveToolSteps(updated);
       onNotify(failMsg);
+      await finalizeApprovalResolution(
+        session,
+        proposal,
+        { status: 'error', resultSummary: failMsg },
+        { ok: false, error: failMsg },
+      );
       return;
     }
 
@@ -1285,47 +1450,25 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       };
     });
 
-    const finishedSteps: ToolExecutionStep[] = runningSteps.map((s) =>
-      s.id === proposal.id
-        ? {
-            ...s,
-            status: res.ok ? 'completed' : 'error',
-            resultSummary: res.error
-              ? res.error
-              : `HTTP ${res.status} · ${res.body.slice(0, 160)}`,
-          }
-        : s,
+    await finalizeApprovalResolution(
+      session,
+      proposal,
+      {
+        status: res.ok ? 'completed' : 'error',
+        resultSummary: res.error
+          ? res.error
+          : `HTTP ${res.status} · ${res.body.slice(0, 160)}`,
+      },
+      {
+        ok: res.ok,
+        status: res.status,
+        body: res.error || res.body.slice(0, 8000),
+      },
     );
-    setActiveToolSteps(finishedSteps);
-
-    const extraContents: Array<Record<string, unknown>> = [];
-    if (proposal.modelParts) {
-      extraContents.push({ role: 'model', parts: proposal.modelParts });
-    }
-    extraContents.push({
-      role: 'user',
-      parts: [
-        {
-          functionResponse: {
-            id: proposal.callId,
-            name: proposal.toolName,
-            response: {
-              ok: res.ok,
-              status: res.status,
-              body: res.error || res.body.slice(0, 8000),
-            },
-          },
-        },
-      ],
-    });
-
-    await runAssistantTurn(session, session.messages, extraContents, finishedSteps);
   };
 
   const handleDenyTool = async (proposal: PendingApproval) => {
     const session = activeSession;
-    setPendingApprovals((prev) => prev.filter((p) => p.id !== proposal.id));
-
     await logAudit({
       action: `AI Tool: ${proposal.toolName}`,
       target: proposal.target,
@@ -1333,35 +1476,17 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       detail: 'Người dùng từ chối phê duyệt hành động.',
     });
 
-    const updatedSteps: ToolExecutionStep[] = activeToolSteps.map((s) =>
-      s.id === proposal.id
-        ? { ...s, status: 'denied', resultSummary: 'Người dùng đã từ chối.' }
-        : s,
-    );
-    setActiveToolSteps(updatedSteps);
-
     if (session) {
-      const extraContents: Array<Record<string, unknown>> = [];
-      if (proposal.modelParts) {
-        extraContents.push({ role: 'model', parts: proposal.modelParts });
-      }
-      extraContents.push({
-        role: 'user',
-        parts: [
-          {
-            functionResponse: {
-              id: proposal.callId,
-              name: proposal.toolName,
-              response: {
-                ok: false,
-                deniedByUser: true,
-                message: 'Người dùng đã từ chối cho phép thực hiện hành động bên ngoài này.',
-              },
-            },
-          },
-        ],
-      });
-      await runAssistantTurn(session, session.messages, extraContents, updatedSteps);
+      await finalizeApprovalResolution(
+        session,
+        proposal,
+        { status: 'denied', resultSummary: 'Người dùng đã từ chối.' },
+        {
+          ok: false,
+          deniedByUser: true,
+          message: 'Người dùng đã từ chối cho phép thực hiện hành động bên ngoài này.',
+        },
+      );
     }
   };
 
@@ -1440,12 +1565,23 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     const idx = activeSession.messages.findIndex((m) => m.id === msgId);
     if (idx === -1) return;
 
+    const sessionId = activeSession.id;
+    const prevMessages = [...activeSession.messages];
     const updatedMsgs = activeSession.messages.slice(0, idx + 1).map((m, i) =>
       i === idx ? { ...m, content: editingText.trim() } : m,
     );
-    await persistSessionUpdate(activeSession.id, { messages: updatedMsgs });
+    await persistSessionUpdate(sessionId, { messages: updatedMsgs });
+    const synced = await db.sessions.get(sessionId);
+    if (synced) onSyncSession(synced);
     setEditingMsgId(null);
     setEditingText('');
+    onNotify('Đã chỉnh sửa và gửi lại tin nhắn.', () => {
+      abortRef.current?.abort();
+      void persistSessionUpdate(sessionId, { messages: prevMessages }).then(async () => {
+        const restored = await db.sessions.get(sessionId);
+        if (restored) onSyncSession(restored);
+      });
+    });
     await runAssistantTurn({ ...activeSession, messages: updatedMsgs }, updatedMsgs);
   };
 
@@ -1454,9 +1590,48 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     const idx = activeSession.messages.findIndex((m) => m.id === assistantMsgId);
     if (idx <= 0) return;
 
+    const sessionId = activeSession.id;
+    const prevMessages = [...activeSession.messages];
     const truncated = activeSession.messages.slice(0, idx);
-    await persistSessionUpdate(activeSession.id, { messages: truncated });
+    await persistSessionUpdate(sessionId, { messages: truncated });
+    const synced = await db.sessions.get(sessionId);
+    if (synced) onSyncSession(synced);
+    onNotify('Đang tạo lại phản hồi AI.', () => {
+      abortRef.current?.abort();
+      void persistSessionUpdate(sessionId, { messages: prevMessages }).then(async () => {
+        const restored = await db.sessions.get(sessionId);
+        if (restored) onSyncSession(restored);
+      });
+    });
     await runAssistantTurn({ ...activeSession, messages: truncated }, truncated);
+  };
+
+  const handleForkFromMessage = async (assistantMsgId: string) => {
+    if (!activeSession || isStreaming) return;
+    const forked = forkSessionFromMessage({
+      sourceSession: activeSession,
+      messageId: assistantMsgId,
+      newSessionId: createId('sess'),
+      idFactory: () => createId('msg'),
+    });
+    if (!forked) {
+      onNotify('Không tìm thấy phản hồi AI để rẽ nhánh.');
+      return;
+    }
+    await db.sessions.put(forked);
+    onSyncSession(forked);
+    if (activeMission) {
+      setMissionsBySession((prev) => ({
+        ...prev,
+        [forked.id]: {
+          ...activeMission,
+          sessionId: forked.id,
+          updatedAt: Date.now(),
+        },
+      }));
+    }
+    onSelectSession(forked.id);
+    onNotify(`Đã rẽ nhánh thành hội thoại mới “${forked.title}” và giữ nguyên toàn bộ ngữ cảnh.`);
   };
 
   const handleClearProjectSources = async () => {
@@ -1546,6 +1721,9 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             triggers={triggers}
             roles={roles}
             settings={settings}
+            serverGeminiConfigured={serverGeminiConfigured}
+            onSyncAutomation={onSyncAutomation}
+            onDeleteAutomation={onDeleteAutomation}
             onNotify={(msg) => onNotify(msg)}
           />
         </div>
@@ -1563,6 +1741,9 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             contexts={contexts}
             commands={commands}
             settings={settings}
+            serverGeminiConfigured={serverGeminiConfigured}
+            bridgeConnected={bridgeConnected}
+            openWorkforceNonce={openWorkforceNonce}
             onNotify={(msg) => onNotify(msg)}
           />
         </div>
@@ -1591,6 +1772,24 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     );
   }
 
+  if (workspaceView === 'office') {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        {renderSubviewTopbar('Google Workspace & Office')}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <WorkspaceOfficeHub
+            activePage={activePage}
+            projectId={scopedProjectId}
+            onCreatePage={onCreatePage}
+            onUpdatePage={onUpdatePage}
+            onBackToDocument={onOpenDocumentView}
+            onNotify={(msg) => onNotify(msg)}
+          />
+        </div>
+      </div>
+    );
+  }
+
   if (workspaceView === 'skills') {
     return (
       <div className="flex h-full w-full flex-col overflow-hidden">
@@ -1601,12 +1800,19 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             auditLogs={auditLogs}
             pipelineRuns={pipelineRuns}
             activeSkillId={activeSkillId}
+            activeProjectId={scopedProjectId}
+            openTeachNonce={openTeachNonce}
             onActivateSkill={(skillId) => void handleSelectActiveSkill(skillId, Boolean(skillId))}
+            onJumpToWorkspace={(pageId) => {
+              if (pageId) onSelectPage?.(pageId);
+              onOpenDocumentView();
+            }}
             onOpenSettings={onOpenSettings}
             onOpenNotebook={() => {
               onOpenDocumentView();
               setNotebookOpen(true);
             }}
+            onNotify={(msg) => onNotify(msg)}
           />
         </div>
       </div>
@@ -1628,8 +1834,93 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     workId: activeMission?.workId ?? null,
   })}`;
 
+  const isMissionPanelVisible =
+    Boolean(activeSession) &&
+    (missionPanelMode === 'open' ||
+      (missionPanelMode === 'auto' &&
+        (Boolean(activeMission) ||
+          experienceMode === 'ron' ||
+          experienceMode === 'execute' ||
+          experienceMode === 'agent')));
+
   return (
-    <div ref={containerRef} className="relative flex h-full w-full overflow-hidden">
+    <div ref={containerRef} className="relative flex h-full w-full flex-col overflow-hidden">
+      {/* Live Teach a Task Recorder Strip (Visible only while actively recording/paused) */}
+      {activeLearningSession && (
+        <div
+          data-testid="teach-live-recorder-bar"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--accent-rust)]/40 bg-[var(--bg-elevated)] px-3 py-1.5 text-xs"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Radio
+              className={`h-3.5 w-3.5 shrink-0 ${
+                activeLearningSession.status === 'recording'
+                  ? 'animate-pulse text-red-500'
+                  : 'text-[var(--accent-rust)]'
+              }`}
+              strokeWidth={2}
+            />
+            <span className="font-mono text-[11px] font-semibold text-[var(--text-primary)] truncate">
+              {activeLearningSession.status === 'recording' ? 'ĐANG GHI DẠY AI' : 'TẠM DỪNG GHI'}:{' '}
+              {activeLearningSession.name}
+            </span>
+            <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums whitespace-nowrap">
+              ({activeLearningSession.events.length} thao tác · T11 Redact)
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {activeLearningSession.status === 'recording' ? (
+              <button
+                type="button"
+                data-testid="live-bar-pause-btn"
+                onClick={() =>
+                  void db.learning_sessions.update(activeLearningSession.id, {
+                    status: 'paused',
+                    updatedAt: Date.now(),
+                  })
+                }
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
+              >
+                <Pause className="h-3 w-3" strokeWidth={1.75} />
+                <span>Tạm dừng</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="live-bar-resume-btn"
+                onClick={() =>
+                  void db.learning_sessions.update(activeLearningSession.id, {
+                    status: 'recording',
+                    updatedAt: Date.now(),
+                  })
+                }
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 text-[11px] text-[var(--accent-primary)] whitespace-nowrap"
+              >
+                <Play className="h-3 w-3" strokeWidth={1.75} />
+                <span>Tiếp tục</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="live-bar-review-btn"
+              onClick={() => {
+                void db.learning_sessions.update(activeLearningSession.id, {
+                  status: 'stopped',
+                  updatedAt: Date.now(),
+                });
+                if (onOpenTeachMode) onOpenTeachMode();
+                else onOpenSkillLibrary();
+              }}
+              className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--btn-primary-bg)] px-2.5 text-[11px] font-semibold text-[var(--btn-primary-fg)] whitespace-nowrap"
+            >
+              <Square className="h-3 w-3" strokeWidth={1.75} />
+              <span>Dừng & Xem quy trình</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="relative flex min-h-0 flex-1 w-full overflow-hidden">
       {/* Center Document Canvas (always shown in Focus Mode; otherwise hidden only when Co-Pilot is expanded fullscreen) */}
       {(focusMode || !copilotExpanded) && (
         <DocumentCanvas
@@ -1654,15 +1945,41 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           }}
           onUpdatePage={onUpdatePage}
           onDeletePage={onDeletePage}
-          onCreatePage={() => onCreatePage(scopedProjectId)}
+          onCreatePage={() => {
+            void onCreatePage(scopedProjectId).then((created) => {
+              void handleRecordWorkspaceEvent({
+                actionType: 'create_document',
+                semanticTarget: 'Tạo trang tài liệu mới trong Workspace',
+                inputRef: created.title || '(trang mới)',
+                beforeState: `${pages.length} trang trong Workspace`,
+                afterState: `Đã tạo trang ${created.id}`,
+                expectedEffect: 'Khởi tạo trang tài liệu mới cách ly',
+                actualObservedEffect: `Đã tạo trang mới ID ${created.id}`,
+                evidenceRef: `page:${created.id}`,
+              });
+            });
+          }}
           onOpenSettings={onOpenSettings}
           onNotify={(msg) => onNotify(msg)}
+          onRecordWorkspaceEvent={(ev) => {
+            void handleRecordWorkspaceEvent(ev);
+          }}
+        />
+      )}
+
+      {/* Tablet/Mobile Slide-Over Backdrop for Co-Pilot Drawer */}
+      {!focusMode && copilotOpen && !copilotExpanded && (
+        <div
+          onClick={() => setCopilotOpen(false)}
+          aria-hidden="true"
+          className="fixed inset-0 top-[44px] z-30 bg-black/45 lg:hidden"
         />
       )}
 
       {/* Right-Side AI Co-Pilot Panel (hidden automatically in Focus Mode) */}
       {!focusMode && copilotOpen && (
         <aside
+          data-tour-target="copilot"
           aria-label="AI Co-Pilot"
           style={
             copilotExpanded
@@ -1672,7 +1989,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           className={`relative flex h-full flex-col bg-[var(--bg-canvas)] ${
             copilotExpanded
               ? 'min-w-0 flex-1'
-              : 'w-full shrink-0 border-l border-[var(--border-hairline)] lg:w-[var(--copilot-w)] max-lg:fixed max-lg:inset-x-0 max-lg:bottom-0 max-lg:top-[44px] max-lg:z-40 max-lg:h-auto max-lg:border-l-0 max-lg:border-t'
+              : 'w-full shrink-0 border-l border-[var(--border-hairline)] lg:w-[var(--copilot-w)] max-lg:fixed max-lg:right-0 max-lg:left-auto max-lg:bottom-0 max-lg:top-[44px] max-lg:z-40 max-lg:h-auto max-lg:w-[420px] max-lg:max-w-[92vw] max-lg:shadow-2xl'
           }`}
         >
           {/* Left Drag Handle for resizing Co-Pilot panel on desktop */}
@@ -1787,35 +2104,18 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                   type="button"
                   data-testid="mission-panel-toggle"
                   onClick={() => {
-                    const nextOpen = !(
-                      missionPanelOpen ||
-                      Boolean(activeMission) ||
-                      experienceMode === 'ron' ||
-                      experienceMode === 'execute' ||
-                      experienceMode === 'agent'
-                    );
-                    if (nextOpen) {
-                      ensureMissionForSession(activeSession, experienceMode);
-                      setMissionPanelOpen(true);
+                    if (isMissionPanelVisible) {
+                      setMissionPanelMode('closed');
                     } else {
-                      setMissionPanelOpen(false);
+                      ensureMissionForSession(activeSession, experienceMode);
+                      setMissionPanelMode('open');
                     }
                   }}
                   title="Mission Execution Panel — tổng hợp hội thoại, tài liệu, kỹ năng, nhật ký và Artifact theo mục tiêu"
                   aria-label="Mở hoặc đóng Mission Execution Panel"
-                  aria-pressed={
-                    missionPanelOpen ||
-                    Boolean(activeMission) ||
-                    experienceMode === 'ron' ||
-                    experienceMode === 'execute' ||
-                    experienceMode === 'agent'
-                  }
+                  aria-pressed={isMissionPanelVisible}
                   className={`flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] transition-colors md:h-7 md:w-7 md:min-h-0 md:min-w-0 ${
-                    missionPanelOpen ||
-                    Boolean(activeMission) ||
-                    experienceMode === 'ron' ||
-                    experienceMode === 'execute' ||
-                    experienceMode === 'agent'
+                    isMissionPanelVisible
                       ? 'bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]'
                       : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                   }`}
@@ -1907,12 +2207,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           />
 
           {/* Mission Execution Panel (Active Chat · Relevant Docs · Selected Skills · Execution Logs · Artifact States) */}
-          {activeSession &&
-            (missionPanelOpen ||
-              activeMission ||
-              experienceMode === 'ron' ||
-              experienceMode === 'execute' ||
-              experienceMode === 'agent') && (
+          {activeSession && isMissionPanelVisible && (
               <MissionExecutionPanel
                 mission={
                   activeMission ??
@@ -1971,16 +2266,12 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                     }));
                   }
                 }}
-                onOpenSkillLibrary={onOpenWorkbench}
+                onOpenSkillLibrary={onOpenSkillLibrary}
                 onFocusChat={() => {
                   const textarea = containerRef.current?.querySelector('textarea');
                   if (textarea instanceof HTMLTextAreaElement) textarea.focus();
                 }}
-                onClosePanel={
-                  missionPanelOpen && !activeMission
-                    ? () => setMissionPanelOpen(false)
-                    : undefined
-                }
+                onClosePanel={() => setMissionPanelMode('closed')}
                 onVerifyStage={(stageId, note) => {
                   const base = ensureMissionForSession(activeSession, experienceMode);
                   const next = verifyMissionStage(base, stageId, note);
@@ -2090,11 +2381,14 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                   <div className="flex h-10 w-10 items-center justify-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-xs font-semibold tracking-tight text-[var(--text-primary)]">
                     RS
                   </div>
-                  <h2 className="mt-4 text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
-                    Chào anh Ron, hôm nay mình xử lý gì?
+                  <h2
+                    data-testid="copilot-greeting"
+                    className="mt-4 text-[17px] font-semibold tracking-tight text-[var(--text-primary)]"
+                  >
+                    {resolvePersonalizedGreeting(authDisplayName)}
                   </h2>
                   <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
-                    Co-Pilot tự đọc trang đang mở và chọn chế độ Auto (Flash nhanh / Carbon chuyên sâu).
+                    Co-Pilot đọc tài liệu đang mở và tự chọn mô hình phù hợp.
                   </p>
                   <div className="mt-5 grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
                     {COPILOT_SUGGESTIONS.map((item) => (
@@ -2327,13 +2621,13 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                           </div>
                         )}
 
-                        {/* Primary Document-First Action Row directly below every AI reply */}
+                        {/* Compact Document-First Action Row directly below every AI reply */}
                         {!msg.error && msg.content.trim().length > 0 && (
-                          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          <div className="flex flex-wrap items-center gap-1 pt-1">
                             <button
                               type="button"
                               onClick={() => handleAppendReplyToDoc(msg.content)}
-                              className="inline-flex items-center gap-1 rounded-full bg-[var(--btn-primary-bg)] px-3 py-1 text-xs font-semibold text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 whitespace-nowrap"
+                              className="inline-flex h-7 items-center gap-1 rounded-[7px] bg-[var(--btn-primary-bg)] px-2.5 text-[11.5px] font-semibold text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 whitespace-nowrap"
                             >
                               <Plus className="h-3.5 w-3.5" strokeWidth={2} />
                               <span>Thêm vào tài liệu</span>
@@ -2342,34 +2636,34 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                             <button
                               type="button"
                               onClick={() => handleReplaceDocWithReply(msg.content)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                              className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
                             >
-                              <Replace className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              <Replace className="h-3 w-3" strokeWidth={1.75} />
                               <span>Thay thế</span>
                             </button>
 
                             <button
                               type="button"
                               onClick={() => handleCreateNewPageFromReply(msg.content)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                              className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
                             >
-                              <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                              <span>Tạo trang mới</span>
+                              <FilePlus2 className="h-3 w-3" strokeWidth={1.75} />
+                              <span>Trang mới</span>
                             </button>
 
                             <button
                               type="button"
                               onClick={() => handleCopyReply(msg.id, msg.content)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                              className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
                             >
                               {copiedMsgId === msg.id ? (
                                 <>
-                                  <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                  <Check className="h-3 w-3 text-emerald-400" strokeWidth={1.75} />
                                   <span>Đã chép</span>
                                 </>
                               ) : (
                                 <>
-                                  <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                  <Copy className="h-3 w-3" strokeWidth={1.75} />
                                   <span>Chép</span>
                                 </>
                               )}
@@ -2377,10 +2671,22 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
                             <button
                               type="button"
+                              data-testid={`fork-reply-${msg.id}`}
+                              onClick={() => void handleForkFromMessage(msg.id)}
+                              title="Rẽ nhánh thành cuộc trò chuyện mới từ phản hồi này (giữ nguyên toàn bộ ngữ cảnh)"
+                              aria-label="Rẽ nhánh hội thoại từ phản hồi AI này"
+                              className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                            >
+                              <GitBranch className="h-3 w-3" strokeWidth={1.75} />
+                              <span>Rẽ nhánh</span>
+                            </button>
+
+                            <button
+                              type="button"
                               onClick={() => handleRegenerateReply(msg.id)}
                               title="Tạo lại phản hồi"
                               aria-label="Tạo lại phản hồi"
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                             >
                               <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
                             </button>
@@ -2493,13 +2799,13 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           </div>
 
           {/* Bottom Composer Area */}
-          <div className="safe-pb shrink-0 px-3.5 pt-2 pb-3.5">
+          <div className="safe-pb shrink-0 px-3 pt-2 pb-3">
             {(missingProviderNotice || keySetupPromptOpen) && (
               <div
                 role="status"
-                className="mx-auto mb-2.5 flex max-w-3xl items-center justify-between gap-3 rounded-[8px] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs"
+                className="mx-auto mb-2 flex max-w-3xl flex-wrap items-center justify-between gap-2 rounded-[10px] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs"
               >
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <span className="font-semibold text-[var(--text-primary)]">
                     {missingProviderNotice?.title ?? 'Cần cấu hình Gemini API Key'}
                   </span>
@@ -2507,20 +2813,42 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                     — {missingProviderNotice?.detail ?? 'Mở Cài đặt để nhập khóa API và tiếp tục gửi.'}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setKeySetupPromptOpen(false);
-                    onOpenSettings();
-                  }}
-                  className="inline-flex min-h-[36px] shrink-0 items-center rounded-[8px] bg-[var(--btn-primary-bg)] px-3 py-1.5 text-xs font-semibold text-[var(--btn-primary-fg)] whitespace-nowrap"
-                >
-                  Cấu hình Key
-                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {onRecheckServerStatus && (
+                    <button
+                      type="button"
+                      disabled={recheckingServer}
+                      onClick={() => {
+                        setRecheckingServer(true);
+                        Promise.resolve(onRecheckServerStatus()).finally(() =>
+                          setRecheckingServer(false),
+                        );
+                      }}
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${recheckingServer ? 'animate-spin' : ''}`}
+                        strokeWidth={1.75}
+                      />
+                      <span>Kiểm tra lại</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setKeySetupPromptOpen(false);
+                      onOpenSettings();
+                    }}
+                    className="inline-flex h-8 shrink-0 items-center rounded-[7px] bg-[var(--btn-primary-bg)] px-2.5 text-[11.5px] font-semibold text-[var(--btn-primary-fg)] whitespace-nowrap"
+                  >
+                    Cấu hình Key
+                  </button>
+                </div>
               </div>
             )}
 
             <ChatComposer
+              sessionId={activeSession?.id ?? null}
               draft={activeSession?.draft ?? ''}
               onDraftChange={handleDraftChange}
               attachments={attachments}
@@ -2548,7 +2876,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
               onSelectModel={(model) => updateActiveSession({ model })}
               settings={settings}
               isStreaming={isStreaming}
-              onSend={() => handleSendPrompt()}
+              onSend={(text) => handleSendPrompt(text)}
               onStop={handleStopStreaming}
               onOpenLive={() => setLiveOpen(true)}
               experienceMode={experienceMode}
@@ -2557,6 +2885,11 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
               onSelectActiveSkill={(skillId) => void handleSelectActiveSkill(skillId)}
               onOpenSkillLibrary={onOpenSkillLibrary}
               hasActivePage={Boolean(activePage)}
+              activePageTitle={activePage?.title || null}
+              includeActivePage={includeActivePage}
+              onToggleIncludeActivePage={(include) =>
+                void updateActiveSession({ includeActivePageContext: include })
+              }
               hasActiveArtifact={Boolean(openArtifact)}
               runtimeSnapshot={runtimeSnapshot}
               onNotify={(msg) => onNotify(msg)}
@@ -2628,6 +2961,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           onClose={() => setOpenArtifactId(null)}
         />
       )}
+      </div>
 
       {/* Notebook Drawer */}
       <NotebookDrawer

@@ -1,15 +1,19 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Play, Plus, Trash2 } from 'lucide-react';
 import { GEMINI_MODELS, streamAiResponse } from '../../core/aiGateway';
 import { createId, db } from '../../core/db';
 import type { AiRole, AppSettings, ContextBlock, SlashCommand } from '../../core/types';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { WorkforceRosterPanel } from './WorkforceRosterPanel';
 
 interface WorkbenchCustomizeProps {
   roles: AiRole[];
   contexts: ContextBlock[];
   commands: SlashCommand[];
   settings: AppSettings;
+  serverGeminiConfigured?: boolean;
+  bridgeConnected?: boolean | null;
+  openWorkforceNonce?: number;
   onNotify: (msg: string) => void;
 }
 
@@ -18,9 +22,18 @@ export const WorkbenchCustomize: React.FC<WorkbenchCustomizeProps> = ({
   contexts,
   commands,
   settings,
+  serverGeminiConfigured = false,
+  bridgeConnected = null,
+  openWorkforceNonce = 0,
   onNotify,
 }) => {
-  const [tab, setTab] = useState<'roles' | 'contexts' | 'commands' | 'arena'>('roles');
+  const [tab, setTab] = useState<'roles' | 'workforce' | 'contexts' | 'commands' | 'arena'>('roles');
+
+  useEffect(() => {
+    if (openWorkforceNonce > 0) {
+      setTab('workforce');
+    }
+  }, [openWorkforceNonce]);
 
   // Arena state
   const [arenaPrompt, setArenaPrompt] = useState('');
@@ -147,6 +160,7 @@ export const WorkbenchCustomize: React.FC<WorkbenchCustomizeProps> = ({
         <div className="flex flex-wrap items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1">
           {[
             { id: 'roles', label: 'Vai trò AI' },
+            { id: 'workforce', label: 'Đội AI (Workforce)' },
             { id: 'contexts', label: 'Tri thức nền cố định' },
             { id: 'commands', label: 'Lệnh tắt (/)' },
             { id: 'arena', label: 'Arena' },
@@ -154,6 +168,7 @@ export const WorkbenchCustomize: React.FC<WorkbenchCustomizeProps> = ({
             <button
               key={item.id}
               type="button"
+              data-testid={`customize-tab-${item.id}`}
               onClick={() => setTab(item.id as typeof tab)}
               className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 tab === item.id
@@ -229,6 +244,23 @@ export const WorkbenchCustomize: React.FC<WorkbenchCustomizeProps> = ({
               ))}
             </div>
           </div>
+        )}
+
+        {/* Tab 1.5: Đội AI (Workforce Experience v0.4 — Reuses db.roles & Arena) */}
+        {tab === 'workforce' && (
+          <WorkforceRosterPanel
+            roles={roles}
+            settings={settings}
+            serverGeminiConfigured={serverGeminiConfigured}
+            bridgeConnected={bridgeConnected}
+            onOpenArenaWithComparison={({ prompt, leftRoleId: lId, rightRoleId: rId }) => {
+              setArenaPrompt(prompt);
+              setLeftRoleId(lId);
+              setRightRoleId(rId);
+              setTab('arena');
+            }}
+            onNotify={onNotify}
+          />
         )}
 
         {/* Tab 2: Tri thức nền cố định */}

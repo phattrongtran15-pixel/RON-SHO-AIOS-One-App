@@ -1,8 +1,11 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import dns from 'dns';
+import fs from 'fs';
 import express from 'express';
 import http from 'http';
 import path from 'path';
+import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
@@ -12,6 +15,8 @@ import {
   type FunctionDeclaration,
   type LiveServerMessage,
 } from '@google/genai';
+import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
+import { adminAuth } from './src/lib/firebase-admin.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
   deleteMediaAssetForUser,
@@ -24,9 +29,15 @@ import {
 } from './src/db/workspace.ts';
 import {
   assertBridgeOriginLock,
+  isPrivateOrLoopbackHost,
   validateProxyDestination,
+  validateProxyRedirectHop,
   type ProxyTargetKind,
 } from './src/core/securityPolicy.ts';
+import {
+  mergeStreamModelParts,
+  type BackendCheckpointsPayload,
+} from './src/core/shipCheckpoints.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -91,11 +102,316 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
   return { status: 500, message: raw };
 }
 
-// Server-side ephemeral HMAC signing key for single-use Human Approval Receipts
+// Consistent HMAC signing key for single-use Human Approval Receipts across Cloud Run instances
+const APPROVAL_KEY_MODE: 'env_secret' | 'derived_consistent' = process.env.APPROVAL_SIGNING_KEY?.trim()
+  ? 'env_secret'
+  : 'derived_consistent';
 const APPROVAL_SIGNING_KEY =
-  process.env.APPROVAL_SIGNING_KEY?.trim() || crypto.randomBytes(32).toString('hex');
+  process.env.APPROVAL_SIGNING_KEY?.trim() ||
+  crypto
+    .createHash('sha256')
+    .update(
+      `ron-sho-approval-v2:${process.env.GEMINI_API_KEY?.trim() || ''}:${firebaseConfig.projectId || 'local'}`,
+    )
+    .digest('hex');
 const APPROVAL_TTL_MS = 5 * 60 * 1000;
 const usedApprovalNonces = new Map<string, number>();
+
+const PROXY_TIMEOUT_MS = 45000;
+const PROXY_MAX_REDIRECTS = 3;
+const PROXY_MAX_BODY_CHARS = 250000;
+const LIVE_HEARTBEAT_MS = 25000;
+const LIVE_MAX_CONNECTIONS = 20;
+const LIVE_MAX_DURATION_MS = 15 * 60 * 1000;
+
+interface GuardedRequest extends express.Request {
+  callerKey?: string;
+  callerUid?: string | null;
+}
+
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function pruneRateBuckets(now = Date.now()) {
+  if (rateBuckets.size < 500) return;
+  for (const [k, b] of rateBuckets.entries()) {
+    if (b.resetAt <= now) rateBuckets.delete(k);
+  }
+}
+
+function createApiGuard(maxPerMinute: number) {
+  return async (req: GuardedRequest, res: express.Response, next: express.NextFunction) => {
+    try {
+      const authHeader = req.headers.authorization;
+      let callerUid: string | null = null;
+      if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        const token = authHeader.slice(7).trim();
+        if (token) {
+          try {
+            const decoded = await adminAuth.verifyIdToken(token);
+            callerUid = decoded.uid;
+          } catch {
+            res.status(401).json({
+              ok: false,
+              error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.',
+            });
+            return;
+          }
+        }
+      }
+
+      if (process.env.REQUIRE_AUTH_FOR_AUTOMATION === 'true' && !callerUid) {
+        res.status(401).json({
+          ok: false,
+          error: 'Yêu cầu đăng nhập Google để sử dụng tính năng tự động hóa trên máy chủ.',
+        });
+        return;
+      }
+
+      // Reject cross-origin requests that do not originate from the RON-SHO app client
+      const clientHeader = String(req.headers['x-ron-client'] || '');
+      const secFetchSite = String(req.headers['sec-fetch-site'] || '');
+      const origin = String(req.headers.origin || '');
+      const host = String(req.headers.host || '');
+      const isSameOrigin =
+        secFetchSite === 'same-origin' ||
+        secFetchSite === 'none' ||
+        !origin ||
+        (host && origin.includes(host));
+
+      if (!callerUid && clientHeader !== 'ron-sho-web' && !isSameOrigin) {
+        res.status(403).json({
+          ok: false,
+          error: 'Yêu cầu không xuất phát từ ứng dụng RON-SHO hợp lệ.',
+        });
+        return;
+      }
+
+      const callerKey = callerUid ? `uid:${callerUid}` : `ip:${req.ip || req.socket.remoteAddress || 'local'}`;
+      req.callerUid = callerUid;
+      req.callerKey = callerKey;
+
+      const now = Date.now();
+      pruneRateBuckets(now);
+      const bucketKey = `${req.baseUrl}${req.path}:${callerKey}`;
+      const bucket = rateBuckets.get(bucketKey);
+      if (!bucket || bucket.resetAt <= now) {
+        rateBuckets.set(bucketKey, { count: 1, resetAt: now + 60_000 });
+      } else if (bucket.count >= maxPerMinute) {
+        res.status(429).json({
+          ok: false,
+          error: 'Quá giới hạn tần suất gọi API. Vui lòng chờ một lát rồi thử lại.',
+        });
+        return;
+      } else {
+        bucket.count += 1;
+      }
+
+      next();
+    } catch {
+      res.status(500).json({ ok: false, error: 'Lỗi kiểm tra quyền truy cập API.' });
+    }
+  };
+}
+
+async function assertResolvedDnsPublic(urlString: string): Promise<{ ok: boolean; reason?: string }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    return { ok: false, reason: 'URL đích không hợp lệ.' };
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (isPrivateOrLoopbackHost(host)) {
+    return { ok: false, reason: 'Không cho phép Webhook gọi vào địa chỉ nội bộ hoặc loopback.' };
+  }
+  try {
+    const records = await dns.promises.lookup(host, { all: true });
+    for (const rec of records) {
+      if (isPrivateOrLoopbackHost(rec.address)) {
+        return {
+          ok: false,
+          reason: `Tên miền "${host}" phân giải tới địa chỉ mạng nội bộ không được phép truy cập qua Webhook.`,
+        };
+      }
+    }
+  } catch {
+    // Let fetch report DNS resolution failures cleanly if hostname cannot be resolved
+  }
+  return { ok: true };
+}
+
+interface VideoJobOwnerRecord {
+  ownerKey: string;
+  uri?: string;
+  mimeType: string;
+  createdAt: number;
+}
+const videoJobOwners = new Map<string, VideoJobOwnerRecord>();
+
+function pruneVideoJobOwners(now = Date.now()) {
+  for (const [id, rec] of videoJobOwners.entries()) {
+    if (now - rec.createdAt > 2 * 60 * 60 * 1000) {
+      videoJobOwners.delete(id);
+    }
+  }
+}
+
+interface ServerAutomationJob {
+  id: string;
+  ownerKey: string;
+  name: string;
+  kind: 'interval' | 'inbound_webhook';
+  enabled: boolean;
+  intervalMinutes: number;
+  actionType: 'gemini_prompt' | 'outbound_webhook';
+  promptTemplate: string;
+  webhookUrl?: string;
+  webhookMethod?: 'GET' | 'POST';
+  hookSecret: string;
+  lastRunAt?: number;
+  lastStatus?: 'ok' | 'error';
+  lastSummary?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface ServerAutomationRun {
+  id: string;
+  jobId: string;
+  jobName: string;
+  triggerSource: 'scheduler' | 'inbound_webhook' | 'manual';
+  status: 'ok' | 'error';
+  summary: string;
+  durationMs: number;
+  timestamp: number;
+}
+
+const AUTOMATION_STORE_PATH = '/tmp/ron-sho-server-automations.json';
+const serverAutomationJobs = new Map<string, ServerAutomationJob>();
+const serverAutomationRuns: ServerAutomationRun[] = [];
+
+function loadServerAutomationStore() {
+  try {
+    if (!fs.existsSync(AUTOMATION_STORE_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(AUTOMATION_STORE_PATH, 'utf8')) as {
+      jobs?: ServerAutomationJob[];
+      runs?: ServerAutomationRun[];
+    };
+    for (const j of raw.jobs ?? []) {
+      if (j && j.id) serverAutomationJobs.set(j.id, j);
+    }
+    if (Array.isArray(raw.runs)) {
+      serverAutomationRuns.splice(0, serverAutomationRuns.length, ...raw.runs.slice(0, 50));
+    }
+  } catch {
+    // Ignore store read error on fresh container
+  }
+}
+
+function persistServerAutomationStore() {
+  try {
+    fs.writeFileSync(
+      AUTOMATION_STORE_PATH,
+      JSON.stringify({
+        jobs: Array.from(serverAutomationJobs.values()),
+        runs: serverAutomationRuns.slice(0, 50),
+      }),
+      'utf8',
+    );
+  } catch {
+    // Non-fatal in read-only filesystems
+  }
+}
+
+loadServerAutomationStore();
+
+async function executeServerAutomationJob(
+  job: ServerAutomationJob,
+  triggerSource: 'scheduler' | 'inbound_webhook' | 'manual',
+  inboundPayload?: unknown,
+): Promise<ServerAutomationRun> {
+  const startedAt = Date.now();
+  let status: 'ok' | 'error' = 'ok';
+  let summary = '';
+
+  try {
+    if (job.actionType === 'outbound_webhook' && job.webhookUrl) {
+      const destCheck = validateProxyDestination(job.webhookUrl, { targetKind: 'webhook' });
+      if (!destCheck.ok || !destCheck.normalizedUrl) {
+        throw new Error(destCheck.reason || 'Địa chỉ Webhook đích không hợp lệ.');
+      }
+      const dnsCheck = await assertResolvedDnsPublic(destCheck.normalizedUrl);
+      if (!dnsCheck.ok) {
+        throw new Error(dnsCheck.reason || 'Webhook đích bị chặn bởi lớp kiểm tra DNS.');
+      }
+      const method = job.webhookMethod === 'GET' ? 'GET' : 'POST';
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 30000);
+      try {
+        const resp = await fetch(destCheck.normalizedUrl, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body:
+            method === 'POST'
+              ? JSON.stringify({
+                  jobId: job.id,
+                  jobName: job.name,
+                  triggerSource,
+                  prompt: job.promptTemplate,
+                  payload: inboundPayload ?? null,
+                  timestamp: new Date().toISOString(),
+                })
+              : undefined,
+          signal: controller.signal,
+          redirect: 'manual',
+        });
+        const text = (await resp.text()).slice(0, 800);
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}: ${text || resp.statusText}`);
+        }
+        summary = `Webhook phản hồi HTTP ${resp.status}: ${text.slice(0, 260) || 'OK'}`;
+      } finally {
+        clearTimeout(t);
+      }
+    } else {
+      const ai = createGeminiClient();
+      if (!ai) {
+        throw new Error('Chưa cấu hình khóa Gemini API trên máy chủ.');
+      }
+      const payloadText = inboundPayload ? `\n\nDữ liệu kích hoạt:\n${JSON.stringify(inboundPayload).slice(0, 4000)}` : '';
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `${job.promptTemplate || 'Tóm tắt trạng thái vận hành hiện tại.'}${payloadText}`,
+      });
+      summary = (response.text ?? 'Đã hoàn tất chạy tác vụ AI nền.').trim().slice(0, 1200);
+    }
+  } catch (err: unknown) {
+    status = 'error';
+    summary = err instanceof Error ? err.message : 'Lỗi thực thi tác vụ nền.';
+  }
+
+  const durationMs = Date.now() - startedAt;
+  const run: ServerAutomationRun = {
+    id: `srun_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    jobId: job.id,
+    jobName: job.name,
+    triggerSource,
+    status,
+    summary,
+    durationMs,
+    timestamp: Date.now(),
+  };
+
+  job.lastRunAt = run.timestamp;
+  job.lastStatus = status;
+  job.lastSummary = summary.slice(0, 400);
+  job.updatedAt = run.timestamp;
+  serverAutomationJobs.set(job.id, job);
+  serverAutomationRuns.unshift(run);
+  if (serverAutomationRuns.length > 50) serverAutomationRuns.length = 50;
+  persistServerAutomationStore();
+  return run;
+}
 
 interface SignedApprovalReceiptPayload {
   nonce: string;
@@ -352,7 +668,24 @@ const workspaceDocumentToolDeclarations: FunctionDeclaration[] = [
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '30mb' }));
+
+  const aiApiGuard = createApiGuard(90);
+  const strictProxyGuard = createApiGuard(45);
+  const automationApiGuard = createApiGuard(60);
+
+  // Background interval scheduler for server-side automation jobs
+  setInterval(() => {
+    const now = Date.now();
+    for (const job of serverAutomationJobs.values()) {
+      if (!job.enabled || job.kind !== 'interval' || job.intervalMinutes <= 0) continue;
+      const dueMs = job.intervalMinutes * 60 * 1000;
+      if (!job.lastRunAt || now - job.lastRunAt >= dueMs) {
+        void executeServerAutomationJob(job, 'scheduler');
+      }
+    }
+  }, 30_000).unref?.();
 
   // 1. Server AI status (honest check without exposing key)
   app.get('/api/ai/status', (_req, res) => {
@@ -365,8 +698,36 @@ async function startServer() {
     });
   });
 
+  // 1a. Live Backend Ship Readiness Checkpoints diagnostics
+  app.get('/api/health/checkpoints', (_req, res) => {
+    const key = process.env.GEMINI_API_KEY?.trim();
+    const serverGeminiConfigured = Boolean(key && key !== 'MY_GEMINI_API_KEY');
+    const payload: BackendCheckpointsPayload = {
+      ok: true,
+      checkedAt: new Date().toISOString(),
+      serverGeminiConfigured,
+      approvalKeyMode: APPROVAL_KEY_MODE,
+      rateLimitEnabled: true,
+      authGuardEnabled: true,
+      proxyTimeoutMs: PROXY_TIMEOUT_MS,
+      proxyMaxRedirects: PROXY_MAX_REDIRECTS,
+      proxyMaxBodyChars: PROXY_MAX_BODY_CHARS,
+      dnsRebindingGuard: true,
+      sseCloseAbortGuard: true,
+      streamPartsMergeEnabled: true,
+      liveHeartbeatMs: LIVE_HEARTBEAT_MS,
+      liveMaxConnections: LIVE_MAX_CONNECTIONS,
+      videoStreamingEnabled: true,
+      jsonErrorHandlerEnabled: true,
+      automationSchedulerActive: true,
+      activeAutomationJobs: Array.from(serverAutomationJobs.values()).filter((j) => j.enabled).length,
+      recentBackgroundRuns: serverAutomationRuns.length,
+    };
+    res.json(payload);
+  });
+
   // 1b. Issue single-use server-signed Human Approval Receipt before external webhook / Bridge execution
-  app.post('/api/approvals/issue', (req, res) => {
+  app.post('/api/approvals/issue', strictProxyGuard, (req, res) => {
     const {
       url,
       method = 'GET',
@@ -415,8 +776,117 @@ async function startServer() {
     });
   });
 
+  // 1c. Server-side Scheduled Jobs & Inbound Webhook Receiver (/api/hooks/:hookId)
+  app.get('/api/automation/jobs', automationApiGuard, (req: GuardedRequest, res) => {
+    const callerKey = req.callerKey || 'ip:local';
+    const jobs = Array.from(serverAutomationJobs.values())
+      .filter((j) => j.ownerKey === callerKey || !req.callerUid)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const jobIds = new Set(jobs.map((j) => j.id));
+    const runs = serverAutomationRuns.filter((r) => jobIds.has(r.jobId)).slice(0, 30);
+    res.json({ ok: true, jobs, runs });
+  });
+
+  app.post('/api/automation/jobs', automationApiGuard, (req: GuardedRequest, res) => {
+    const body = req.body ?? {};
+    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 140) : '';
+    if (!name) {
+      res.status(400).json({ ok: false, error: 'Vui lòng nhập tên tác vụ tự động.' });
+      return;
+    }
+    const kind = body.kind === 'inbound_webhook' ? 'inbound_webhook' : 'interval';
+    const actionType = body.actionType === 'outbound_webhook' ? 'outbound_webhook' : 'gemini_prompt';
+    const intervalMinutes = kind === 'interval' ? Math.max(1, Math.min(1440, Number(body.intervalMinutes) || 60)) : 0;
+    const webhookUrl = typeof body.webhookUrl === 'string' ? body.webhookUrl.trim() : '';
+
+    if (actionType === 'outbound_webhook') {
+      const destCheck = validateProxyDestination(webhookUrl, { targetKind: 'webhook' });
+      if (!destCheck.ok) {
+        res.status(400).json({ ok: false, error: destCheck.reason || 'Webhook đích không hợp lệ.' });
+        return;
+      }
+    }
+
+    const existingId = typeof body.id === 'string' && /^[a-zA-Z0-9_-]{4,80}$/.test(body.id) ? body.id : null;
+    const existing = existingId ? serverAutomationJobs.get(existingId) : undefined;
+    const now = Date.now();
+    const id = existing ? existing.id : `sjob_${now}_${crypto.randomBytes(3).toString('hex')}`;
+    const job: ServerAutomationJob = {
+      id,
+      ownerKey: existing?.ownerKey || req.callerKey || 'ip:local',
+      name,
+      kind,
+      enabled: body.enabled !== false,
+      intervalMinutes,
+      actionType,
+      promptTemplate: typeof body.promptTemplate === 'string' ? body.promptTemplate.slice(0, 8000) : '',
+      webhookUrl: webhookUrl || undefined,
+      webhookMethod: body.webhookMethod === 'GET' ? 'GET' : 'POST',
+      hookSecret: existing?.hookSecret || `ronhook_${crypto.randomBytes(16).toString('hex')}`,
+      lastRunAt: existing?.lastRunAt,
+      lastStatus: existing?.lastStatus,
+      lastSummary: existing?.lastSummary,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+    serverAutomationJobs.set(id, job);
+    persistServerAutomationStore();
+    res.json({ ok: true, job, hookPath: `/api/hooks/${id}` });
+  });
+
+  app.delete('/api/automation/jobs/:id', automationApiGuard, (req: GuardedRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!serverAutomationJobs.has(id)) {
+      res.status(404).json({ ok: false, error: 'Không tìm thấy tác vụ cần xóa.' });
+      return;
+    }
+    serverAutomationJobs.delete(id);
+    persistServerAutomationStore();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/automation/jobs/:id/run', automationApiGuard, async (req: GuardedRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const job = serverAutomationJobs.get(id);
+    if (!job) {
+      res.status(404).json({ ok: false, error: 'Không tìm thấy tác vụ cần chạy.' });
+      return;
+    }
+    const run = await executeServerAutomationJob(job, 'manual', req.body?.payload);
+    res.json({ ok: run.status === 'ok', run, job });
+  });
+
+  // Public Inbound Webhook endpoint authenticated via X-RON-HOOK-SECRET (works even when browser is closed)
+  app.post('/api/hooks/:hookId', async (req, res) => {
+    const hookId = String(req.params.hookId || '').trim();
+    const job = serverAutomationJobs.get(hookId);
+    if (!job || !job.enabled) {
+      res.status(404).json({ ok: false, error: 'Inbound webhook không tồn tại hoặc đang tắt.' });
+      return;
+    }
+    const provided = String(req.headers['x-ron-hook-secret'] || '').trim();
+    const providedBuf = Buffer.from(provided);
+    const expectedBuf = Buffer.from(job.hookSecret);
+    if (
+      !provided ||
+      providedBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(providedBuf, expectedBuf)
+    ) {
+      res.status(401).json({ ok: false, error: 'Thiếu hoặc sai khóa xác thực X-RON-HOOK-SECRET.' });
+      return;
+    }
+    const run = await executeServerAutomationJob(job, 'inbound_webhook', req.body);
+    res.status(run.status === 'ok' ? 200 : 502).json({
+      ok: run.status === 'ok',
+      runId: run.id,
+      status: run.status,
+      summary: run.summary,
+      durationMs: run.durationMs,
+    });
+  });
+
   // 2. Gemini SSE streaming chat & Search Grounding endpoint
-  app.post('/api/ai/stream', async (req, res) => {
+  app.post('/api/ai/stream', aiApiGuard, async (req, res) => {
     const ai = createGeminiClient();
     if (!ai) {
       res.status(400).json({
@@ -487,13 +957,18 @@ async function startServer() {
         config,
       });
 
+      let clientClosed = false;
+      req.on('close', () => {
+        clientClosed = true;
+      });
+
       const collectedSources = new Map<string, { title: string; uri: string }>();
       const collectedQueries = new Set<string>();
       const collectedFunctionCalls: Array<{ id?: string; name: string; args: Record<string, unknown> }> = [];
-      let lastModelParts: unknown[] | undefined;
+      let accumulatedModelParts: Array<Record<string, unknown>> = [];
 
       for await (const chunk of stream) {
-        if (res.writableEnded) break;
+        if (clientClosed || res.writableEnded) break;
 
         if (chunk.text) {
           writeEvent({ type: 'chunk', text: chunk.text });
@@ -501,7 +976,10 @@ async function startServer() {
 
         const candidate = chunk.candidates?.[0];
         if (candidate?.content?.parts) {
-          lastModelParts = candidate.content.parts;
+          accumulatedModelParts = mergeStreamModelParts(
+            accumulatedModelParts,
+            candidate.content.parts,
+          );
         }
 
         const grounding = candidate?.groundingMetadata;
@@ -535,6 +1013,10 @@ async function startServer() {
         }
       }
 
+      if (clientClosed || res.writableEnded) {
+        return;
+      }
+
       if (collectedSources.size > 0 || collectedQueries.size > 0) {
         writeEvent({
           type: 'grounding',
@@ -547,21 +1029,23 @@ async function startServer() {
         writeEvent({
           type: 'functionCalls',
           calls: collectedFunctionCalls,
-          modelParts: lastModelParts,
+          modelParts: accumulatedModelParts.length > 0 ? accumulatedModelParts : undefined,
         });
       }
 
       writeEvent({ type: 'done', modelUsed: resolvedModel });
       res.end();
     } catch (err: unknown) {
-      const formatted = formatGeminiError(err);
-      writeEvent({ type: 'error', message: formatted.message });
-      res.end();
+      if (!res.writableEnded) {
+        const formatted = formatGeminiError(err);
+        writeEvent({ type: 'error', message: formatted.message });
+        res.end();
+      }
     }
   });
 
   // 3. Audio Transcription endpoint using gemini-3.5-transcribe
-  app.post('/api/ai/transcribe', async (req, res) => {
+  app.post('/api/ai/transcribe', aiApiGuard, async (req, res) => {
     const ai = createGeminiClient();
     if (!ai) {
       res.status(400).json({ error: 'Chưa cấu hình khóa Gemini API trên máy chủ.' });
@@ -610,7 +1094,7 @@ async function startServer() {
   });
 
   // 4. Image Create & Edit endpoint using gemini-nano-banana-2.1 (Interactions API)
-  app.post('/api/ai/image', async (req, res) => {
+  app.post('/api/ai/image', aiApiGuard, async (req, res) => {
     const ai = createGeminiClient();
     if (!ai) {
       res.status(400).json({ error: 'Chưa cấu hình khóa Gemini API trên máy chủ.' });
@@ -714,7 +1198,7 @@ async function startServer() {
   });
 
   // 5. Video Generation endpoint using gemini-omni-1.2-flash (Interactions API, 16:9 or 9:16)
-  app.post('/api/ai/video', async (req, res) => {
+  app.post('/api/ai/video', aiApiGuard, async (req: GuardedRequest, res) => {
     const ai = createGeminiClient();
     if (!ai) {
       res.status(400).json({ error: 'Chưa cấu hình khóa Gemini API trên máy chủ.' });
@@ -747,6 +1231,14 @@ async function startServer() {
       } as Parameters<typeof ai.interactions.create>[0]);
 
       const raw = interaction as { id?: string; status?: string };
+      if (raw.id) {
+        pruneVideoJobOwners();
+        videoJobOwners.set(raw.id, {
+          ownerKey: req.callerKey || 'ip:local',
+          mimeType: 'video/mp4',
+          createdAt: Date.now(),
+        });
+      }
       res.json({
         interactionId: raw.id,
         status: raw.status || 'in_progress',
@@ -759,8 +1251,8 @@ async function startServer() {
     }
   });
 
-  // 6. Poll Video Generation status
-  app.get('/api/ai/video/:id', async (req, res) => {
+  // 6. Poll Video Generation status (enforces caller ownership & returns stream URL instead of RAM-heavy Base64)
+  app.get('/api/ai/video/:id', aiApiGuard, async (req: GuardedRequest, res) => {
     const ai = createGeminiClient();
     if (!ai) {
       res.status(400).json({ error: 'Chưa cấu hình khóa Gemini API trên máy chủ.' });
@@ -770,6 +1262,12 @@ async function startServer() {
     const interactionId = String(req.params.id || '').trim();
     if (!interactionId || !/^[a-zA-Z0-9._-]+$/.test(interactionId)) {
       res.status(400).json({ error: 'Mã phiên tạo video không hợp lệ.' });
+      return;
+    }
+
+    const owned = videoJobOwners.get(interactionId);
+    if (owned && req.callerKey && owned.ownerKey !== req.callerKey) {
+      res.status(403).json({ error: 'Không có quyền truy cập phiên tạo video này.' });
       return;
     }
 
@@ -794,28 +1292,25 @@ async function startServer() {
         const videoPart = raw.output_video;
         const mimeType = videoPart?.mime_type || 'video/mp4';
 
-        if (videoPart?.data) {
+        if (videoPart?.uri) {
+          videoJobOwners.set(interactionId, {
+            ownerKey: owned?.ownerKey || req.callerKey || 'ip:local',
+            uri: videoPart.uri,
+            mimeType,
+            createdAt: owned?.createdAt || Date.now(),
+          });
           res.json({
             status: 'completed',
-            videoUrl: `data:${mimeType};base64,${videoPart.data}`,
+            videoUrl: `/api/ai/video/${encodeURIComponent(interactionId)}/content`,
             mimeType,
           });
           return;
         }
 
-        if (videoPart?.uri) {
-          const key = process.env.GEMINI_API_KEY?.trim() || '';
-          const sep = videoPart.uri.includes('?') ? '&' : '?';
-          const fetchUrl = key ? `${videoPart.uri}${sep}key=${encodeURIComponent(key)}` : videoPart.uri;
-          const upstream = await fetch(fetchUrl);
-          if (!upstream.ok) {
-            res.status(502).json({ status: 'failed', error: 'Không thể tải tệp video từ máy chủ Gemini.' });
-            return;
-          }
-          const buf = Buffer.from(await upstream.arrayBuffer());
+        if (videoPart?.data) {
           res.json({
             status: 'completed',
-            videoUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
+            videoUrl: `data:${mimeType};base64,${videoPart.data}`,
             mimeType,
           });
           return;
@@ -826,6 +1321,46 @@ async function startServer() {
     } catch (err: unknown) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 6b. Binary video stream endpoint (avoids loading entire MP4 into Base64 RAM JSON)
+  app.get('/api/ai/video/:id/content', aiApiGuard, async (req: GuardedRequest, res) => {
+    const interactionId = String(req.params.id || '').trim();
+    if (!interactionId || !/^[a-zA-Z0-9._-]+$/.test(interactionId)) {
+      res.status(400).json({ error: 'Mã video không hợp lệ.' });
+      return;
+    }
+    const owned = videoJobOwners.get(interactionId);
+    if (!owned || !owned.uri) {
+      res.status(404).json({ error: 'Video đã hết hạn hoặc không tồn tại.' });
+      return;
+    }
+    if (req.callerKey && owned.ownerKey !== req.callerKey) {
+      res.status(403).json({ error: 'Không có quyền tải video này.' });
+      return;
+    }
+
+    try {
+      const key = process.env.GEMINI_API_KEY?.trim() || '';
+      const sep = owned.uri.includes('?') ? '&' : '?';
+      const fetchUrl = key ? `${owned.uri}${sep}key=${encodeURIComponent(key)}` : owned.uri;
+      const upstream = await fetch(fetchUrl);
+      if (!upstream.ok || !upstream.body) {
+        res.status(502).json({ error: 'Không thể phát luồng video từ máy chủ Gemini.' });
+        return;
+      }
+      res.setHeader('Content-Type', owned.mimeType || 'video/mp4');
+      res.setHeader('Cache-Control', 'private, max-age=1800');
+      const nodeStream = Readable.fromWeb(upstream.body as never);
+      nodeStream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Lỗi truyền tải luồng video.' });
+      }
     }
   });
 
@@ -972,8 +1507,8 @@ async function startServer() {
     }
   });
 
-  // 8. Hardened HTTP proxy with egress validation, Bridge token origin locking, and signed approval receipts
-  app.post('/api/proxy/http', async (req, res) => {
+  // 8. Hardened HTTP proxy with egress validation, DNS IP check, safe redirect loop (3 hops), 45s timeout & 250KB cap
+  app.post('/api/proxy/http', strictProxyGuard, async (req, res) => {
     const {
       url,
       method = 'GET',
@@ -1032,6 +1567,26 @@ async function startServer() {
       return;
     }
 
+    // Optional server-enforced allowlist for Bridge / Ollama origins in production
+    const envBridgeAllow = (process.env.ALLOWED_BRIDGE_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (kind === 'bridge_action' && envBridgeAllow.length > 0) {
+      const origin = new URL(destinationCheck.normalizedUrl).origin.toLowerCase();
+      if (!envBridgeAllow.includes(origin)) {
+        res.status(403).json({
+          ok: false,
+          status: 403,
+          statusText: 'FORBIDDEN_BRIDGE_ORIGIN',
+          durationMs: 0,
+          body: '',
+          error: 'Origin Bridge PC không nằm trong danh sách cho phép của máy chủ.',
+        });
+        return;
+      }
+    }
+
     const safeHeaders: Record<string, string> = {};
     if (headers && typeof headers === 'object') {
       for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
@@ -1077,41 +1632,145 @@ async function startServer() {
       }
     }
 
+    // DNS IP check for external webhooks (blocks hostnames resolving to private/loopback/metadata IPs)
+    if (kind === 'webhook') {
+      const dnsCheck = await assertResolvedDnsPublic(destinationCheck.normalizedUrl);
+      if (!dnsCheck.ok) {
+        res.status(403).json({
+          ok: false,
+          status: 403,
+          statusText: 'FORBIDDEN_DNS_TARGET',
+          durationMs: 0,
+          body: '',
+          error: dnsCheck.reason || 'Địa chỉ đích bị chặn sau bước phân giải DNS.',
+        });
+        return;
+      }
+    }
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
+    const timer = setTimeout(() => controller.abort(), PROXY_TIMEOUT_MS);
     const startedAt = Date.now();
 
     try {
-      const fetchOpts: RequestInit = {
-        method: allowedMethod,
-        headers: safeHeaders,
-        signal: controller.signal,
-        redirect: 'error',
-      };
-      if (allowedMethod !== 'GET' && body !== undefined && body !== '') {
-        fetchOpts.body = typeof body === 'string' ? body : JSON.stringify(body);
-        if (!Object.keys(safeHeaders).some((k) => k.toLowerCase() === 'content-type')) {
-          (fetchOpts.headers as Record<string, string>)['Content-Type'] = 'application/json';
-        }
+      let currentUrl = destinationCheck.normalizedUrl;
+      let currentMethod = allowedMethod;
+      let currentHeaders: Record<string, string> = { ...safeHeaders };
+      let currentBody: string | undefined =
+        currentMethod !== 'GET' && body !== undefined && body !== ''
+          ? typeof body === 'string'
+            ? body
+            : JSON.stringify(body)
+          : undefined;
+
+      if (currentBody !== undefined && !Object.keys(currentHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+        currentHeaders['Content-Type'] = 'application/json';
       }
 
-      const upstream = await fetch(destinationCheck.normalizedUrl, fetchOpts);
+      let upstream: Response | null = null;
+      let redirectCount = 0;
+
+      while (true) {
+        const fetchOpts: RequestInit = {
+          method: currentMethod,
+          headers: currentHeaders,
+          signal: controller.signal,
+          redirect: 'manual',
+        };
+        if (currentMethod !== 'GET' && currentBody !== undefined) {
+          fetchOpts.body = currentBody;
+        }
+
+        upstream = await fetch(currentUrl, fetchOpts);
+
+        if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+          const loc = upstream.headers.get('location') || '';
+          if (redirectCount >= PROXY_MAX_REDIRECTS) {
+            res.status(502).json({
+              ok: false,
+              status: upstream.status,
+              statusText: 'TOO_MANY_REDIRECTS',
+              durationMs: Date.now() - startedAt,
+              body: '',
+              error: `Máy chủ đích chuyển hướng quá ${PROXY_MAX_REDIRECTS} lần.`,
+            });
+            return;
+          }
+
+          const hopCheck = validateProxyRedirectHop(currentUrl, loc, {
+            targetKind: kind,
+            allowedBridgeOrigin: typeof allowedBridgeOrigin === 'string' ? allowedBridgeOrigin : null,
+            allowedOllamaOrigin: typeof allowedOllamaOrigin === 'string' ? allowedOllamaOrigin : null,
+          });
+          if (!hopCheck.ok || !hopCheck.normalizedUrl) {
+            res.status(403).json({
+              ok: false,
+              status: 403,
+              statusText: 'FORBIDDEN_REDIRECT_TARGET',
+              durationMs: Date.now() - startedAt,
+              body: '',
+              error: hopCheck.reason || 'Chặn chuyển hướng tới địa chỉ không hợp lệ.',
+            });
+            return;
+          }
+
+          if (kind === 'webhook') {
+            const hopDns = await assertResolvedDnsPublic(hopCheck.normalizedUrl);
+            if (!hopDns.ok) {
+              res.status(403).json({
+                ok: false,
+                status: 403,
+                statusText: 'FORBIDDEN_DNS_TARGET',
+                durationMs: Date.now() - startedAt,
+                body: '',
+                error: hopDns.reason || 'Chặn chuyển hướng tới địa chỉ nội bộ.',
+              });
+              return;
+            }
+          }
+
+          // Strip sensitive credentials if redirect crosses origin boundary
+          if (new URL(hopCheck.normalizedUrl).origin !== new URL(currentUrl).origin) {
+            const cleaned: Record<string, string> = {};
+            for (const [hk, hv] of Object.entries(currentHeaders)) {
+              const lower = hk.toLowerCase();
+              if (lower === 'authorization' || lower === 'cookie' || lower === 'x-ron-bridge-token') continue;
+              cleaned[hk] = hv;
+            }
+            currentHeaders = cleaned;
+          }
+
+          if (upstream.status === 303 || ((upstream.status === 301 || upstream.status === 302) && currentMethod === 'POST')) {
+            currentMethod = 'GET';
+            currentBody = undefined;
+          }
+
+          currentUrl = hopCheck.normalizedUrl;
+          redirectCount += 1;
+          continue;
+        }
+        break;
+      }
+
       const text = await upstream.text();
       const durationMs = Date.now() - startedAt;
+      const truncated = text.length > PROXY_MAX_BODY_CHARS;
 
       res.json({
         ok: upstream.ok,
         status: upstream.status,
         statusText: upstream.statusText,
         durationMs,
-        body: text.slice(0, 50000),
+        body: truncated ? text.slice(0, PROXY_MAX_BODY_CHARS) : text,
+        truncated,
+        redirectCount,
       });
     } catch (err: unknown) {
       const durationMs = Date.now() - startedAt;
       const reason =
         err instanceof Error
           ? err.name === 'AbortError'
-            ? 'Quá thời gian chờ phản hồi (15 giây).'
+            ? `Quá thời gian chờ phản hồi (${PROXY_TIMEOUT_MS / 1000} giây).`
             : err.message
           : 'Không thể kết nối tới máy chủ đích.';
       res.json({
@@ -1125,6 +1784,41 @@ async function startServer() {
     } finally {
       clearTimeout(timer);
     }
+  });
+
+  // Structured JSON error middleware for /api/* (handles malformed JSON, entity too large, etc.)
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const e = err as { status?: number; type?: string; message?: string };
+    const status = typeof e?.status === 'number' && e.status >= 400 && e.status < 600 ? e.status : 500;
+    const message =
+      e?.type === 'entity.too.large'
+        ? 'Dữ liệu gửi lên vượt quá giới hạn cho phép (tối đa 30MB).'
+        : e?.type === 'entity.parse.failed'
+          ? 'Định dạng JSON gửi lên không hợp lệ.'
+          : e?.message || 'Lỗi xử lý yêu cầu API.';
+    res.status(status).json({ ok: false, error: message });
+  });
+
+  // Dedicated Excel download route with proper OOXML MIME type & attachment header
+  app.get('/RON-SHO_Danh_Muc_Tinh_Nang_Va_Test_UAT.xlsx', (_req, res) => {
+    const fileName = 'RON-SHO_Danh_Muc_Tinh_Nang_Va_Test_UAT.xlsx';
+    const candidatePaths = [
+      path.resolve(__dirname, 'public', fileName),
+      path.resolve(__dirname, 'dist', fileName),
+    ];
+    const existing = candidatePaths.find((p) => fs.existsSync(p));
+    if (!existing) {
+      res.status(404).json({ error: 'Chưa tìm thấy tệp Excel UAT trên máy chủ.' });
+      return;
+    }
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(existing);
   });
 
   // Frontend serving (Vite dev middleware or static dist)
@@ -1216,18 +1910,72 @@ export class ErrorOverlay extends HTMLElement {}
 
   const server = http.createServer(app);
 
-  // 9. WebSocket bridge for Gemini Live API (gemini-3.8-live Bidi Audio + Video)
+  // 9. WebSocket bridge for Gemini Live API (gemini-3.8-live Bidi Audio + Video) with Heartbeat & Connection Cap
   const wss = new WebSocketServer({ server, path: '/api/live' });
+  let activeLiveConnections = 0;
 
   wss.on('connection', (clientWs: WebSocket) => {
+    if (activeLiveConnections >= LIVE_MAX_CONNECTIONS) {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(
+          JSON.stringify({
+            type: 'error',
+            message: `Hệ thống đang đạt tối đa ${LIVE_MAX_CONNECTIONS} phiên giọng nói trực tiếp cùng lúc. Vui lòng thử lại sau.`,
+          }),
+        );
+      }
+      clientWs.close();
+      return;
+    }
+
+    activeLiveConnections += 1;
     let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
     let isClosing = false;
+    let isAlive = true;
 
     const sendClient = (payload: Record<string, unknown>) => {
       if (clientWs.readyState === WebSocket.OPEN) {
         clientWs.send(JSON.stringify(payload));
       }
     };
+
+    const cleanupTimersAndSession = () => {
+      clearInterval(heartbeatTimer);
+      clearTimeout(maxDurationTimer);
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {
+          // ignore close errors
+        }
+        liveSession = null;
+      }
+    };
+
+    clientWs.on('pong', () => {
+      isAlive = true;
+    });
+
+    const heartbeatTimer = setInterval(() => {
+      if (!isAlive) {
+        clientWs.terminate();
+        return;
+      }
+      isAlive = false;
+      try {
+        clientWs.ping();
+      } catch {
+        clientWs.terminate();
+      }
+    }, LIVE_HEARTBEAT_MS);
+
+    const maxDurationTimer = setTimeout(() => {
+      sendClient({
+        type: 'error',
+        message: 'Phiên giọng nói trực tiếp đã đạt giới hạn 15 phút. Anh có thể kết nối lại ngay.',
+      });
+      clientWs.close();
+    }, LIVE_MAX_DURATION_MS);
 
     clientWs.on('message', async (raw) => {
       try {
@@ -1302,8 +2050,11 @@ export class ErrorOverlay extends HTMLElement {}
                   }
                 },
                 onerror: (err: unknown) => {
-                  const detail = err instanceof Error ? err.message : 'Lỗi kết nối Gemini Live API.';
-                  sendClient({ type: 'error', message: detail });
+                  const rawDetail = err instanceof Error ? err.message : 'Lỗi kết nối Gemini Live API.';
+                  const friendly = rawDetail.includes('404')
+                    ? 'Khóa API hiện tại chưa được cấp quyền mô hình giọng nói trực tiếp (Live API 404). Hãy kiểm tra cấu hình khóa API trả phí.'
+                    : rawDetail;
+                  sendClient({ type: 'error', message: friendly });
                 },
                 onclose: () => {
                   if (!isClosing) {
@@ -1313,11 +2064,14 @@ export class ErrorOverlay extends HTMLElement {}
               },
             });
           } catch (connectErr: unknown) {
-            const detail =
+            const rawDetail =
               connectErr instanceof Error
                 ? connectErr.message
                 : 'Không thể khởi tạo phiên Gemini Live API.';
-            sendClient({ type: 'error', message: detail });
+            const friendly = rawDetail.includes('404')
+              ? 'Mô hình giọng nói trực tiếp (Live API) chưa khả dụng với khóa API hiện tại (HTTP 404).'
+              : rawDetail;
+            sendClient({ type: 'error', message: friendly });
             clientWs.close();
           }
           return;
@@ -1344,14 +2098,8 @@ export class ErrorOverlay extends HTMLElement {}
 
     clientWs.on('close', () => {
       isClosing = true;
-      if (liveSession) {
-        try {
-          liveSession.close();
-        } catch {
-          // ignore close errors
-        }
-        liveSession = null;
-      }
+      activeLiveConnections = Math.max(0, activeLiveConnections - 1);
+      cleanupTimersAndSession();
     });
   });
 

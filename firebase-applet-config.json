@@ -1,11 +1,12 @@
 {
-  "projectId": "model-theory-t4cnq",
-  "appId": "1:672123840896:web:b1259bd5e3d4f4876f7965",
-  "apiKey": "AIzaSyAEv3hH0WdyubhFdBQOWVjfkILxUbZ0otw",
-  "authDomain": "model-theory-t4cnq.firebaseapp.com",
-  "storageBucket": "model-theory-t4cnq.firebasestorage.app",
-  "messagingSenderId": "672123840896",
+  "projectId": "gen-lang-client-0041285656",
+  "appId": "1:566690972598:web:bca2222d7f08e8a5a57717",
+  "apiKey": "AIzaSyAO2k_574iaKkSf1Rsaym4KmrqHRyII-Js",
+  "authDomain": "gen-lang-client-0041285656.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-ronshoaiosoneapp-d0a8dc3b-c4a3-4ecd-9a24-df20f2dd39fb",
+  "storageBucket": "gen-lang-client-0041285656.firebasestorage.app",
+  "messagingSenderId": "566690972598",
   "measurementId": "",
-  "oAuthClientId": "672123840896-rh68m9d9k1c9tma54jr9apqv0lobh3an.apps.googleusercontent.com",
+  "oAuthClientId": "566690972598-m9j353pjc2hhl91sk5vh1ars8aetuebf.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

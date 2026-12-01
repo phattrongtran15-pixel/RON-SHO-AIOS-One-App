@@ -1,6 +1,14 @@
 export type DomainId = 'workspace' | 'system' | 'sites';
 
-export type ChatWorkspaceView = 'document' | 'studio' | 'automation' | 'customize' | 'skills';
+export type WorkspaceRole = 'owner' | 'manager' | 'member';
+
+export type ChatWorkspaceView =
+  | 'document'
+  | 'studio'
+  | 'office'
+  | 'automation'
+  | 'customize'
+  | 'skills';
 
 export type AiExperienceMode =
   | 'auto'
@@ -277,6 +285,7 @@ export interface PipelineStep {
   name: string;
   roleId: string | null;
   promptTemplate: string; // supports {{input}} and {{prev}}
+  enableWebSearch?: boolean;
 }
 
 export interface Pipeline {
@@ -311,6 +320,7 @@ export interface TriggerItem {
   name: string;
   method: 'GET' | 'POST';
   url: string;
+  targetMode?: 'auto' | 'webhook' | 'bridge_action' | 'ollama_chat';
   headersJson: string;
   bodyJson: string;
   lastStatus?: number;

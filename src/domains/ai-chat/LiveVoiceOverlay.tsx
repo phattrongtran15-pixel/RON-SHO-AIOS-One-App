@@ -7,7 +7,11 @@ import {
   Monitor,
   MonitorOff,
   PhoneOff,
+  RefreshCw,
+  Send,
+  Volume2,
 } from 'lucide-react';
+import { db } from '../../core/db';
 import type { AppSettings } from '../../core/types';
 
 interface TranscriptTurn {
@@ -21,6 +25,8 @@ interface LiveVoiceOverlayProps {
   systemInstruction: string;
   onCloseAndSave: (turns: TranscriptTurn[]) => void;
 }
+
+const LIVE_VOICES = ['Zephyr', 'Kore', 'Puck', 'Charon', 'Fenrir'] as const;
 
 function float32ToBase64Pcm16(float32: Float32Array): string {
   const buffer = new ArrayBuffer(float32.length * 2);
@@ -59,11 +65,14 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
 }) => {
   const [status, setStatus] = useState<'connecting' | 'connected' | 'error'>('connecting');
   const [statusText, setStatusText] = useState('Đang kết nối Gemini Live…');
+  const [selectedVoice, setSelectedVoice] = useState<string>(settings.liveVoiceName || 'Zephyr');
+  const [reconnectNonce, setReconnectNonce] = useState(0);
   const [muted, setMuted] = useState(false);
   const [videoMode, setVideoMode] = useState<'off' | 'camera' | 'screen'>('off');
   const [turns, setTurns] = useState<TranscriptTurn[]>([]);
   const [liveUserCaption, setLiveUserCaption] = useState('');
   const [liveAiCaption, setLiveAiCaption] = useState('');
+  const [textTurnInput, setTextTurnInput] = useState('');
   const [audioLevel, setAudioLevel] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -81,6 +90,10 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
   const aiBufRef = useRef('');
 
   useEffect(() => {
+    setSelectedVoice(settings.liveVoiceName || 'Zephyr');
+  }, [settings.liveVoiceName]);
+
+  useEffect(() => {
     mutedRef.current = muted;
   }, [muted]);
 
@@ -89,9 +102,11 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
 
     let cancelled = false;
     setStatus('connecting');
-    setStatusText('Đang kết nối Gemini Live…');
-    setTurns([]);
-    turnsRef.current = [];
+    setStatusText(`Đang kết nối Gemini Live (${selectedVoice})…`);
+    if (reconnectNonce === 0) {
+      setTurns([]);
+      turnsRef.current = [];
+    }
     userBufRef.current = '';
     aiBufRef.current = '';
     setLiveUserCaption('');
@@ -116,6 +131,9 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
     const scheduleAudioChunk = (base64Pcm: string) => {
       const ctx = outputCtxRef.current;
       if (!ctx) return;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
       const samples = base64Pcm16ToFloat32(base64Pcm);
       const buffer = ctx.createBuffer(1, samples.length, 24000);
       buffer.copyToChannel(samples, 0);
@@ -144,7 +162,7 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
           ws.send(
             JSON.stringify({
               type: 'init',
-              voiceName: settings.liveVoiceName || 'Zephyr',
+              voiceName: selectedVoice || 'Zephyr',
               systemInstruction,
             }),
           );
@@ -166,13 +184,14 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
 
           if (msg.type === 'ready') {
             setStatus('connected');
-            setStatusText('Đang nghe — nói tự nhiên bằng tiếng Việt');
+            setStatusText('Đang nghe — nói tự nhiên hoặc gõ câu hỏi bên dưới');
 
-            // Setup 24kHz playback context
             outputCtxRef.current = new AudioContext({ sampleRate: 24000 });
+            if (outputCtxRef.current.state === 'suspended') {
+              void outputCtxRef.current.resume().catch(() => {});
+            }
             nextStartTimeRef.current = outputCtxRef.current.currentTime;
 
-            // Setup 16kHz mic input
             try {
               const stream = await navigator.mediaDevices.getUserMedia({
                 audio: {
@@ -209,11 +228,10 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
               source.connect(processor);
               processor.connect(inputCtx.destination);
             } catch (micErr: unknown) {
-              setStatus('error');
               setStatusText(
                 micErr instanceof Error
-                  ? `Không thể truy cập micro: ${micErr.message}`
-                  : 'Không thể truy cập micro trên thiết bị này.',
+                  ? `Không thể truy cập micro (${micErr.message}) — vẫn có thể gửi văn bản để nghe AI trả lời.`
+                  : 'Không có quyền micro — bạn vẫn có thể nhập câu hỏi để nghe AI trả lời bằng giọng nói.',
               );
             }
           } else if (msg.type === 'audio' && msg.data) {
@@ -267,13 +285,13 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
       }
     };
 
-    startLive();
+    void startLive();
 
     return () => {
       cancelled = true;
       cleanupMediaAndSocket();
     };
-  }, [open]);
+  }, [open, selectedVoice, reconnectNonce]);
 
   const stopVideoStream = () => {
     if (frameIntervalRef.current) {
@@ -363,6 +381,27 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
     }
   };
 
+  const handleVoiceChange = (nextVoice: string) => {
+    setSelectedVoice(nextVoice);
+    void db.settings.update('primary', { liveVoiceName: nextVoice });
+    setReconnectNonce((n) => n + 1);
+  };
+
+  const handleSendTextTurn = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = textTurnInput.trim();
+    const ws = wsRef.current;
+    if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+    if (outputCtxRef.current?.state === 'suspended') {
+      void outputCtxRef.current.resume().catch(() => {});
+    }
+    ws.send(JSON.stringify({ type: 'text', text }));
+    turnsRef.current = [...turnsRef.current, { role: 'user', text }];
+    setTurns([...turnsRef.current]);
+    setTextTurnInput('');
+  };
+
   const handleHangup = () => {
     const finalTurns = [...turnsRef.current];
     if (userBufRef.current.trim()) {
@@ -375,32 +414,65 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
     onCloseAndSave(finalTurns);
   };
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        handleHangup();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open]);
+
   if (!open) return null;
 
   return (
     <div
+      data-testid="live-voice-overlay"
       className="fixed inset-0 z-50 flex flex-col bg-[#111111] text-[#f4f4f4]"
       role="dialog"
       aria-modal="true"
       aria-label="Phiên thoại trực tiếp Gemini Live"
     >
-      {/* Top minimal bar */}
-      <div className="flex items-center justify-between px-6 py-4">
+      {/* Top minimal bar with Voice Selector */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
         <div className="flex items-center gap-2.5">
           <span className="font-mono text-xs font-semibold tracking-tight text-white">RS</span>
           <span className="text-xs text-neutral-400">Live Voice & Vision · Gemini 3.8 Live</span>
         </div>
-        <span className="text-xs text-neutral-400">
-          {status === 'connected'
-            ? 'Đã kết nối'
-            : status === 'connecting'
-              ? 'Đang kết nối…'
-              : 'Chưa kết nối'}
-        </span>
+
+        <div className="flex items-center gap-3">
+          <label className="inline-flex items-center gap-1.5 text-xs text-neutral-400">
+            <Volume2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <span className="sr-only">Chọn giọng nói Gemini Live</span>
+            <select
+              aria-label="Chọn giọng nói Gemini Live"
+              value={selectedVoice}
+              onChange={(e) => handleVoiceChange(e.target.value)}
+              className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-xs font-medium text-white focus:outline-none"
+            >
+              {LIVE_VOICES.map((voice) => (
+                <option key={voice} value={voice} className="bg-[#181818] text-white">
+                  {voice}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <span className="text-xs text-neutral-400">
+            {status === 'connected'
+              ? 'Đã kết nối'
+              : status === 'connecting'
+                ? 'Đang kết nối…'
+                : 'Chưa kết nối'}
+          </span>
+        </div>
       </div>
 
       {/* Center visualizer + optional video preview + live Vietnamese captions */}
-      <div className="flex flex-1 flex-col items-center justify-center gap-8 px-6">
+      <div className="flex flex-1 flex-col items-center justify-center gap-6 px-6">
         {videoMode !== 'off' ? (
           <div className="w-full max-w-md overflow-hidden rounded-2xl border border-white/10 bg-black">
             <video
@@ -425,28 +497,40 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
           </div>
         )}
 
-        <div className="max-w-xl text-center">
-          <p
-            className={`text-sm ${
-              status === 'error' ? 'text-amber-400' : 'text-neutral-300'
-            }`}
-          >
-            {statusText}
-          </p>
+        <div className="w-full max-w-xl text-center">
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <p
+              className={`text-sm ${
+                status === 'error' ? 'text-amber-400' : 'text-neutral-300'
+              }`}
+            >
+              {statusText}
+            </p>
+            {status === 'error' && (
+              <button
+                type="button"
+                onClick={() => setReconnectNonce((n) => n + 1)}
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/20"
+              >
+                <RefreshCw className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                <span>Thử lại</span>
+              </button>
+            )}
+          </div>
 
           {(liveUserCaption || liveAiCaption || turns.length > 0) && (
             <div className="mt-5 max-h-44 space-y-2 overflow-y-auto rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3 text-left text-xs">
-              {turns.slice(-4).map((t, i) => (
+              {turns.slice(-6).map((t, i) => (
                 <div key={i} className="leading-relaxed">
                   <span className="mr-2 font-medium text-neutral-400">
-                    {t.role === 'user' ? 'Ron:' : 'AI:'}
+                    {t.role === 'user' ? 'Bạn:' : 'AI:'}
                   </span>
                   <span className="text-neutral-200">{t.text}</span>
                 </div>
               ))}
               {liveUserCaption && (
                 <div className="leading-relaxed text-neutral-300">
-                  <span className="mr-2 font-medium text-neutral-400">Ron:</span>
+                  <span className="mr-2 font-medium text-neutral-400">Bạn:</span>
                   {liveUserCaption}
                 </div>
               )}
@@ -457,6 +541,27 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
                 </div>
               )}
             </div>
+          )}
+
+          {/* Optional live text input so users without mic can still converse in voice */}
+          {status === 'connected' && (
+            <form onSubmit={handleSendTextTurn} className="mx-auto mt-4 flex max-w-md items-center gap-2">
+              <input
+                type="text"
+                value={textTurnInput}
+                onChange={(e) => setTextTurnInput(e.target.value)}
+                placeholder="Hoặc gõ câu hỏi để AI trả lời bằng giọng nói…"
+                className="h-10 flex-1 rounded-full border border-white/15 bg-white/5 px-4 text-xs text-white placeholder:text-neutral-500 focus:border-white/30 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!textTurnInput.trim()}
+                aria-label="Gửi tin nhắn vào phiên Live"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-black transition-opacity hover:opacity-90 disabled:opacity-40"
+              >
+                <Send className="h-4 w-4" strokeWidth={1.75} />
+              </button>
+            </form>
           )}
         </div>
       </div>

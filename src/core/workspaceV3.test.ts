@@ -347,3 +347,233 @@ test('v0.3.1 Mission Outcome Hub linking, receipts, and Learning Loop candidate 
   assert.ok(proposed.candidate?.duplicateOf?.includes('/brief'));
 });
 
+test('v0.4 Context Basket provenance reports source, lastSyncLabel, and confidenceLevel/score for all items including attachments', async () => {
+  const { computeContextProvenance } = await import('./workspaceV3');
+  const now = 1_750_000_000_000;
+
+  const prov = computeContextProvenance({
+    activePage: {
+      id: 'p_fresh',
+      projectId: 'proj_1',
+      title: 'Kế hoạch vận hành Q1',
+      content: 'Nội dung ngắn gọn đầy đủ',
+      pinned: false,
+      versions: [],
+      createdAt: now - 30_000,
+      updatedAt: now - 10_000,
+    },
+    includeActivePage: true,
+    strictSourcesOnly: false,
+    enabledSources: [
+      {
+        id: 'src_1',
+        projectId: 'proj_1',
+        name: 'BaoCao.pdf',
+        fileType: 'pdf',
+        content: 'Chi tiết số liệu quý 1',
+        charCount: 23,
+        enabled: true,
+        createdAt: now - 120_000,
+      },
+    ],
+    activeContexts: [],
+    webSearchEnabled: true,
+    activeSkillId: null,
+    mission: null,
+    attachments: [
+      {
+        id: 'att_1',
+        name: 'notes.md',
+        mimeType: 'text/markdown',
+        size: 120,
+        textContent: 'Ghi chú đính kèm',
+      },
+    ],
+    now,
+  });
+
+  assert.equal(prov.entries.length, 4); // page + source + attachment + web
+  const pageEntry = prov.entries.find((e) => e.id === 'page:p_fresh');
+  assert.ok(pageEntry);
+  assert.equal(pageEntry.confidenceLevel, 'high');
+  assert.ok(pageEntry.confidenceScore >= 85);
+  assert.ok(pageEntry.lastSyncLabel.length > 0);
+  assert.ok(pageEntry.sourceOrigin.includes('Document Canvas'));
+
+  const webEntry = prov.entries.find((e) => e.sourceKind === 'web_search');
+  assert.ok(webEntry);
+  assert.equal(webEntry.confidenceLevel, 'medium');
+  assert.ok(prov.overallConfidenceScore > 0);
+});
+
+test('v0.4 aggregateMissionWorkspace aggregates active chat, relevant docs, selected skills, execution logs, and artifact states', async () => {
+  const { aggregateMissionWorkspace } = await import('./workspaceV3');
+  const mission = createMissionRecord({
+    sessionId: 'sess_agg',
+    title: 'Kiểm định kế hoạch Tháng 12',
+    mode: 'ron',
+    selectedSkillIds: ['skill_qa_gp07'],
+    now: 10_000,
+  });
+
+  const agg = aggregateMissionWorkspace({
+    mission,
+    activeSession: {
+      id: 'sess_agg',
+      title: 'Thảo luận Kế hoạch Tháng 12',
+      projectId: 'proj_ops_dec',
+      pinned: false,
+      messages: [
+        { id: 'm1', role: 'user', content: 'Kiểm tra kế hoạch tháng 12', createdAt: 10_100 },
+        {
+          id: 'm2',
+          role: 'assistant',
+          content: 'Đã kiểm tra xong',
+          createdAt: 10_200,
+          toolSteps: [
+            {
+              id: 'ts1',
+              name: 'append_document_section',
+              label: 'Chèn mục phân tích',
+              target: 'page_1',
+              params: {},
+              status: 'completed',
+              resultSummary: 'Thành công',
+              timestamp: 10_150,
+            },
+          ],
+        },
+      ],
+      draft: '',
+      model: 'auto',
+      roleId: null,
+      webSearchEnabled: false,
+      strictSourcesOnly: false,
+      activeContextIds: [],
+      createdAt: 10_000,
+      updatedAt: 10_200,
+    },
+    activePage: {
+      id: 'page_1',
+      projectId: 'proj_ops_dec',
+      title: 'Kế hoạch Tháng 12',
+      content: 'Nội dung',
+      pinned: true,
+      versions: [],
+      createdAt: 9_000,
+      updatedAt: 10_000,
+    },
+    activeSkillId: 'skill_qa_gp07',
+    pages: [
+      {
+        id: 'page_1',
+        projectId: 'proj_ops_dec',
+        title: 'Kế hoạch Tháng 12',
+        content: 'Nội dung',
+        pinned: true,
+        versions: [],
+        createdAt: 9_000,
+        updatedAt: 10_000,
+      },
+      {
+        id: 'page_2',
+        projectId: 'proj_ops_dec',
+        title: 'Báo cáo kiểm định tháng 12',
+        content: 'Báo cáo liên quan',
+        pinned: false,
+        versions: [],
+        createdAt: 9_500,
+        updatedAt: 10_050,
+      },
+    ],
+    artifacts: [
+      {
+        id: 'art_1',
+        sessionId: 'sess_agg',
+        messageId: 'm2',
+        title: 'Checklist QA',
+        kind: 'markdown',
+        language: 'markdown',
+        currentVersion: 1,
+        versions: [{ version: 1, content: '- [x] OK', createdAt: 10_200 }],
+        verificationState: 'VERIFIED',
+        acceptedByHuman: false,
+        updatedAt: 10_200,
+      },
+    ],
+    auditLogs: [
+      {
+        id: 'aud_1',
+        action: 'bridge:health',
+        target: 'localhost',
+        decision: 'approved',
+        detail: 'OK',
+        timestamp: 10_250,
+      },
+    ],
+    pipelineRuns: [],
+  });
+
+  assert.equal(agg.chatSummary.messageCount, 2);
+  assert.equal(agg.linkedDocuments.length + agg.suggestedDocuments.length, 2);
+  assert.ok(agg.selectedSkills.some((s) => s.id === 'skill_qa_gp07'));
+  assert.ok(agg.executionLogs.length >= 2);
+  assert.equal(agg.artifactStates.length, 1);
+  assert.equal(agg.artifactStates[0].state, 'VERIFIED');
+});
+
+test('v0.4 forkSessionFromMessage branches thread up to chosen AI reply while preserving full context', async () => {
+  const { forkSessionFromMessage } = await import('./workspaceV3');
+  const source = {
+    id: 'sess_orig',
+    title: 'Kế hoạch sản phẩm',
+    projectId: 'proj_1',
+    pinned: true,
+    messages: [
+      { id: 'u1', role: 'user' as const, content: 'Câu hỏi 1', createdAt: 1000 },
+      { id: 'a1', role: 'assistant' as const, content: 'Trả lời 1', createdAt: 2000 },
+      { id: 'u2', role: 'user' as const, content: 'Câu hỏi 2', createdAt: 3000 },
+      { id: 'a2', role: 'assistant' as const, content: 'Trả lời 2', createdAt: 4000 },
+    ],
+    draft: 'Đang soạn dở…',
+    model: 'gemini-4-carbon',
+    roleId: 'role_gp07',
+    webSearchEnabled: true,
+    strictSourcesOnly: true,
+    activeContextIds: ['ctx_1', 'ctx_2'],
+    experienceMode: 'review' as const,
+    activeSkillId: 'skill_qa_gp07',
+    includeActivePageContext: true,
+    createdAt: 1000,
+    updatedAt: 4000,
+  };
+
+  let seq = 1;
+  const forked = forkSessionFromMessage({
+    sourceSession: source,
+    messageId: 'a1',
+    newSessionId: 'sess_fork_1',
+    idFactory: () => `fork_msg_${seq++}`,
+    now: 5000,
+  });
+
+  assert.ok(forked);
+  assert.equal(forked.id, 'sess_fork_1');
+  assert.equal(forked.messages.length, 2);
+  assert.equal(forked.messages[1].content, 'Trả lời 1');
+  assert.notEqual(forked.messages[1].id, 'a1');
+  assert.equal(forked.projectId, 'proj_1');
+  assert.equal(forked.model, 'gemini-4-carbon');
+  assert.equal(forked.roleId, 'role_gp07');
+  assert.equal(forked.webSearchEnabled, true);
+  assert.equal(forked.strictSourcesOnly, true);
+  assert.deepEqual(forked.activeContextIds, ['ctx_1', 'ctx_2']);
+  assert.equal(forked.experienceMode, 'review');
+  assert.equal(forked.activeSkillId, 'skill_qa_gp07');
+  assert.equal(forked.draft, '');
+  assert.ok(forked.title.startsWith('Nhánh · '));
+  // Original session untouched
+  assert.equal(source.messages.length, 4);
+});
+
+

@@ -17,6 +17,11 @@ import type {
   TriggerItem,
   WorkspacePage,
 } from './types';
+import type { LearningSessionRecord } from './teachTask';
+import {
+  createInitialWorkforceState,
+  type WorkforceWorkspaceRecord,
+} from './workforce';
 
 export class RonShoDB extends Dexie {
   pages!: Table<WorkspacePage, string>;
@@ -33,6 +38,8 @@ export class RonShoDB extends Dexie {
   audit_logs!: Table<AuditLog, string>;
   settings!: Table<AppSettings, string>;
   media_assets!: Table<MediaAsset, string>;
+  learning_sessions!: Table<LearningSessionRecord, string>;
+  workforce_state!: Table<WorkforceWorkspaceRecord, string>;
 
   constructor() {
     super('RON_SHO_ONE_APP_DB');
@@ -80,6 +87,24 @@ export class RonShoDB extends Dexie {
       audit_logs: 'id, decision, timestamp',
       settings: 'id',
       media_assets: 'id, kind, createdAt',
+    });
+    this.version(4).stores({
+      pages: 'id, projectId, pinned, updatedAt, createdAt',
+      sessions: 'id, projectId, pinned, updatedAt, createdAt',
+      projects: 'id, name, updatedAt, createdAt',
+      artifacts: 'id, sessionId, messageId, updatedAt',
+      sources: 'id, projectId, enabled, createdAt',
+      roles: 'id, name, isDefault, createdAt',
+      contexts: 'id, title, enabledByDefault, createdAt',
+      commands: 'id, trigger, createdAt',
+      pipelines: 'id, name, updatedAt',
+      pipeline_runs: 'id, pipelineId, createdAt',
+      triggers: 'id, name, createdAt',
+      audit_logs: 'id, decision, timestamp',
+      settings: 'id',
+      media_assets: 'id, kind, createdAt',
+      learning_sessions: 'id, status, updatedAt, startedAt',
+      workforce_state: 'id',
     });
   }
 }
@@ -404,6 +429,14 @@ export async function logAudit(entry: Omit<AuditLog, 'id' | 'timestamp'>): Promi
   });
 }
 
+export async function getOrInitWorkforceState(): Promise<WorkforceWorkspaceRecord> {
+  const existing = await db.workforce_state.get('primary');
+  if (existing) return existing;
+  const initial = createInitialWorkforceState();
+  await db.workforce_state.put(initial);
+  return initial;
+}
+
 export async function persistSessionDraft(sessionId: string, draft: string): Promise<void> {
   await db.sessions.update(sessionId, {
     draft,
@@ -466,6 +499,8 @@ export interface FullBackupPayload {
     triggers: TriggerItem[];
     audit_logs: AuditLog[];
     settings: AppSettings[];
+    learning_sessions?: LearningSessionRecord[];
+    workforce_state?: WorkforceWorkspaceRecord[];
   };
 }
 
@@ -485,6 +520,8 @@ export async function exportAllData(options?: { includeSecrets?: boolean }): Pro
     triggers,
     audit_logs,
     settings,
+    learning_sessions,
+    workforce_state,
   ] = await Promise.all([
     db.pages.toArray(),
     db.sessions.toArray(),
@@ -499,10 +536,12 @@ export async function exportAllData(options?: { includeSecrets?: boolean }): Pro
     db.triggers.toArray(),
     db.audit_logs.toArray(),
     db.settings.toArray(),
+    db.learning_sessions.toArray(),
+    db.workforce_state.toArray(),
   ]);
 
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     exportedAt: new Date().toISOString(),
     credentialsRedacted: !includeSecrets,
     tables: {
@@ -519,6 +558,8 @@ export async function exportAllData(options?: { includeSecrets?: boolean }): Pro
       triggers,
       audit_logs,
       settings: sanitizeBackupSettings(settings, includeSecrets),
+      learning_sessions,
+      workforce_state,
     },
   };
 }
@@ -546,6 +587,8 @@ export async function importAllData(payload: FullBackupPayload): Promise<void> {
       db.triggers,
       db.audit_logs,
       db.settings,
+      db.learning_sessions,
+      db.workforce_state,
     ],
     async () => {
       await Promise.all([
@@ -562,6 +605,8 @@ export async function importAllData(payload: FullBackupPayload): Promise<void> {
         db.triggers.clear(),
         db.audit_logs.clear(),
         db.settings.clear(),
+        db.learning_sessions.clear(),
+        db.workforce_state.clear(),
       ]);
 
       if (Array.isArray(t.pages)) await db.pages.bulkPut(t.pages);
@@ -576,6 +621,8 @@ export async function importAllData(payload: FullBackupPayload): Promise<void> {
       if (Array.isArray(t.pipeline_runs)) await db.pipeline_runs.bulkPut(t.pipeline_runs);
       if (Array.isArray(t.triggers)) await db.triggers.bulkPut(t.triggers);
       if (Array.isArray(t.audit_logs)) await db.audit_logs.bulkPut(t.audit_logs);
+      if (Array.isArray(t.learning_sessions)) await db.learning_sessions.bulkPut(t.learning_sessions);
+      if (Array.isArray(t.workforce_state)) await db.workforce_state.bulkPut(t.workforce_state);
       if (Array.isArray(t.settings) && t.settings.length > 0) {
         const mergedSettings = t.settings.map((s) =>
           s.id === 'primary' ? mergeImportedSettings(s, existingLocalSettings) : s,
