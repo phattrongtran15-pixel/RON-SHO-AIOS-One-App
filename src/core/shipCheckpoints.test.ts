@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildShipCheckpointMatrix,
+  detectActionablePlanOrChecklist,
   detectExternalEditConflict,
   isTransientAutomationError,
   mergeStreamModelParts,
@@ -242,5 +243,46 @@ test('buildShipCheckpointMatrix produces all 30 checkpoints (18 Frontend + 12 Ba
   assert.equal(summary.byPillar.sidebar.total, 6);
   assert.equal(summary.byPillar.backend.total, 12);
   assert.equal(summary.passed, 30);
+  assert.equal(summary.verifiedCount, 13);
+  assert.equal(summary.awaitingConfigCount, 0);
   assert.equal(summary.shipReady, true);
 });
+
+test('GP-07 honesty: unconfigured Gemini key and signed-out Firestore never report shipReady', () => {
+  const matrix = buildShipCheckpointMatrix({
+    settings: { ...DEFAULT_SETTINGS, geminiApiKey: '' },
+    serverGeminiConfigured: false,
+    authSignedIn: false,
+    authDisplayName: null,
+    backendHealth: null,
+    liveProbeResults: undefined,
+  });
+
+  const summary = summarizeShipCheckpoints(matrix);
+  assert.equal(summary.total, 30);
+  assert.equal(summary.shipReady, false);
+  assert.ok(summary.awaitingConfigCount >= 2);
+  assert.equal(summary.verifiedCount, 0);
+  assert.equal(matrix.find((c) => c.id === 'FE-CHAT-02')?.verificationTier, 'awaiting_config');
+  assert.equal(matrix.find((c) => c.id === 'FE-SIDE-06')?.verificationTier, 'awaiting_config');
+});
+
+test('detectActionablePlanOrChecklist detects multi-step plans/checklists and ignores short chat', () => {
+  assert.equal(
+    detectActionablePlanOrChecklist('Chào bạn, tôi có thể giúp gì hôm nay?'),
+    false,
+  );
+  assert.equal(
+    detectActionablePlanOrChecklist(
+      'Kế hoạch triển khai:\n- [ ] Kiểm tra API bảo mật\n- [ ] Cập nhật giao diện Mobile',
+    ),
+    true,
+  );
+  assert.equal(
+    detectActionablePlanOrChecklist(
+      '1. Khởi tạo dự án\n2. Cấu hình Firestore\n3. Chạy kiểm thử UAT',
+    ),
+    true,
+  );
+});
+

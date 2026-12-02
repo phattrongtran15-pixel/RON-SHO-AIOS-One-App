@@ -110,28 +110,38 @@ export const ShipCheckpointsPanel: React.FC<ShipCheckpointsPanelProps> = ({
       {/* Top Action Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-5">
         <div className="flex items-start gap-3">
-          <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
+          <div
+            className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border ${
+              summary.shipReady
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-400'
+            }`}
+          >
             <ShieldCheck className="h-5 w-5" strokeWidth={1.75} />
           </div>
           <div>
             <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">
-                Bảng Kiểm Tra Ship Readiness — 30/30 Điểm Chốt
+                Bảng Kiểm Tra Ship Readiness — 30 Điểm Chốt
               </h2>
               <span
+                data-testid="ship-honest-summary"
                 className={`font-mono text-xs font-semibold tabular-nums ${
-                  summary.passed === summary.total
+                  summary.shipReady
                     ? 'text-emerald-400'
                     : summary.failed > 0
                       ? 'text-red-400'
                       : 'text-amber-400'
                 }`}
               >
-                {summary.passed}/{summary.total} ĐẠT
+                {summary.verifiedCount} ĐÃ XÁC MINH · {summary.localPassCount} PASS (Cục bộ)
+                {summary.awaitingConfigCount > 0
+                  ? ` · ${summary.awaitingConfigCount} Chờ Key / OAuth`
+                  : ''}
               </span>
             </div>
             <p className="mt-1 text-xs text-[var(--text-secondary)]">
-              Đối soát trực tiếp toàn bộ 18 lỗi giao diện (Chat · Soạn thảo · Sidebar/Team) và 12 lỗi chặn Automation ở máy chủ.
+              Đối soát trung thực (GP-07) toàn bộ 18 chốt giao diện và 12 chốt Backend Automation — chỉ gắn nhãn ĐÃ XÁC MINH khi live probe thành công.
               {lastTestedAt ? ` Kiểm tra gần nhất lúc ${lastTestedAt}.` : ''}
             </p>
           </div>
@@ -139,9 +149,10 @@ export const ShipCheckpointsPanel: React.FC<ShipCheckpointsPanelProps> = ({
 
         <button
           type="button"
+          data-testid="run-live-selftest-btn"
           disabled={runningSelfTest}
           onClick={() => void runLiveSelfTest(false)}
-          className="inline-flex items-center gap-2 rounded-lg bg-[var(--btn-primary-bg)] px-4 py-2 text-xs font-semibold text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+          className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[var(--btn-primary-bg)] px-4 py-2 text-xs font-semibold text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 disabled:opacity-50 whitespace-nowrap md:min-h-0"
         >
           {runningSelfTest ? (
             <RefreshCw className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
@@ -165,7 +176,7 @@ export const ShipCheckpointsPanel: React.FC<ShipCheckpointsPanelProps> = ({
               onClick={() => setPillarFilter(active ? 'all' : pillar)}
               className={`rounded-xl border p-4 text-left transition-colors ${
                 active
-                  ? 'border-[var(--accent-primary)] bg-[var(--bg-active)]'
+                  ? 'border-[var(--border-strong)] bg-[var(--bg-active)]'
                   : 'border-[var(--border-hairline)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)]'
               }`}
             >
@@ -179,7 +190,7 @@ export const ShipCheckpointsPanel: React.FC<ShipCheckpointsPanelProps> = ({
                     allGood ? 'text-emerald-400' : 'text-amber-400'
                   }`}
                 >
-                  {allGood ? 'PASS' : 'CHECK'}
+                  {allGood ? 'ĐẠT' : 'CHỜ CẤU HÌNH'}
                 </span>
               </div>
             </button>
@@ -187,9 +198,9 @@ export const ShipCheckpointsPanel: React.FC<ShipCheckpointsPanelProps> = ({
         })}
       </div>
 
-      {/* Filter Bar */}
+      {/* Neutral Segmented Filter Bar (keeps single primary CTA hygiene) */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1">
           {(
             [
               { id: 'all', label: `Tất cả (${summary.total})` },
@@ -203,9 +214,9 @@ export const ShipCheckpointsPanel: React.FC<ShipCheckpointsPanelProps> = ({
               key={tab.id}
               type="button"
               onClick={() => setPillarFilter(tab.id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap md:min-h-0 ${
                 pillarFilter === tab.id
-                  ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
               }`}
             >
@@ -222,71 +233,87 @@ export const ShipCheckpointsPanel: React.FC<ShipCheckpointsPanelProps> = ({
       {/* Structured Checkpoints Table */}
       <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]">
         <div className="divide-y divide-[var(--border-hairline)]">
-          {filteredItems.map((cp) => (
-            <div
-              key={cp.id}
-              className="grid grid-cols-1 gap-3 px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)] md:grid-cols-12 md:items-start"
-            >
-              {/* ID & Status */}
-              <div className="flex items-center gap-2.5 md:col-span-3">
-                {cp.status === 'pass' ? (
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" strokeWidth={2} />
-                ) : cp.status === 'fail' ? (
-                  <XCircle className="h-4 w-4 shrink-0 text-red-400" strokeWidth={2} />
-                ) : (
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" strokeWidth={2} />
-                )}
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
-                      {cp.id}
-                    </span>
-                    <span
-                      className={`font-mono text-[10px] font-semibold ${
-                        cp.priority === 'P0' ? 'text-amber-400' : 'text-[var(--text-muted)]'
-                      }`}
-                    >
-                      {cp.priority}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-[var(--text-muted)]">
-                    {PILLAR_LABELS[cp.pillar]}
-                  </div>
-                </div>
-              </div>
+          {filteredItems.map((cp) => {
+            const tier =
+              cp.verificationTier ??
+              (cp.status === 'pass' ? 'local_pass' : 'awaiting_config');
+            const statusLabel =
+              cp.status === 'fail'
+                ? 'FAIL'
+                : tier === 'verified'
+                  ? 'ĐÃ XÁC MINH'
+                  : tier === 'local_pass'
+                    ? 'PASS (Cục bộ)'
+                    : 'Chờ Key / OAuth';
+            const statusColor =
+              cp.status === 'fail'
+                ? 'text-red-400'
+                : tier === 'verified'
+                  ? 'text-emerald-400'
+                  : tier === 'local_pass'
+                    ? 'text-[var(--text-secondary)]'
+                    : 'text-amber-400';
 
-              {/* Title + Before/After */}
-              <div className="space-y-1 md:col-span-6">
-                <div className="text-xs font-semibold text-[var(--text-primary)]">
-                  {cp.title}
+            return (
+              <div
+                key={cp.id}
+                className="grid grid-cols-1 gap-3 px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)] md:grid-cols-12 md:items-start"
+              >
+                {/* ID & Status */}
+                <div className="flex items-center gap-2.5 md:col-span-3">
+                  {cp.status === 'fail' ? (
+                    <XCircle className="h-4 w-4 shrink-0 text-red-400" strokeWidth={2} />
+                  ) : tier === 'verified' ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" strokeWidth={2} />
+                  ) : tier === 'local_pass' ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--text-muted)]" strokeWidth={2} />
+                  ) : (
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" strokeWidth={2} />
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
+                        {cp.id}
+                      </span>
+                      <span
+                        className={`font-mono text-[10px] font-semibold ${
+                          cp.priority === 'P0' ? 'text-amber-400' : 'text-[var(--text-muted)]'
+                        }`}
+                      >
+                        {cp.priority}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {PILLAR_LABELS[cp.pillar]}
+                    </div>
+                  </div>
                 </div>
-                <div className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-                  Trước: {cp.beforeDefect}
-                </div>
-                <div className="text-xs leading-relaxed text-[var(--text-secondary)]">
-                  Đã sửa: {cp.fixSummary}
-                </div>
-              </div>
 
-              {/* Live Evidence */}
-              <div className="flex flex-col justify-between gap-1 md:col-span-3 md:items-end md:text-right">
-                <span
-                  className={`font-mono text-[11px] font-semibold ${
-                    cp.status === 'pass'
-                      ? 'text-emerald-400'
-                      : cp.status === 'fail'
-                        ? 'text-red-400'
-                        : 'text-amber-400'
-                  }`}
-                >
-                  {cp.status === 'pass' ? 'PASS · ĐÃ XÁC MINH' : cp.status === 'fail' ? 'FAIL' : 'CẦN KIỂM TRA'}
-                </span>
-                <span className="text-[11px] leading-snug text-[var(--text-muted)]">
-                  {cp.evidence}
-                </span>
+                {/* Title + Before/After */}
+                <div className="space-y-1 md:col-span-6">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                    {cp.title}
+                  </div>
+                  <div className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                    Trước: {cp.beforeDefect}
+                  </div>
+                  <div className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                    Đã sửa: {cp.fixSummary}
+                  </div>
+                </div>
+
+                {/* Live Evidence */}
+                <div className="flex flex-col justify-between gap-1 md:col-span-3 md:items-end md:text-right">
+                  <span className={`font-mono text-[11px] font-semibold ${statusColor}`}>
+                    {statusLabel}
+                  </span>
+                  <span className="text-[11px] leading-snug text-[var(--text-muted)]">
+                    {cp.evidence}
+                  </span>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </div>

@@ -33,7 +33,7 @@ export const SitesDomain: React.FC<SitesDomainProps> = ({ onReturnToWorkspace })
               Sites & Dự án mở rộng
             </h1>
             <p className="mt-1 text-sm text-[var(--text-secondary)]">
-              Không gian mô-đun dành sẵn để gắn các trang web và ứng dụng vệ tinh của anh Ron.
+              Không gian mô-đun dành sẵn để gắn các trang web và ứng dụng vệ tinh của người dùng.
             </p>
           </div>
           <button

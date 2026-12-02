@@ -5,9 +5,12 @@ import {
   REDACTED_CREDENTIAL_MARKER,
   assertBridgeOriginLock,
   buildSandboxedArtifactHtml,
+  canAccessAutomationJob,
   isPrivateOrLoopbackHost,
+  maskHookSecret,
   mergeImportedSettings,
   resolveSafeBridgeUrl,
+  sanitizeAutomationJobForList,
   sanitizeBackupSettings,
   validateProxyDestination,
 } from './securityPolicy';
@@ -156,3 +159,32 @@ test('buildSandboxedArtifactHtml injects strict CSP for fragments and full HTML 
   assert.ok(fullDoc.includes(ARTIFACT_PREVIEW_CSP));
   assert.ok(fullDoc.includes('<title>Demo</title>'));
 });
+
+test('canAccessAutomationJob strictly isolates jobs by ownerKey (prevents cross-user IDOR)', () => {
+  assert.equal(canAccessAutomationJob('uid:alice', 'uid:alice'), true);
+  assert.equal(canAccessAutomationJob('uid:alice', 'uid:bob'), false);
+  assert.equal(canAccessAutomationJob('uid:alice', 'anon:127.0.0.1'), false);
+  assert.equal(canAccessAutomationJob('anon:127.0.0.1', 'anon:127.0.0.1'), true);
+  assert.equal(canAccessAutomationJob('', 'uid:alice'), false);
+  assert.equal(canAccessAutomationJob('uid:alice', ''), false);
+  assert.equal(canAccessAutomationJob(undefined, 'uid:alice'), false);
+});
+
+test('maskHookSecret and sanitizeAutomationJobForList never expose plaintext webhook secrets', () => {
+  const secret = 'ronhook_abcdef1234567890abcdef';
+  const masked = maskHookSecret(secret);
+  assert.ok(masked.startsWith('ronhook_****'));
+  assert.ok(masked.endsWith('cdef'));
+  assert.equal(masked.includes('abcdef1234567890'), false);
+
+  const sanitized = sanitizeAutomationJobForList({
+    id: 'job_1',
+    name: 'Daily Sync',
+    hookSecret: secret,
+    ownerKey: 'uid:alice',
+  });
+  assert.equal(sanitized.hookSecret, masked);
+  assert.equal(sanitized.hookSecret.includes('abcdef1234567890'), false);
+  assert.equal(sanitized.name, 'Daily Sync');
+});
+

@@ -1,18 +1,25 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
+  ArrowLeft,
   CheckCircle2,
   Cpu,
   FileSpreadsheet,
   FolderLock,
   Globe,
+  Loader2,
   Server,
   ShieldCheck,
   Terminal,
 } from 'lucide-react';
 import { isRunningOnStaticHost } from '../../core/aiGateway';
 import type { AppSettings } from '../../core/types';
-import { ProductCatalogUatPanel } from '../../components/ProductCatalogUatPanel';
 import { ShipCheckpointsPanel } from '../../components/ShipCheckpointsPanel';
+
+const ProductCatalogUatPanel = lazy(() =>
+  import('../../components/ProductCatalogUatPanel').then((m) => ({
+    default: m.ProductCatalogUatPanel,
+  })),
+);
 
 export type SystemControlTab = 'checkpoints' | 'uat' | 'runtime';
 
@@ -65,26 +72,36 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
     : 'Chưa cấu hình';
 
   return (
-    <div className="flex h-full flex-col overflow-y-auto px-6 py-8 sm:px-10">
-      <div className="mx-auto w-full max-w-5xl space-y-6">
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border-hairline)] pb-6">
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)]">
-              System Control & Kiểm tra Ship
+    <div className="flex h-full flex-col overflow-hidden">
+      {/* Sticky Header: neutral segmented tabs + ghost back button (leaves 1 primary blue CTA inside panel) */}
+      <div
+        data-testid="system-control-sticky-header"
+        className="shrink-0 sticky top-0 z-20 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 px-4 py-3.5 backdrop-blur-sm sm:px-8"
+      >
+        <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-lg font-semibold tracking-tight text-[var(--text-primary)]">
+              System Control &amp; Kiểm tra Ship
             </h1>
-            <p className="mt-1 text-sm text-[var(--text-secondary)]">
-              Theo dõi 30 điểm chốt chất lượng, danh mục 38 tính năng, 30 bài test vận hành UAT và trạng thái kết nối thực tế.
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              30 điểm chốt chất lượng, danh mục 38 tính năng, 30 bài test UAT và trạng thái kết nối thực tế.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1">
+            <div
+              role="tablist"
+              aria-label="Phân mục System Control"
+              className="inline-flex items-center gap-0.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1"
+            >
               <button
                 type="button"
+                role="tab"
+                aria-selected={activeTab === 'checkpoints'}
                 onClick={() => setActiveTab('checkpoints')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap md:min-h-0 ${
                   activeTab === 'checkpoints'
-                    ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
                 <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -92,12 +109,14 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={activeTab === 'uat'}
                 data-testid="tab-uat"
                 onClick={() => setActiveTab('uat')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap md:min-h-0 ${
                   activeTab === 'uat'
-                    ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -105,34 +124,42 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={activeTab === 'runtime'}
                 onClick={() => setActiveTab('runtime')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap md:min-h-0 ${
                   activeTab === 'runtime'
-                    ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
                 <Server className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>Runtime & Kết nối</span>
+                <span>Runtime &amp; Kết nối</span>
               </button>
             </div>
+
             <button
               type="button"
               onClick={onOpenSettings}
-              className="rounded-lg border border-[var(--border-strong)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] whitespace-nowrap"
+              className="min-h-[40px] rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap md:min-h-0"
             >
               Cấu hình kết nối
             </button>
             <button
               type="button"
               onClick={onReturnToWorkspace}
-              className="rounded-lg bg-[var(--btn-primary-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 whitespace-nowrap"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap md:min-h-0"
             >
-              Quay lại Workspace
+              <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>Quay lại Workspace</span>
             </button>
           </div>
         </div>
+      </div>
 
+      {/* Independent Scrollable Body */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 pb-20 sm:px-8 md:pb-8">
+        <div className="mx-auto w-full max-w-5xl space-y-6">
         {activeTab === 'checkpoints' ? (
           <ShipCheckpointsPanel
             settings={settings}
@@ -142,13 +169,22 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
             onNotify={onNotify}
           />
         ) : activeTab === 'uat' ? (
-          <ProductCatalogUatPanel
-            settings={settings}
-            serverGeminiConfigured={serverGeminiConfigured}
-            authSignedIn={authSignedIn}
-            authDisplayName={authDisplayName}
-            onNotify={onNotify}
-          />
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center gap-2 py-16 text-xs text-[var(--text-muted)]">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>Đang tải Danh mục &amp; Test UAT…</span>
+              </div>
+            }
+          >
+            <ProductCatalogUatPanel
+              settings={settings}
+              serverGeminiConfigured={serverGeminiConfigured}
+              authSignedIn={authSignedIn}
+              authDisplayName={authDisplayName}
+              onNotify={onNotify}
+            />
+          </Suspense>
         ) : (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-4">
@@ -236,6 +272,7 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
             </div>
           </div>
         )}
+        </div>
       </div>
     </div>
   );

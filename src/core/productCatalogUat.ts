@@ -511,7 +511,7 @@ export const RONSHO_FEATURE_CATALOG: ProductFeatureItem[] = [
       'Bấm Workspace → "Live Voice / Meetings" (hoặc nút + trong khung chat → Live Voice) → cấp quyền micro → trao đổi trực tiếp → bấm Kết thúc để lưu bản ghi vào Co-Pilot.',
     allowedRoles: 'Owner, Manager, Member',
     inputsOutputs: 'Đầu vào: Âm thanh micro / khung hình → Đầu ra: Giọng nói AI thời gian thực + transcript lưu vào chat.',
-    runtimeRequirement: 'Full-Stack WebSocket (/ws/gemini-live) + quyền Micro trình duyệt',
+    runtimeRequirement: 'Full-Stack WebSocket (/api/live) + quyền Micro trình duyệt',
     status: 'Sẵn sàng vận hành',
   },
   {
@@ -873,7 +873,7 @@ export const RONSHO_UAT_TEST_CASES: UatTestCaseItem[] = [
     scenario: 'Chạy Pipeline AI 3 bước (Đề xuất → Phản biện → Kế hoạch 7 ngày), kiểm tra Live Stream & Dừng (Abort)',
     preconditions: 'Đã cấu hình Gemini API Key (Server hoặc BYOK).',
     steps:
-      '1. Mở Workspace → "Tự động hóa" → tab "Pipeline".\n2. Chọn Pipeline mẫu 3 bước, nhập chủ đề thực tế của anh Ron vào ô Đầu vào.\n3. Bấm "Chạy Pipeline" và quan sát từng bước 01 → 02 → 03 truyền biến {{prev}}.\n4. Thử chạy lần 2 và bấm nút "Dừng" giữa chừng để kiểm tra Abort.',
+      '1. Mở Cài đặt & Quản trị → "Tự động hóa" → tab "Pipeline".\n2. Chọn Pipeline mẫu 3 bước, nhập chủ đề thực tế của người dùng vào ô Đầu vào.\n3. Bấm "Chạy Pipeline" và quan sát từng bước 01 → 02 → 03 truyền biến {{prev}}.\n4. Thử chạy lần 2 và bấm nút "Dừng" giữa chừng để kiểm tra Abort.',
     expectedResult:
       'Kết quả bước 1 tự động truyền sang bước 2 và bước 3, hiển thị stream trực tiếp và lưu vào lịch sử chạy; bấm Dừng hủy ngay lập tức không chạy ngầm tốn token.',
     troubleshooting: 'Nếu 1 bước gặp lỗi mạng tạm thời, bấm "Chạy tiếp từ bước lỗi" (Resume) mà không phải chạy lại từ đầu.',
@@ -1135,7 +1135,7 @@ export function buildRonShoCatalogAndUatWorkbook(input: BuildUatWorkbookInput = 
   const wb = XLSX.utils.book_new();
   const records = input.uatRecords ?? {};
   const exportedAt = input.exportedAtIso ?? new Date().toLocaleString('vi-VN');
-  const exportedBy = input.exportedBy?.trim() || input.authDisplayName?.trim() || 'Anh Ron (Product Owner)';
+  const exportedBy = input.exportedBy?.trim() || input.authDisplayName?.trim() || 'Product Owner';
 
   const checkpoints: ShipCheckpointItem[] =
     input.checkpoints ??
@@ -1336,7 +1336,7 @@ export function buildRonShoCatalogAndUatWorkbook(input: BuildUatWorkbookInput = 
     'Kết quả mong đợi (Tiêu chí ĐẠT)',
     'Cách xử lý nhanh nếu lỗi',
     'Kết quả thực tế (Đạt / Chưa đạt / Chưa test)',
-    'Ghi chú thực tế của anh Ron',
+    'Ghi chú thực tế của người kiểm thử',
     'Ngày test',
   ];
   const uatRows = RONSHO_UAT_TEST_CASES.map((tc) => {

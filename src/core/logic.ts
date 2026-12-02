@@ -682,8 +682,7 @@ export function searchCommandPalette(params: {
 
   const domains: Array<{ id: DomainId; label: string; desc: string }> = [
     { id: 'workspace', label: 'Workspace', desc: 'Tài liệu trung tâm & AI Co-Pilot' },
-    { id: 'system', label: 'System', desc: 'Khu vực mô-đun điều khiển hệ thống' },
-    { id: 'sites', label: 'Sites', desc: 'Khu vực quản lý dự án web & mở rộng' },
+    { id: 'system', label: 'System Control', desc: '30 Checkpoints Ship, Danh mục UAT & Runtime hệ thống' },
   ];
 
   const settingsCategories = [

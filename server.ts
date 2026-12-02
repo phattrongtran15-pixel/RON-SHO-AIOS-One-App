@@ -17,19 +17,11 @@ import {
 } from '@google/genai';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import { adminAuth } from './src/lib/firebase-admin.ts';
-import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
-import {
-  deleteMediaAssetForUser,
-  deletePageForUser,
-  getWorkspaceForUser,
-  saveMediaAssetForUser,
-  upsertPageForUser,
-  upsertProjectForUser,
-  upsertSessionForUser,
-} from './src/db/workspace.ts';
 import {
   assertBridgeOriginLock,
+  canAccessAutomationJob,
   isPrivateOrLoopbackHost,
+  sanitizeAutomationJobForList,
   validateProxyDestination,
   validateProxyRedirectHop,
   type ProxyTargetKind,
@@ -42,8 +34,21 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+function parseCliFlag(flag: string): string | undefined {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === flag && args[i + 1]) return args[i + 1];
+    if (args[i].startsWith(`${flag}=`)) return args[i].slice(flag.length + 1);
+  }
+  return undefined;
+}
+
 const isProd = process.env.NODE_ENV === 'production';
+const cliPort = Number(parseCliFlag('--port'));
+const PORT =
+  (Number.isFinite(cliPort) && cliPort > 0 ? cliPort : 0) ||
+  (!isProd ? Number(process.env.DEFAULT_APP_PORT) || 3000 : Number(process.env.PORT) || 3000);
+const HOST = parseCliFlag('--host') || '0.0.0.0';
 
 const ALLOWED_CHAT_MODELS = new Set([
   'gemini-4-hydrogen',
@@ -779,15 +784,17 @@ async function startServer() {
   // 1c. Server-side Scheduled Jobs & Inbound Webhook Receiver (/api/hooks/:hookId)
   app.get('/api/automation/jobs', automationApiGuard, (req: GuardedRequest, res) => {
     const callerKey = req.callerKey || 'ip:local';
-    const jobs = Array.from(serverAutomationJobs.values())
-      .filter((j) => j.ownerKey === callerKey || !req.callerUid)
+    const ownedJobs = Array.from(serverAutomationJobs.values())
+      .filter((j) => canAccessAutomationJob(j.ownerKey, callerKey))
       .sort((a, b) => b.updatedAt - a.updatedAt);
-    const jobIds = new Set(jobs.map((j) => j.id));
+    const jobIds = new Set(ownedJobs.map((j) => j.id));
+    const jobs = ownedJobs.map((j) => sanitizeAutomationJobForList(j));
     const runs = serverAutomationRuns.filter((r) => jobIds.has(r.jobId)).slice(0, 30);
     res.json({ ok: true, jobs, runs });
   });
 
   app.post('/api/automation/jobs', automationApiGuard, (req: GuardedRequest, res) => {
+    const callerKey = req.callerKey || 'ip:local';
     const body = req.body ?? {};
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 140) : '';
     if (!name) {
@@ -809,11 +816,16 @@ async function startServer() {
 
     const existingId = typeof body.id === 'string' && /^[a-zA-Z0-9_-]{4,80}$/.test(body.id) ? body.id : null;
     const existing = existingId ? serverAutomationJobs.get(existingId) : undefined;
+    if (existing && !canAccessAutomationJob(existing.ownerKey, callerKey)) {
+      res.status(403).json({ ok: false, error: 'Không có quyền thao tác tác vụ này.' });
+      return;
+    }
+
     const now = Date.now();
     const id = existing ? existing.id : `sjob_${now}_${crypto.randomBytes(3).toString('hex')}`;
     const job: ServerAutomationJob = {
       id,
-      ownerKey: existing?.ownerKey || req.callerKey || 'ip:local',
+      ownerKey: existing?.ownerKey || callerKey,
       name,
       kind,
       enabled: body.enabled !== false,
@@ -831,13 +843,25 @@ async function startServer() {
     };
     serverAutomationJobs.set(id, job);
     persistServerAutomationStore();
-    res.json({ ok: true, job, hookPath: `/api/hooks/${id}` });
+    // Return full hookSecret ONLY once upon creation; mask it on subsequent updates.
+    res.json({
+      ok: true,
+      job: existing ? sanitizeAutomationJobForList(job) : job,
+      secretVisibleOnce: !existing,
+      hookPath: `/api/hooks/${id}`,
+    });
   });
 
   app.delete('/api/automation/jobs/:id', automationApiGuard, (req: GuardedRequest, res) => {
+    const callerKey = req.callerKey || 'ip:local';
     const id = String(req.params.id || '').trim();
-    if (!serverAutomationJobs.has(id)) {
+    const job = serverAutomationJobs.get(id);
+    if (!job) {
       res.status(404).json({ ok: false, error: 'Không tìm thấy tác vụ cần xóa.' });
+      return;
+    }
+    if (!canAccessAutomationJob(job.ownerKey, callerKey)) {
+      res.status(403).json({ ok: false, error: 'Không có quyền thao tác tác vụ này.' });
       return;
     }
     serverAutomationJobs.delete(id);
@@ -846,14 +870,19 @@ async function startServer() {
   });
 
   app.post('/api/automation/jobs/:id/run', automationApiGuard, async (req: GuardedRequest, res) => {
+    const callerKey = req.callerKey || 'ip:local';
     const id = String(req.params.id || '').trim();
     const job = serverAutomationJobs.get(id);
     if (!job) {
       res.status(404).json({ ok: false, error: 'Không tìm thấy tác vụ cần chạy.' });
       return;
     }
+    if (!canAccessAutomationJob(job.ownerKey, callerKey)) {
+      res.status(403).json({ ok: false, error: 'Không có quyền thao tác tác vụ này.' });
+      return;
+    }
     const run = await executeServerAutomationJob(job, 'manual', req.body?.payload);
-    res.json({ ok: run.status === 'ok', run, job });
+    res.json({ ok: run.status === 'ok', run, job: sanitizeAutomationJobForList(job) });
   });
 
   // Public Inbound Webhook endpoint authenticated via X-RON-HOOK-SECRET (works even when browser is closed)
@@ -1364,148 +1393,8 @@ async function startServer() {
     }
   });
 
-  // 7. Authenticated Cloud SQL PostgreSQL Workspace Sync APIs
-  app.get('/api/workspace', requireAuth, async (req: AuthRequest, res) => {
-    try {
-      const snapshot = await getWorkspaceForUser(req.user!.uid);
-      res.json(snapshot);
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Không thể tải dữ liệu đồng bộ.';
-      res.status(500).json({ error: message });
-    }
-  });
+  // Workspace cloud sync runs exclusively via Firestore (src/core/cloudSync.ts) to prevent split-brain storage.
 
-  app.put('/api/workspace/projects', requireAuth, async (req: AuthRequest, res) => {
-    const body = req.body ?? {};
-    if (typeof body.id !== 'string' || typeof body.name !== 'string') {
-      res.status(400).json({ error: 'Dữ liệu dự án không hợp lệ.' });
-      return;
-    }
-    try {
-      await upsertProjectForUser(req.user!.uid, {
-        id: body.id.slice(0, 120),
-        name: body.name.slice(0, 200),
-        description: typeof body.description === 'string' ? body.description.slice(0, 1000) : '',
-        createdAt: Number(body.createdAt) || Date.now(),
-        updatedAt: Number(body.updatedAt) || Date.now(),
-      });
-      res.json({ ok: true });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Không thể lưu dự án.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.put('/api/workspace/pages', requireAuth, async (req: AuthRequest, res) => {
-    const body = req.body ?? {};
-    if (typeof body.id !== 'string') {
-      res.status(400).json({ error: 'Dữ liệu trang tài liệu không hợp lệ.' });
-      return;
-    }
-    try {
-      await upsertPageForUser(req.user!.uid, {
-        id: body.id.slice(0, 120),
-        projectId: typeof body.projectId === 'string' ? body.projectId.slice(0, 120) : null,
-        title: typeof body.title === 'string' ? body.title.slice(0, 300) : '',
-        content: typeof body.content === 'string' ? body.content : '',
-        pinned: Boolean(body.pinned),
-        versions: Array.isArray(body.versions) ? body.versions.slice(-20) : [],
-        createdAt: Number(body.createdAt) || Date.now(),
-        updatedAt: Number(body.updatedAt) || Date.now(),
-      });
-      res.json({ ok: true });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Không thể lưu trang tài liệu.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.delete('/api/workspace/pages/:id', requireAuth, async (req: AuthRequest, res) => {
-    const pageId = String(req.params.id || '').trim();
-    if (!pageId) {
-      res.status(400).json({ error: 'Thiếu mã trang cần xóa.' });
-      return;
-    }
-    try {
-      await deletePageForUser(req.user!.uid, pageId);
-      res.json({ ok: true });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Không thể xóa trang tài liệu.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.put('/api/workspace/sessions', requireAuth, async (req: AuthRequest, res) => {
-    const body = req.body ?? {};
-    if (typeof body.id !== 'string') {
-      res.status(400).json({ error: 'Dữ liệu hội thoại không hợp lệ.' });
-      return;
-    }
-    try {
-      await upsertSessionForUser(req.user!.uid, {
-        id: body.id.slice(0, 120),
-        projectId: typeof body.projectId === 'string' ? body.projectId.slice(0, 120) : null,
-        title: typeof body.title === 'string' ? body.title.slice(0, 300) : 'Hội thoại Co-Pilot mới',
-        pinned: Boolean(body.pinned),
-        messages: Array.isArray(body.messages) ? body.messages : [],
-        draft: typeof body.draft === 'string' ? body.draft : '',
-        model: typeof body.model === 'string' ? body.model : 'gemini-4-hydrogen',
-        roleId: typeof body.roleId === 'string' ? body.roleId : null,
-        webSearchEnabled: Boolean(body.webSearchEnabled),
-        strictSourcesOnly: Boolean(body.strictSourcesOnly),
-        activeContextIds: Array.isArray(body.activeContextIds) ? body.activeContextIds : [],
-        createdAt: Number(body.createdAt) || Date.now(),
-        updatedAt: Number(body.updatedAt) || Date.now(),
-      });
-      res.json({ ok: true });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Không thể lưu phiên hội thoại.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.post('/api/workspace/media', requireAuth, async (req: AuthRequest, res) => {
-    const body = req.body ?? {};
-    if (
-      typeof body.id !== 'string' ||
-      !['image', 'video', 'transcript'].includes(String(body.kind)) ||
-      typeof body.contentUrl !== 'string'
-    ) {
-      res.status(400).json({ error: 'Dữ liệu media không hợp lệ.' });
-      return;
-    }
-    try {
-      await saveMediaAssetForUser(req.user!.uid, {
-        id: body.id.slice(0, 120),
-        kind: body.kind,
-        prompt: typeof body.prompt === 'string' ? body.prompt.slice(0, 2000) : '',
-        model: typeof body.model === 'string' ? body.model.slice(0, 120) : '',
-        aspectRatio: typeof body.aspectRatio === 'string' ? body.aspectRatio.slice(0, 20) : null,
-        mimeType: typeof body.mimeType === 'string' ? body.mimeType.slice(0, 100) : null,
-        contentUrl: body.contentUrl,
-        createdAt: Number(body.createdAt) || Date.now(),
-      });
-      res.json({ ok: true });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Không thể lưu nội dung media.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.delete('/api/workspace/media/:id', requireAuth, async (req: AuthRequest, res) => {
-    const assetId = String(req.params.id || '').trim();
-    if (!assetId) {
-      res.status(400).json({ error: 'Thiếu mã nội dung cần xóa.' });
-      return;
-    }
-    try {
-      await deleteMediaAssetForUser(req.user!.uid, assetId);
-      res.json({ ok: true });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Không thể xóa nội dung media.';
-      res.status(500).json({ error: message });
-    }
-  });
 
   // 8. Hardened HTTP proxy with egress validation, DNS IP check, safe redirect loop (3 hops), 45s timeout & 250KB cap
   app.post('/api/proxy/http', strictProxyGuard, async (req, res) => {
@@ -1893,6 +1782,7 @@ export class ErrorOverlay extends HTMLElement {}
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
+        allowedHosts: true,
         hmr: false,
         ws: false,
         watch: process.env.DISABLE_HMR === 'true' ? null : {},
@@ -2103,8 +1993,8 @@ export class ErrorOverlay extends HTMLElement {}
     });
   });
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`RON-SHO AIOS server listening on http://0.0.0.0:${PORT}`);
+  server.listen(PORT, HOST, () => {
+    console.log(`RON-SHO AIOS server listening on http://${HOST}:${PORT}`);
   });
 }
 

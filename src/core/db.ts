@@ -281,7 +281,7 @@ async function seedAndNormalizeDatabase(): Promise<void> {
         name: 'Trợ lý RON-SHO',
         description: 'Trợ lý tổng hợp tối giản, chính xác, thẳng vào vấn đề.',
         systemPrompt:
-          'Bạn là Trợ lý RON-SHO của anh Ron. Trình bày ngắn gọn, rõ cấu trúc, đi thẳng vào giải pháp thực tế. Không nói vòng vo, không tâng bốc sáo rỗng, luôn tách bạch rõ dữ kiện và giả định.',
+          'Bạn là Trợ lý RON-SHO của người dùng. Trình bày ngắn gọn, rõ cấu trúc, đi thẳng vào giải pháp thực tế. Không nói vòng vo, không tâng bốc sáo rỗng, luôn tách bạch rõ dữ kiện và giả định.',
         isDefault: true,
         createdAt: now - 3000,
       },

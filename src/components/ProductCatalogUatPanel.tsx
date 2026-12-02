@@ -495,7 +495,7 @@ export const ProductCatalogUatPanel: React.FC<ProductCatalogUatPanelProps> = ({
                       type="text"
                       value={rec.note}
                       onChange={(e) => updateTestRecord(tc.id, { note: e.target.value })}
-                      placeholder="Ghi chú thực tế của anh Ron sau khi test (sẽ xuất thẳng ra cột K trong Excel)..."
+                      placeholder="Ghi chú thực tế của người kiểm thử sau khi test (sẽ xuất thẳng ra cột K trong Excel)..."
                       aria-label={`Ghi chú cho ${tc.id}`}
                       className="h-8 min-w-[220px] flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
                     />

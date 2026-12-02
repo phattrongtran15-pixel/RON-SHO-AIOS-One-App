@@ -2,15 +2,22 @@ import React, { useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Activity,
+  CheckCircle2,
+  Cpu,
   Download,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   LogIn,
   LogOut,
   RefreshCw,
+  ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Trash2,
   Upload,
+  Users,
+  Workflow,
 } from 'lucide-react';
 import {
   GEMINI_MODELS,
@@ -19,17 +26,22 @@ import {
 } from '../../core/aiGateway';
 import { db, exportAllData, importAllData, type FullBackupPayload } from '../../core/db';
 import { formatViDateTime } from '../../core/logic';
-import type { AppSettings, AuditLog, GeminiModelId, ProviderId } from '../../core/types';
+import type { AppSettings, AuditLog, GeminiModelId, ProviderId, WorkspaceRole } from '../../core/types';
 import { usePWAInstall } from '../../core/usePWAInstall';
 import { Modal } from '../../components/Modal';
 
+export type SettingsModalTab = 'providers' | 'admin' | 'backup' | 'audit';
+
 interface SettingsModalProps {
   open: boolean;
-  initialTab?: 'providers' | 'backup' | 'audit';
+  initialTab?: SettingsModalTab;
   onClose: () => void;
   settings: AppSettings;
   serverGeminiConfigured: boolean;
   authUser: User | null;
+  workspaceRole?: WorkspaceRole;
+  onChangeWorkspaceRole?: (role: WorkspaceRole) => void;
+  onOpenLayer3View?: (target: 'automation' | 'customize' | 'system-checkpoints' | 'system-uat' | 'system-runtime') => void;
   onSignInGoogle: () => Promise<void>;
   onSignOutGoogle: () => Promise<void>;
   auditLogs: AuditLog[];
@@ -44,13 +56,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   serverGeminiConfigured,
   authUser,
+  workspaceRole = 'owner',
+  onChangeWorkspaceRole,
+  onOpenLayer3View,
   onSignInGoogle,
   onSignOutGoogle,
   auditLogs,
   onBridgeStatusChange,
   onNotify,
 }) => {
-  const [tab, setTab] = useState<'providers' | 'backup' | 'audit'>(initialTab);
+  const [tab, setTab] = useState<SettingsModalTab>(initialTab);
   React.useEffect(() => {
     if (open) setTab(initialTab);
   }, [open, initialTab]);
@@ -132,27 +147,191 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       subtitle="Nhà cung cấp AI, kết nối cục bộ, sao lưu dữ liệu và nhật ký kiểm toán."
       maxWidthClass="max-w-2xl"
     >
-      {/* Tabs */}
-      <div className="mb-5 grid grid-cols-3 gap-1 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1">
-        {[
-          { id: 'providers', label: 'Nhà cung cấp AI' },
-          { id: 'backup', label: 'Sao lưu & PWA' },
-          { id: 'audit', label: `Nhật ký (${auditLogs.length})` },
-        ].map((t) => (
+      {/* Neutral Segmented Tabs */}
+      <div className="mb-5 grid grid-cols-2 gap-1 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-1 sm:grid-cols-4">
+        {(
+          [
+            { id: 'providers', label: 'AI & Kết nối' },
+            { id: 'admin', label: 'Quản trị & Vai trò' },
+            { id: 'backup', label: 'Sao lưu & PWA' },
+            { id: 'audit', label: `Nhật ký (${auditLogs.length})` },
+          ] as Array<{ id: SettingsModalTab; label: string }>
+        ).map((t) => (
           <button
             key={t.id}
             type="button"
-            onClick={() => setTab(t.id as typeof tab)}
-            className={`min-h-[40px] truncate rounded-[8px] px-1.5 py-1.5 text-[11px] font-medium transition-colors sm:min-h-0 sm:px-3 sm:text-xs ${
+            data-testid={`settings-tab-${t.id}`}
+            onClick={() => setTab(t.id)}
+            className={`min-h-[44px] truncate rounded-[8px] px-2 py-1.5 text-[11px] font-medium transition-colors sm:min-h-0 sm:px-3 sm:text-xs ${
               tab === t.id
-                ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             {t.label}
           </button>
         ))}
       </div>
+
+      {/* Tab 2: Admin & Team Roles (Layer 3 Hub) */}
+      {tab === 'admin' && (
+        <div className="space-y-5">
+          {/* Team Role Switcher (Safely moved out of Sidebar frontline) */}
+          <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                  <Users className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                  <span>Phân quyền Vai trò nhóm (Workspace Role)</span>
+                </h3>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                  Chọn vai trò làm việc hiện tại để kiểm soát quyền tạo/sửa/xóa dự án. Đã đưa ra khỏi mặt tiền Sidebar để tránh bấm nhầm tự khóa quyền.
+                </p>
+              </div>
+            </div>
+            <div
+              data-testid="settings-role-switcher"
+              role="group"
+              aria-label="Chọn vai trò nhóm làm việc"
+              className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+            >
+              {(
+                [
+                  {
+                    id: 'owner' as WorkspaceRole,
+                    title: 'Owner (Chủ sở hữu)',
+                    desc: 'Toàn quyền dự án, tự động hóa & System Control',
+                  },
+                  {
+                    id: 'manager' as WorkspaceRole,
+                    title: 'Manager (Quản lý)',
+                    desc: 'Quản trị dự án, tài liệu & thư viện kỹ năng',
+                  },
+                  {
+                    id: 'member' as WorkspaceRole,
+                    title: 'Member (Thành viên)',
+                    desc: 'Soạn thảo tài liệu & cộng tác cùng AI',
+                  },
+                ] as const
+              ).map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => onChangeWorkspaceRole?.(r.id)}
+                  className={`flex flex-col items-start rounded-xl border p-3 text-left transition-colors ${
+                    workspaceRole === r.id
+                      ? 'border-[var(--text-primary)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                  }`}
+                >
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">{r.title}</span>
+                  <span className="mt-1 text-[11px] leading-snug text-[var(--text-muted)]">
+                    {r.desc}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Layer 3 Quick Launchers: Automation · Customize · System Control */}
+          <div className="space-y-2.5">
+            <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+              Phân hệ Quản trị &amp; Hệ thống (Lớp 3)
+            </h3>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                data-testid="admin-open-automation"
+                onClick={() => {
+                  onClose();
+                  onOpenLayer3View?.('automation');
+                }}
+                className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              >
+                <Workflow className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">Tự động hóa (Automation)</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                    Pipeline đa bước, Triggers Webhook/Bridge và Bộ lập lịch chạy nền máy chủ.
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid="admin-open-customize"
+                onClick={() => {
+                  onClose();
+                  onOpenLayer3View?.('customize');
+                }}
+                className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              >
+                <SlidersHorizontal className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">Tùy chỉnh AI (Roles &amp; Context)</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                    Quản lý Vai trò AI, Tri thức nền, Lệnh tắt (/) và Đội ngũ AI.
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid="admin-open-checkpoints"
+                onClick={() => {
+                  onClose();
+                  onOpenLayer3View?.('system-checkpoints');
+                }}
+                className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              >
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" strokeWidth={1.75} />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">System Control · 30 Checkpoints Ship</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                    Kiểm chứng trực tiếp trạng thái hệ thống chuẩn trung thực GP-07.
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid="admin-open-uat"
+                onClick={() => {
+                  onClose();
+                  onOpenLayer3View?.('system-uat');
+                }}
+                className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              >
+                <FileSpreadsheet className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.75} />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">Danh mục 38 Tính năng &amp; Test UAT</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                    Nghiệm thu 30 kịch bản vận hành thực tế và xuất file Excel (.xlsx).
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                data-testid="admin-open-runtime"
+                onClick={() => {
+                  onClose();
+                  onOpenLayer3View?.('system-runtime');
+                }}
+                className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] sm:col-span-2"
+              >
+                <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">Runtime &amp; Trạng thái kết nối</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                    Kiểm tra máy chủ Express, Gemini Cloud, Bridge PC, Ollama và Firestore Sync.
+                  </div>
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Tab 1: Providers */}
       {tab === 'providers' && (

@@ -83,7 +83,7 @@ test('buildRonShoCatalogAndUatWorkbook and exportRonShoCatalogAndUatExcelBytes g
   assert.equal(uatRows.length, 30);
   const uat01 = uatRows.find((r) => r['Mã Test'] === 'UAT-01');
   assert.equal(uat01?.['Kết quả thực tế (Đạt / Chưa đạt / Chưa test)'], 'Đạt');
-  assert.equal(uat01?.['Ghi chú thực tế của anh Ron'], 'Gõ tiếng Việt mượt');
+  assert.equal(uat01?.['Ghi chú thực tế của người kiểm thử'], 'Gõ tiếng Việt mượt');
 
   const wb = buildRonShoCatalogAndUatWorkbook();
   const cpRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(

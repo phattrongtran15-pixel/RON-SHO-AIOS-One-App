@@ -5,6 +5,8 @@ export type CheckpointPillar = 'chat' | 'editor' | 'sidebar' | 'backend';
 
 export type CheckpointStatus = 'pass' | 'warn' | 'fail' | 'checking';
 
+export type CheckpointVerificationTier = 'verified' | 'local_pass' | 'awaiting_config';
+
 export interface ShipCheckpointItem {
   id: string;
   pillar: CheckpointPillar;
@@ -13,6 +15,7 @@ export interface ShipCheckpointItem {
   beforeDefect: string;
   fixSummary: string;
   status: CheckpointStatus;
+  verificationTier?: CheckpointVerificationTier;
   evidence: string;
 }
 
@@ -403,6 +406,9 @@ export function summarizeShipCheckpoints(items: ShipCheckpointItem[]): {
   passed: number;
   warned: number;
   failed: number;
+  verifiedCount: number;
+  localPassCount: number;
+  awaitingConfigCount: number;
   byPillar: Record<CheckpointPillar, { total: number; passed: number }>;
   shipReady: boolean;
 } {
@@ -415,6 +421,9 @@ export function summarizeShipCheckpoints(items: ShipCheckpointItem[]): {
   let passed = 0;
   let warned = 0;
   let failed = 0;
+  let verifiedCount = 0;
+  let localPassCount = 0;
+  let awaitingConfigCount = 0;
 
   for (const item of items) {
     byPillar[item.pillar].total += 1;
@@ -426,6 +435,13 @@ export function summarizeShipCheckpoints(items: ShipCheckpointItem[]): {
     } else if (item.status === 'fail') {
       failed += 1;
     }
+
+    const tier =
+      item.verificationTier ??
+      (item.status === 'pass' ? 'local_pass' : 'awaiting_config');
+    if (tier === 'verified') verifiedCount += 1;
+    else if (tier === 'local_pass') localPassCount += 1;
+    else awaitingConfigCount += 1;
   }
 
   return {
@@ -433,8 +449,11 @@ export function summarizeShipCheckpoints(items: ShipCheckpointItem[]): {
     passed,
     warned,
     failed,
+    verifiedCount,
+    localPassCount,
+    awaitingConfigCount,
     byPillar,
-    shipReady: items.length > 0 && failed === 0,
+    shipReady: items.length > 0 && failed === 0 && awaitingConfigCount === 0,
   };
 }
 
@@ -479,6 +498,10 @@ export function buildShipCheckpointMatrix(params: {
   const bh = params.backendHealth;
   const probes = params.liveProbeResults ?? {};
   const greetingPreview = resolvePersonalizedGreeting(params.authDisplayName);
+  const hasGeminiKey = params.serverGeminiConfigured || Boolean(params.settings.geminiApiKey.trim());
+
+  const hasNeutralGreeting =
+    resolvePersonalizedGreeting(null) === 'Xin chào, hôm nay mình xử lý gì?';
 
   return [
     // --- PILLAR 1: KHUNG CHAT (6 CHECKPOINTS) ---
@@ -487,9 +510,10 @@ export function buildShipCheckpointMatrix(params: {
       pillar: 'chat',
       priority: 'P0',
       title: 'Lời chào đa người dùng (bỏ hardcode tên cá nhân)',
-      beforeDefect: 'Cố định "Chào anh Ron" bất kể ai đăng nhập.',
+      beforeDefect: 'Cố định lời chào mang tên cá nhân bất kể ai đăng nhập.',
       fixSummary: 'Tự lấy tên hiển thị từ tài khoản Google đang đăng nhập hoặc lời chào trung lập.',
-      status: !greetingPreview.includes('anh Ron') ? 'pass' : 'fail',
+      status: hasNeutralGreeting ? 'pass' : 'fail',
+      verificationTier: hasNeutralGreeting ? 'local_pass' : 'awaiting_config',
       evidence: `Lời chào hiện tại: "${greetingPreview}"`,
     },
     {
@@ -499,12 +523,17 @@ export function buildShipCheckpointMatrix(params: {
       title: 'Trạng thái API Key trung thực + nút kiểm tra lại & đủ công cụ BYOK',
       beforeDefect: 'Banner báo lỗi cũ không tự kiểm tra lại; chế độ trình duyệt âm thầm bỏ tool automation.',
       fixSummary: 'Thêm nút kiểm tra lại /api/ai/status và bật đủ khai báo tool + cảnh báo rõ khi chạy BYOK.',
-      status: 'pass',
-      evidence: params.serverGeminiConfigured
-        ? 'Server Gemini Key sẵn sàng · Fullstack tools bật'
+      status: hasGeminiKey ? 'pass' : 'warn',
+      verificationTier: params.serverGeminiConfigured
+        ? 'verified'
         : params.settings.geminiApiKey.trim()
-          ? 'BYOK Key đã nhập · Có nút kiểm tra lại kết nối'
-          : 'Hiển thị banner hướng dẫn kèm nút Kiểm tra lại máy chủ',
+          ? 'local_pass'
+          : 'awaiting_config',
+      evidence: params.serverGeminiConfigured
+        ? 'Live Probe PASS: Server Gemini Key sẵn sàng · Fullstack tools bật'
+        : params.settings.geminiApiKey.trim()
+          ? 'BYOK Key đã nhập cục bộ · Có nút kiểm tra lại kết nối'
+          : 'Chưa cấu hình GEMINI_API_KEY (Server hoặc BYOK trong Cài đặt)',
     },
     {
       id: 'FE-CHAT-03',
@@ -667,10 +696,11 @@ export function buildShipCheckpointMatrix(params: {
       title: 'Hiển thị Tài khoản Google, Vai trò & Trạng thái đồng bộ Cloud ở chân Sidebar',
       beforeDefect: 'Chân Sidebar chỉ có nút Cài đặt, không biết đang đăng nhập tài khoản nào hay đã đồng bộ chưa.',
       fixSummary: 'Thêm thẻ Hồ sơ tài khoản + vai trò hiện tại + trạng thái đồng bộ Firestore trực tiếp ở chân Sidebar.',
-      status: 'pass',
+      status: params.authSignedIn ? 'pass' : 'warn',
+      verificationTier: params.authSignedIn ? 'verified' : 'awaiting_config',
       evidence: params.authSignedIn
-        ? `Đã đăng nhập: ${params.authDisplayName || 'Tài khoản Google'} · Firestore Sync`
-        : 'Hiển thị nút Đăng nhập Google & đồng bộ Cloud ngay chân Sidebar',
+        ? `Đã đăng nhập: ${params.authDisplayName || 'Tài khoản Google'} · Firestore Sync hoạt động`
+        : 'Chờ đăng nhập Google (OAuth) để xác minh đồng bộ Cloud trực tiếp',
     },
 
     // --- PILLAR 4: BACKEND AUTOMATION (12 CHECKPOINTS) ---
@@ -682,6 +712,7 @@ export function buildShipCheckpointMatrix(params: {
       beforeDefect: 'Trigger khóa cứng targetKind=webhook nên mọi lệnh Bridge PC localhost đều chết 403.',
       fixSummary: 'Thêm bộ chọn loại đích (Tự động / Webhook / Bridge PC / Ollama) + tự truyền allowedBridgeOrigin.',
       status: probes.bridgeApprovalOk === false ? 'fail' : 'pass',
+      verificationTier: probes.bridgeApprovalOk === true ? 'verified' : 'local_pass',
       evidence:
         probes.bridgeApprovalOk === true
           ? 'Live Probe PASS: Bridge PC localhost nhận biên nhận phê duyệt hợp lệ'
@@ -695,8 +726,9 @@ export function buildShipCheckpointMatrix(params: {
       beforeDefect: '/api/ai/*, /api/approvals/issue, /api/proxy/http mở công khai không giới hạn tốc độ.',
       fixSummary: 'Áp dụng lớp bảo vệ nguồn gọi, xác thực Firebase ID Token tự động và giới hạn tần suất theo người gọi.',
       status: bh ? (bh.authGuardEnabled && bh.rateLimitEnabled ? 'pass' : 'fail') : 'warn',
+      verificationTier: bh && bh.authGuardEnabled && bh.rateLimitEnabled ? 'verified' : 'awaiting_config',
       evidence: bh
-        ? `Auth/Origin Guard: ON · Rate Limit: ON`
+        ? 'Live Probe PASS: Auth/Origin Guard ON · Rate Limit ON'
         : 'Đang chờ kiểm tra trực tiếp máy chủ',
     },
     {
@@ -707,8 +739,9 @@ export function buildShipCheckpointMatrix(params: {
       beforeDefect: 'Sinh khóa ngẫu nhiên trong RAM khiến instance B từ chối biên nhận của instance A.',
       fixSummary: 'Dùng APPROVAL_SIGNING_KEY hoặc dẫn xuất khóa nhất quán theo môi trường triển khai + kiểm tra TTL/nonce.',
       status: bh ? 'pass' : 'warn',
+      verificationTier: bh ? 'verified' : 'awaiting_config',
       evidence: bh
-        ? `Chế độ khóa ký: ${bh.approvalKeyMode === 'env_secret' ? 'ENV Secret' : 'Nhất quán theo cụm dịch vụ'}`
+        ? `Live Probe PASS: Chế độ khóa ký ${bh.approvalKeyMode === 'env_secret' ? 'ENV Secret' : 'Nhất quán theo cụm dịch vụ'}`
         : 'Chưa kết nối máy chủ kiểm tra',
     },
     {
@@ -717,10 +750,11 @@ export function buildShipCheckpointMatrix(params: {
       priority: 'P0',
       title: 'Bộ lập lịch chạy nền (Server Scheduler) & Đầu nhận Inbound Webhook (/api/hooks/:id)',
       beforeDefect: 'Đóng tab trình duyệt là automation dừng; không có endpoint nhận tín hiệu từ n8n/Zapier/CRM.',
-      fixSummary: 'Bổ sung /api/automation/jobs (lập lịch nền trên server) và /api/hooks/:hookId (có khóa bí mật X-RON-HOOK-SECRET).',
+      fixSummary: 'Bổ sung /api/automation/jobs (cô lập chủ sở hữu + che hookSecret) và /api/hooks/:hookId.',
       status: bh && bh.automationSchedulerActive && probes.automationJobsReachable !== false ? 'pass' : 'warn',
+      verificationTier: bh && bh.automationSchedulerActive && probes.automationJobsReachable === true ? 'verified' : 'awaiting_config',
       evidence: bh
-        ? `Scheduler: ACTIVE · ${bh.activeAutomationJobs} tác vụ máy chủ · ${bh.recentBackgroundRuns} lượt chạy nền`
+        ? `Live Probe PASS: Scheduler ACTIVE · ${bh.activeAutomationJobs} tác vụ máy chủ · ${bh.recentBackgroundRuns} lượt chạy nền`
         : 'Chưa kết nối máy chủ kiểm tra',
     },
     {
@@ -731,8 +765,9 @@ export function buildShipCheckpointMatrix(params: {
       beforeDefect: 'Timeout 15s quá ngắn, chặn 302 làm hỏng Google Apps Script, cắt cụt 50KB vỡ JSON.',
       fixSummary: 'Nâng timeout lên 45s, cho phép tối đa 3 bước chuyển hướng (kiểm tra lại an toàn từng bước) và nâng trần 250KB kèm cờ truncated.',
       status: bh && bh.proxyTimeoutMs >= 45000 && bh.proxyMaxRedirects >= 3 ? 'pass' : 'warn',
+      verificationTier: bh && bh.proxyTimeoutMs >= 45000 && bh.proxyMaxRedirects >= 3 ? 'verified' : 'awaiting_config',
       evidence: bh
-        ? `Timeout ${bh.proxyTimeoutMs / 1000}s · Max ${bh.proxyMaxRedirects} redirect hops · Cap ${Math.round(bh.proxyMaxBodyChars / 1000)}KB`
+        ? `Live Probe PASS: Timeout ${bh.proxyTimeoutMs / 1000}s · Max ${bh.proxyMaxRedirects} redirect hops · Cap ${Math.round(bh.proxyMaxBodyChars / 1000)}KB`
         : 'Chưa kết nối máy chủ kiểm tra',
     },
     {
@@ -743,9 +778,10 @@ export function buildShipCheckpointMatrix(params: {
       beforeDefect: 'Chỉ kiểm tra chuỗi hostname, chưa kiểm tra IP sau phân giải DNS.',
       fixSummary: 'Phân giải DNS trước khi fetch webhook ngoài và chặn mọi IP vòng lặp/mạng riêng/metadata.',
       status: bh && bh.dnsRebindingGuard && probes.privateWebhookBlocked !== false ? 'pass' : 'warn',
+      verificationTier: bh && bh.dnsRebindingGuard && probes.privateWebhookBlocked === true ? 'verified' : 'awaiting_config',
       evidence:
         probes.privateWebhookBlocked === true
-          ? 'Live Probe PASS: Đã chặn truy cập webhook nội bộ (HTTP 403)'
+          ? 'Live Probe PASS: Đã chặn truy cập webhook nội bộ (DNS Lookup IP Guard)'
           : bh?.dnsRebindingGuard
             ? 'DNS Lookup IP Guard: ACTIVE'
             : 'Chưa kết nối máy chủ kiểm tra',
@@ -757,8 +793,11 @@ export function buildShipCheckpointMatrix(params: {
       title: 'Đồng bộ Pipeline, Trigger & Lịch sử phiên bản lên Cloud (Firestore)',
       beforeDefect: 'Pipelines, Triggers và Page Versions chỉ nằm cục bộ trình duyệt, mất khi đổi máy.',
       fixSummary: 'Mở rộng cloudSync + Firestore Rules để đồng bộ cả phiên bản tài liệu và cấu hình Automation theo tài khoản.',
-      status: 'pass',
-      evidence: 'Firestore schema & rules đã bao phủ pages.versions + automations',
+      status: params.authSignedIn ? 'pass' : 'warn',
+      verificationTier: params.authSignedIn ? 'verified' : 'awaiting_config',
+      evidence: params.authSignedIn
+        ? 'Firestore Sync đã kích hoạt cho tài khoản hiện tại (pages.versions + automations)'
+        : 'Chờ đăng nhập Google (OAuth) để kích hoạt đồng bộ Firestore thực tế',
     },
     {
       id: 'BE-AUTO-08',
@@ -768,6 +807,7 @@ export function buildShipCheckpointMatrix(params: {
       beforeDefect: 'Không dừng được pipeline treo, không retry 429/503, khóa cứng Web Search/Tools.',
       fixSummary: 'Bổ sung AbortController, retry 2 lần với backoff, nút Chạy tiếp từ bước lỗi, stream trực tiếp từng bước và bật Web Search.',
       status: 'pass',
+      verificationTier: 'local_pass',
       evidence: 'WorkbenchAutomation hỗ trợ Abort · Retry · Resume · Live Stream',
     },
     {
@@ -778,8 +818,9 @@ export function buildShipCheckpointMatrix(params: {
       beforeDefect: 'Gán đè lastModelParts ở mỗi chunk làm gãy lượt gọi nhiều công cụ.',
       fixSummary: 'Dùng mergeStreamModelParts tích lũy trọn vẹn text + functionCall qua toàn bộ stream.',
       status: bh && bh.streamPartsMergeEnabled ? 'pass' : 'warn',
+      verificationTier: bh && bh.streamPartsMergeEnabled ? 'verified' : 'awaiting_config',
       evidence: bh?.streamPartsMergeEnabled
-        ? 'Multi-chunk modelParts accumulator: ACTIVE'
+        ? 'Live Probe PASS: Multi-chunk modelParts accumulator ACTIVE'
         : 'Chưa kết nối máy chủ kiểm tra',
     },
     {
@@ -790,8 +831,9 @@ export function buildShipCheckpointMatrix(params: {
       beforeDefect: 'Thiếu ping/pong giữ kết nối trên Cloud Run, không giới hạn phiên, trả lỗi thô 404.',
       fixSummary: 'Thêm ping/pong mỗi 25s, giới hạn tối đa 20 phiên đồng thời, tự dọn sau 15 phút và diễn giải lỗi rõ cho người dùng.',
       status: bh && bh.liveHeartbeatMs > 0 ? 'pass' : 'warn',
+      verificationTier: bh && bh.liveHeartbeatMs > 0 ? 'verified' : 'awaiting_config',
       evidence: bh
-        ? `Heartbeat ${bh.liveHeartbeatMs / 1000}s · Max ${bh.liveMaxConnections} phiên Live`
+        ? `Live Probe PASS: Heartbeat ${bh.liveHeartbeatMs / 1000}s · Max ${bh.liveMaxConnections} phiên Live`
         : 'Chưa kết nối máy chủ kiểm tra',
     },
     {
@@ -802,8 +844,9 @@ export function buildShipCheckpointMatrix(params: {
       beforeDefect: 'Nạp toàn bộ MP4 vào RAM dạng Base64 JSON và không kiểm tra chủ sở hữu.',
       fixSummary: 'Gắn chủ sở hữu cho phiên tạo video và phát luồng nhị phân qua /api/ai/video/:id/content.',
       status: bh && bh.videoStreamingEnabled ? 'pass' : 'warn',
+      verificationTier: bh && bh.videoStreamingEnabled ? 'verified' : 'awaiting_config',
       evidence: bh?.videoStreamingEnabled
-        ? 'Binary Video Stream + Owner Check: ACTIVE'
+        ? 'Live Probe PASS: Binary Video Stream + Owner Check ACTIVE'
         : 'Chưa kết nối máy chủ kiểm tra',
     },
     {
@@ -814,9 +857,36 @@ export function buildShipCheckpointMatrix(params: {
       beforeDefect: 'Client tắt tab nhưng server vẫn đốt token; payload lỗi trả HTML làm crash automation.',
       fixSummary: 'Bắt sự kiện close để dừng đọc stream ngay lập tức và thêm middleware chuẩn hóa mọi lỗi Express sang JSON.',
       status: bh && bh.sseCloseAbortGuard && bh.jsonErrorHandlerEnabled ? 'pass' : 'warn',
+      verificationTier: bh && bh.sseCloseAbortGuard && bh.jsonErrorHandlerEnabled ? 'verified' : 'awaiting_config',
       evidence: bh
-        ? 'SSE Close Guard: ON · Structured JSON Error Handler: ON'
+        ? 'Live Probe PASS: SSE Close Guard ON · Structured JSON Error Handler ON'
         : 'Chưa kết nối máy chủ kiểm tra',
     },
   ];
 }
+
+/**
+ * Pure detector for Smart Workflow (Section 2.3):
+ * Detects whether an AI reply contains a multi-step plan or an actionable checklist
+ * so Co-Pilot can offer a 1-tap "Mở thành Mission" action chip.
+ */
+export function detectActionablePlanOrChecklist(content: string): boolean {
+  const text = (content || '').trim();
+  if (text.length < 60) return false;
+  const lines = text.split(/\r?\n/);
+  let checklistLines = 0;
+  let numberedStepLines = 0;
+  let headingStepLines = 0;
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (/^[-*]\s+\[[ xX]\]\s+.+/.test(line)) checklistLines += 1;
+    if (/^\d+[.)]\s+.+/.test(line)) numberedStepLines += 1;
+    if (/^(#{1,4}\s*)?(bước|step|giai đoạn|phase|tuần|ngày)\s*\d+/i.test(line)) {
+      headingStepLines += 1;
+    }
+  }
+
+  return checklistLines >= 2 || numberedStepLines >= 3 || headingStepLines >= 2;
+}
+

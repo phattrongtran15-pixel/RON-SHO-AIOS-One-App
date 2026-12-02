@@ -109,6 +109,7 @@ interface DocumentCanvasProps {
   onToggleCopilot: () => void;
   focusMode?: boolean;
   onToggleFocusMode?: () => void;
+  onEditorModeChange?: (mode: 'view' | 'split' | 'edit') => void;
   onFilterByTag?: (tag: string) => void;
   onAskCopilotWithPrompt: (prompt: string) => void;
   onUpdatePage: (pageId: string, patch: Partial<WorkspacePage>) => Promise<void>;
@@ -156,6 +157,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   onToggleCopilot,
   focusMode = false,
   onToggleFocusMode,
+  onEditorModeChange,
   onFilterByTag,
   onAskCopilotWithPrompt,
   onUpdatePage,
@@ -166,6 +168,16 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   onRecordWorkspaceEvent,
 }) => {
   const [mode, setMode] = useState<'view' | 'split' | 'edit'>('view');
+  const [manualTocWithCopilot, setManualTocWithCopilot] = useState(false);
+
+  // Reset manual TOC override whenever Co-Pilot opens/closes so Auto-Collapse stays helpful but respects explicit user choice
+  useEffect(() => {
+    setManualTocWithCopilot(false);
+  }, [copilotOpen]);
+
+  useEffect(() => {
+    onEditorModeChange?.(mode);
+  }, [mode, onEditorModeChange]);
   const [fullWidth, setFullWidth] = useState<boolean>(() => {
     try {
       return localStorage.getItem(FULL_WIDTH_STORAGE_KEY) === 'true';
@@ -1621,9 +1633,12 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         </div>
       )}
 
-      {/* Notion-Calibrated 44px Topbar: Left Breadcrumb only, Right <= 4 Primary Actions + (...) Menu */}
+      {/* Notion-Calibrated Sticky Topbar: Left Breadcrumb only, Right <= 4 Primary Actions + (...) Menu */}
       {!focusMode && (
-      <header className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-2 md:px-4">
+      <header
+        data-testid="document-sticky-header"
+        className="sticky top-0 z-20 flex min-h-[48px] shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 px-2 backdrop-blur-sm md:h-[44px] md:min-h-0 md:gap-2 md:px-4"
+      >
         {/* Left: Mobile drawer button + Desktop expand (if collapsed) + Breadcrumb */}
         <div className="flex min-w-0 items-center gap-1.5 text-[13px] text-[var(--text-muted)]">
           <button
@@ -1638,6 +1653,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
           {!sidebarOpen && (
             <button
               type="button"
+              data-testid="restore-sidebar-btn"
               onClick={onToggleSidebar}
               aria-label="Hiện thanh bên"
               title="Hiện thanh bên"
@@ -1670,7 +1686,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                 }}
                 aria-label={`Quay lại tài liệu trước: ${previousPage.title || 'Trang chưa đặt tên'}`}
                 title={`Quay lại tài liệu trước: ${previousPage.title || 'Trang chưa đặt tên'}${pageHistory.length > 1 ? ` (${pageHistory.length} trang trong lịch sử)` : ''}`}
-                className="ml-1 inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap md:min-h-0 md:h-[26px]"
+                className="ml-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap md:h-[26px] md:min-h-0 md:min-w-0"
               >
                 <ArrowLeft className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
                 <span className="hidden sm:inline">Quay lại:</span>
@@ -1697,8 +1713,9 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                 setMode('view');
               }}
               aria-pressed={mode === 'view'}
+              aria-label="Chế độ Xem"
               title="Chế độ Xem (Ctrl+E)"
-              className={`inline-flex h-[26px] items-center gap-1 rounded-[6px] px-2 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-[6px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:h-[26px] md:min-h-0 md:min-w-0 ${
                 mode === 'view'
                   ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
@@ -1732,8 +1749,9 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                 setMode('edit');
               }}
               aria-pressed={mode === 'edit'}
+              aria-label="Chế độ Soạn thảo"
               title="Chế độ Soạn thảo (Ctrl+E)"
-              className={`inline-flex h-[26px] items-center gap-1 rounded-[6px] px-2 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-[6px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:h-[26px] md:min-h-0 md:min-w-0 ${
                 mode === 'edit'
                   ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
@@ -1750,7 +1768,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             onClick={() => onUpdatePage(page.id, { pinned: !page.pinned })}
             aria-label={page.pinned ? 'Bỏ khỏi Yêu thích' : 'Thêm vào Yêu thích'}
             title={page.pinned ? 'Bỏ khỏi Yêu thích' : 'Thêm vào Yêu thích'}
-            className={`hidden h-[30px] w-[30px] items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--bg-hover)] sm:flex ${
+            className={`hidden h-[30px] w-[30px] items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--bg-hover)] md:flex ${
               page.pinned ? 'text-amber-400' : 'text-[var(--text-secondary)]'
             }`}
           >
@@ -1760,35 +1778,25 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             />
           </button>
 
-          {/* 3. Mở / Đóng AI Co-Pilot */}
+          {/* 3. Mở / Đóng AI Co-Pilot (Desktop; Mobile uses Bottom Tab Bar 'Hỏi AI') */}
           <button
             type="button"
+            data-testid="topbar-copilot-btn"
             onClick={onToggleCopilot}
             aria-label={copilotOpen ? 'Đóng AI Co-Pilot' : 'Mở AI Co-Pilot'}
             title={copilotOpen ? 'Đóng AI Co-Pilot' : 'Mở AI Co-Pilot'}
-            className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-[8px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:min-h-0 md:min-w-0 md:h-[30px] md:px-2.5 ${
+            className={`hidden h-[30px] items-center justify-center gap-1.5 rounded-[8px] px-2.5 text-xs font-medium transition-colors whitespace-nowrap md:inline-flex ${
               copilotOpen
                 ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             {copilotOpen ? (
-              <PanelRightClose className="h-4 w-4 md:h-3.5 md:w-3.5" strokeWidth={1.75} />
+              <PanelRightClose className="h-3.5 w-3.5" strokeWidth={1.75} />
             ) : (
-              <PanelRightOpen className="h-4 w-4 md:h-3.5 md:w-3.5" strokeWidth={1.75} />
+              <PanelRightOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
             )}
-            <span className="hidden md:inline">AI Co-Pilot</span>
-          </button>
-
-          {/* Mobile 1-Tap Settings Button */}
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            aria-label="Mở Cài đặt"
-            title="Cài đặt"
-            className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
-          >
-            <Settings className="h-4 w-4" strokeWidth={1.75} />
+            <span>AI Co-Pilot</span>
           </button>
 
           {/* All Secondary Page Tools tucked neatly inside (...) */}
@@ -2424,7 +2432,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         className={`min-h-0 flex-1 overflow-y-auto transition-[padding] duration-200 ${
           focusMode
             ? 'px-6 py-16 sm:px-14 md:px-20 lg:px-28 lg:py-20'
-            : 'px-5 py-8 sm:px-8 lg:px-10'
+            : 'px-4 py-6 pb-24 sm:px-8 md:py-8 md:pb-10 lg:px-10'
         }`}
       >
         <div
@@ -2433,7 +2441,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               ? 'max-w-[760px]'
               : fullWidth
                 ? 'max-w-none'
-                : tocEnabled && !historyOpen && !analyticsOpen
+                : tocEnabled && (!copilotOpen || manualTocWithCopilot) && !historyOpen && !analyticsOpen
                   ? 'max-w-[1260px]'
                   : 'max-w-[960px]'
           }`}
@@ -3147,30 +3155,54 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
 
           </div>
 
-          {/* Sticky Right-Side Table of Contents Sidebar (Auto-collapses in Focus/Split Mode or when Artifact Canvas is open) */}
-          {!focusMode && !artifactOpen && !historyOpen && !analyticsOpen && mode !== 'split' && tocEnabled && (
-            <TableOfContents
-              containerRef={docContainerRef}
-              scrollContainerRef={scrollContainerRef}
-              pageTitle={page.title}
-              content={page.content}
-              mode={mode === 'edit' ? 'edit' : 'view'}
-              activeHeadingId={activeHeadingId}
-              onActiveHeadingChange={setActiveHeadingId}
-              onSelectHeading={handleJumpToHeading}
-              onHeadingsChange={setScannedHeadings}
-              onHide={() => toggleTocEnabled(true)}
-            />
-          )}
+          {/* Sticky Right-Side Table of Contents Sidebar (Auto-collapses when AI Co-Pilot, Focus, Split, or Artifact is open; respects manual override) */}
+          {!focusMode &&
+            !artifactOpen &&
+            !historyOpen &&
+            !analyticsOpen &&
+            mode !== 'split' &&
+            tocEnabled &&
+            (!copilotOpen || manualTocWithCopilot) && (
+              <TableOfContents
+                containerRef={docContainerRef}
+                scrollContainerRef={scrollContainerRef}
+                pageTitle={page.title}
+                content={page.content}
+                mode={mode === 'edit' ? 'edit' : 'view'}
+                activeHeadingId={activeHeadingId}
+                onActiveHeadingChange={setActiveHeadingId}
+                onSelectHeading={handleJumpToHeading}
+                onHeadingsChange={setScannedHeadings}
+                onHide={() => {
+                  if (copilotOpen && manualTocWithCopilot) {
+                    setManualTocWithCopilot(false);
+                  } else {
+                    toggleTocEnabled(true);
+                  }
+                }}
+              />
+            )}
 
-          {/* Minimal Notion-style Collapsed Edge Handle when TOC is hidden */}
-          {!focusMode && !artifactOpen && !historyOpen && !analyticsOpen && mode !== 'split' && !tocEnabled && (
-            <CollapsedTocTrigger
-              headings={effectiveHeadings}
-              activeHeadingId={activeHeadingId}
-              onExpand={() => toggleTocEnabled(true)}
-            />
-          )}
+          {/* Minimal Notion-style Collapsed Edge Handle when TOC is hidden OR auto-collapsed by AI Co-Pilot */}
+          {!focusMode &&
+            !artifactOpen &&
+            !historyOpen &&
+            !analyticsOpen &&
+            mode !== 'split' &&
+            (!tocEnabled || (copilotOpen && !manualTocWithCopilot)) && (
+              <CollapsedTocTrigger
+                headings={effectiveHeadings}
+                activeHeadingId={activeHeadingId}
+                onExpand={() => {
+                  if (copilotOpen) {
+                    setManualTocWithCopilot(true);
+                    if (!tocEnabled) toggleTocEnabled(false);
+                  } else {
+                    toggleTocEnabled(true);
+                  }
+                }}
+              />
+            )}
         </div>
       </div>
 

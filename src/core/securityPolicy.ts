@@ -390,3 +390,40 @@ export function buildSandboxedArtifactHtml(content: string): string {
 <body>${content}</body>
 </html>`;
 }
+
+/**
+ * Masks an inbound webhook secret before listing jobs so plaintext secrets
+ * are only ever returned once at creation time.
+ */
+export function maskHookSecret(secret: string): string {
+  const trimmed = (secret || '').trim();
+  if (!trimmed) return 'ronhook_****';
+  const prefix = trimmed.startsWith('ronhook_') ? 'ronhook_' : trimmed.slice(0, Math.min(4, trimmed.length));
+  const suffix = trimmed.length > prefix.length + 4 ? trimmed.slice(-4) : '';
+  return `${prefix}****${suffix ? `...${suffix}` : '...'}`;
+}
+
+/**
+ * Enforces strict single-owner access control for server-side automation jobs.
+ * Never allows unauthenticated or cross-owner callers to read, run, update, or delete another owner's job.
+ */
+export function canAccessAutomationJob(
+  jobOwnerKey: string | null | undefined,
+  callerKey: string | null | undefined,
+): boolean {
+  const owner = (jobOwnerKey || '').trim();
+  const caller = (callerKey || '').trim();
+  if (!owner || !caller) return false;
+  return owner === caller;
+}
+
+/**
+ * Returns a copy of a server automation job with `hookSecret` safely masked for list/run responses.
+ */
+export function sanitizeAutomationJobForList<T extends { hookSecret: string }>(job: T): T {
+  return {
+    ...job,
+    hookSecret: maskHookSecret(job.hookSecret),
+  };
+}
+

@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertCircle,
   ArrowDown,
+  BookmarkPlus,
   Check,
   ChevronDown,
   ChevronRight,
@@ -13,6 +14,7 @@ import {
   FileText,
   GitBranch,
   Globe,
+  Loader2,
   Maximize2,
   Minimize2,
   PanelLeft,
@@ -61,6 +63,7 @@ import {
 } from '../../core/logic';
 import { resolveSafeBridgeUrl } from '../../core/securityPolicy';
 import {
+  detectActionablePlanOrChecklist,
   resolveOneApprovalInBatch,
   resolvePersonalizedGreeting,
   type SessionApprovalBatch,
@@ -110,15 +113,24 @@ import { ArtifactCanvas } from './ArtifactCanvas';
 import { ChatComposer } from './ChatComposer';
 import { ContextBasket } from './ContextBasket';
 import { DocumentCanvas } from './DocumentCanvas';
-import { LiveVoiceOverlay } from './LiveVoiceOverlay';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { MissionExecutionPanel } from './MissionExecutionPanel';
 import { NotebookDrawer } from './NotebookDrawer';
 import { SkillLibraryView } from './SkillLibraryView';
-import { StudioMedia } from './StudioMedia';
-import { WorkbenchAutomation } from './WorkbenchAutomation';
 import { WorkbenchCustomize } from './WorkbenchCustomize';
-import { WorkspaceOfficeHub } from './WorkspaceOfficeHub';
+
+const LiveVoiceOverlay = lazy(() =>
+  import('./LiveVoiceOverlay').then((m) => ({ default: m.LiveVoiceOverlay })),
+);
+const StudioMedia = lazy(() =>
+  import('./StudioMedia').then((m) => ({ default: m.StudioMedia })),
+);
+const WorkbenchAutomation = lazy(() =>
+  import('./WorkbenchAutomation').then((m) => ({ default: m.WorkbenchAutomation })),
+);
+const WorkspaceOfficeHub = lazy(() =>
+  import('./WorkspaceOfficeHub').then((m) => ({ default: m.WorkspaceOfficeHub })),
+);
 
 interface WorkspaceDomainProps {
   workspaceView: ChatWorkspaceView;
@@ -152,10 +164,11 @@ interface WorkspaceDomainProps {
   sidebarOpen: boolean;
   focusMode?: boolean;
   onToggleFocusMode?: () => void;
+  onEditorModeChange?: (mode: 'view' | 'split' | 'edit') => void;
   onFilterByTag?: (tag: string) => void;
   onToggleSidebar: () => void;
   onOpenMobileDrawer: () => void;
-  copilotModeRequest?: { mode: 'split' | 'expanded'; nonce: number } | null;
+  copilotModeRequest?: { mode: 'split' | 'expanded' | 'toggle-sheet'; nonce: number } | null;
   liveTriggerNonce?: number;
   pendingPromptRequest?: { prompt: string; nonce: number } | null;
   openTeachNonce?: number;
@@ -168,6 +181,7 @@ interface WorkspaceDomainProps {
   onOpenDocumentView: () => void;
   onOpenSkillLibrary: () => void;
   onOpenTeachMode?: () => void;
+  onOpenAutomation?: () => void;
   onSelectPage?: (pageId: string) => void;
   onUpdatePage: (pageId: string, patch: Partial<WorkspacePage>) => Promise<void>;
   onDeletePage?: (page: WorkspacePage) => void;
@@ -268,6 +282,8 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   onOpenDocumentView,
   onOpenSkillLibrary,
   onOpenTeachMode,
+  onOpenAutomation,
+  onEditorModeChange,
   onSelectPage,
   onUpdatePage,
   onDeletePage,
@@ -363,16 +379,39 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   const resizingArtifactRef = useRef(false);
   const handledPromptNonceRef = useRef<number>(0);
 
-  // Sync Co-Pilot display mode when triggered from Sidebar Tier 3 (Workspace vs AI Chat)
+  // Sync Co-Pilot display mode when triggered from Sidebar / Mobile Bottom Bar
   useEffect(() => {
     if (!copilotModeRequest) return;
     if (copilotModeRequest.mode === 'expanded') {
       setCopilotOpen(true);
       setCopilotExpanded(true);
+    } else if (copilotModeRequest.mode === 'toggle-sheet') {
+      setCopilotExpanded(false);
+      setCopilotOpen((prev) => !prev);
     } else {
       setCopilotExpanded(false);
+      if (typeof window !== 'undefined' && window.innerWidth < 768) {
+        setCopilotOpen(false);
+      }
     }
   }, [copilotModeRequest]);
+
+  // Auto-dismiss Co-Pilot sheet when resizing from desktop down to mobile (< 768px)
+  const wasDesktopRef = useRef<boolean>(
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
+  );
+  useEffect(() => {
+    const onResize = () => {
+      const isDesktop = window.innerWidth >= 768;
+      if (wasDesktopRef.current && !isDesktop) {
+        setCopilotOpen(false);
+        setCopilotExpanded(false);
+      }
+      wasDesktopRef.current = isDesktop;
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   // Open Live Voice / Meetings overlay when triggered from Sidebar Tier 3 or Ctrl+K
   useEffect(() => {
@@ -1665,8 +1704,15 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     onNotify(`Đã lưu bản ghi ${turns.length} lượt hội thoại Live vào lịch sử.`);
   };
 
+  const renderLazyFallback = (label: string) => (
+    <div className="flex h-full items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+      <Loader2 className="h-4 w-4 animate-spin" />
+      <span>Đang tải {label}…</span>
+    </div>
+  );
+
   const renderSubviewTopbar = (sectionLabel: string) => (
-    <header className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 md:px-3.5">
+    <header className="sticky top-0 z-20 flex min-h-[48px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 px-2 backdrop-blur-sm md:h-[44px] md:min-h-0 md:px-3.5">
       <div className="flex min-w-0 items-center gap-1 text-xs text-[var(--text-muted)]">
         <button
           type="button"
@@ -1712,20 +1758,22 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
   if (workspaceView === 'automation') {
     return (
-      <div className="flex h-full w-full flex-col overflow-hidden">
+      <div className="flex h-full w-full flex-col overflow-hidden pb-[56px] md:pb-0">
         {renderSubviewTopbar('Tự động hóa')}
         <div className="min-h-0 flex-1 overflow-hidden">
-          <WorkbenchAutomation
-            pipelines={pipelines}
-            pipelineRuns={pipelineRuns}
-            triggers={triggers}
-            roles={roles}
-            settings={settings}
-            serverGeminiConfigured={serverGeminiConfigured}
-            onSyncAutomation={onSyncAutomation}
-            onDeleteAutomation={onDeleteAutomation}
-            onNotify={(msg) => onNotify(msg)}
-          />
+          <Suspense fallback={renderLazyFallback('Tự động hóa')}>
+            <WorkbenchAutomation
+              pipelines={pipelines}
+              pipelineRuns={pipelineRuns}
+              triggers={triggers}
+              roles={roles}
+              settings={settings}
+              serverGeminiConfigured={serverGeminiConfigured}
+              onSyncAutomation={onSyncAutomation}
+              onDeleteAutomation={onDeleteAutomation}
+              onNotify={(msg) => onNotify(msg)}
+            />
+          </Suspense>
         </div>
       </div>
     );
@@ -1733,7 +1781,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
   if (workspaceView === 'customize') {
     return (
-      <div className="flex h-full w-full flex-col overflow-hidden">
+      <div className="flex h-full w-full flex-col overflow-hidden pb-[56px] md:pb-0">
         {renderSubviewTopbar('Tùy chỉnh')}
         <div className="min-h-0 flex-1 overflow-hidden">
           <WorkbenchCustomize
@@ -1753,20 +1801,22 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
   if (workspaceView === 'studio') {
     return (
-      <div className="flex h-full w-full flex-col overflow-hidden">
+      <div className="flex h-full w-full flex-col overflow-hidden pb-[56px] md:pb-0">
         {renderSubviewTopbar('Studio Media')}
         <div className="min-h-0 flex-1 overflow-hidden">
-          <StudioMedia
-            mediaAssets={mediaAssets}
-            activePage={activePage}
-            onInsertIntoDocument={(snippet) => {
-              void handleAppendReplyToDoc(snippet);
-              onOpenDocumentView();
-            }}
-            onSaveMediaAsset={onSaveMediaAsset}
-            onDeleteMediaAsset={onDeleteMediaAsset}
-            onNotify={(msg) => onNotify(msg)}
-          />
+          <Suspense fallback={renderLazyFallback('Studio Media')}>
+            <StudioMedia
+              mediaAssets={mediaAssets}
+              activePage={activePage}
+              onInsertIntoDocument={(snippet) => {
+                void handleAppendReplyToDoc(snippet);
+                onOpenDocumentView();
+              }}
+              onSaveMediaAsset={onSaveMediaAsset}
+              onDeleteMediaAsset={onDeleteMediaAsset}
+              onNotify={(msg) => onNotify(msg)}
+            />
+          </Suspense>
         </div>
       </div>
     );
@@ -1774,17 +1824,19 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
   if (workspaceView === 'office') {
     return (
-      <div className="flex h-full w-full flex-col overflow-hidden">
+      <div className="flex h-full w-full flex-col overflow-hidden pb-[56px] md:pb-0">
         {renderSubviewTopbar('Google Workspace & Office')}
         <div className="min-h-0 flex-1 overflow-hidden">
-          <WorkspaceOfficeHub
-            activePage={activePage}
-            projectId={scopedProjectId}
-            onCreatePage={onCreatePage}
-            onUpdatePage={onUpdatePage}
-            onBackToDocument={onOpenDocumentView}
-            onNotify={(msg) => onNotify(msg)}
-          />
+          <Suspense fallback={renderLazyFallback('Google Workspace & Office')}>
+            <WorkspaceOfficeHub
+              activePage={activePage}
+              projectId={scopedProjectId}
+              onCreatePage={onCreatePage}
+              onUpdatePage={onUpdatePage}
+              onBackToDocument={onOpenDocumentView}
+              onNotify={(msg) => onNotify(msg)}
+            />
+          </Suspense>
         </div>
       </div>
     );
@@ -1932,6 +1984,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           sidebarOpen={sidebarOpen}
           focusMode={focusMode}
           onToggleFocusMode={onToggleFocusMode}
+          onEditorModeChange={onEditorModeChange}
           onFilterByTag={onFilterByTag}
           onToggleSidebar={onToggleSidebar}
           onOpenMobileDrawer={onOpenMobileDrawer}
@@ -1967,19 +2020,21 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         />
       )}
 
-      {/* Tablet/Mobile Slide-Over Backdrop for Co-Pilot Drawer */}
+      {/* Tablet/Mobile Scrim Backdrop for Co-Pilot Bottom Sheet / Slide-Over */}
       {!focusMode && copilotOpen && !copilotExpanded && (
         <div
+          data-testid="mobile-copilot-backdrop"
           onClick={() => setCopilotOpen(false)}
           aria-hidden="true"
-          className="fixed inset-0 top-[44px] z-30 bg-black/45 lg:hidden"
+          className="fixed inset-0 z-30 bg-black/50 backdrop-blur-[1px] lg:hidden"
         />
       )}
 
-      {/* Right-Side AI Co-Pilot Panel (hidden automatically in Focus Mode) */}
+      {/* Right-Side AI Co-Pilot Panel (Desktop dock · Tablet drawer · Mobile Bottom Sheet) */}
       {!focusMode && copilotOpen && (
         <aside
           data-tour-target="copilot"
+          data-testid="ai-copilot-panel"
           aria-label="AI Co-Pilot"
           style={
             copilotExpanded
@@ -1988,10 +2043,17 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           }
           className={`relative flex h-full flex-col bg-[var(--bg-canvas)] ${
             copilotExpanded
-              ? 'min-w-0 flex-1'
-              : 'w-full shrink-0 border-l border-[var(--border-hairline)] lg:w-[var(--copilot-w)] max-lg:fixed max-lg:right-0 max-lg:left-auto max-lg:bottom-0 max-lg:top-[44px] max-lg:z-40 max-lg:h-auto max-lg:w-[420px] max-lg:max-w-[92vw] max-lg:shadow-2xl'
+              ? 'min-w-0 flex-1 max-md:fixed max-md:inset-0 max-md:z-40'
+              : 'w-full shrink-0 border-l border-[var(--border-hairline)] lg:w-[var(--copilot-w)] max-lg:fixed max-lg:z-40 max-lg:shadow-2xl max-lg:md:right-0 max-lg:md:left-auto max-lg:md:bottom-0 max-lg:md:top-[44px] max-lg:md:h-auto max-lg:md:w-[420px] max-lg:md:max-w-[92vw] max-md:inset-x-0 max-md:bottom-0 max-md:top-auto max-md:h-[78dvh] max-md:rounded-t-2xl max-md:border-l-0 max-md:border-t max-md:border-[var(--border-strong)]'
           }`}
         >
+          {/* Mobile Bottom Sheet Drag Indicator */}
+          {!copilotExpanded && (
+            <div className="flex shrink-0 justify-center pt-2 pb-1 md:hidden" aria-hidden="true">
+              <span className="h-1 w-10 rounded-full bg-[var(--border-strong)]" />
+            </div>
+          )}
+
           {/* Left Drag Handle for resizing Co-Pilot panel on desktop */}
           {!copilotExpanded && (
             <div
@@ -2151,10 +2213,11 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
               <button
                 type="button"
+                data-testid="copilot-expand-toggle"
                 onClick={() => setCopilotExpanded((v) => !v)}
                 title={copilotExpanded ? 'Thu gọn về thanh bên phải' : 'Mở rộng toàn màn hình'}
                 aria-label={copilotExpanded ? 'Thu gọn Co-Pilot' : 'Mở rộng Co-Pilot toàn màn hình'}
-                className="hidden h-7 w-7 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-7 md:w-7 md:min-h-0 md:min-w-0"
               >
                 {copilotExpanded ? (
                   <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -2165,6 +2228,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
               <button
                 type="button"
+                data-testid="copilot-close-btn"
                 onClick={() => {
                   setCopilotExpanded(false);
                   setCopilotOpen(false);
@@ -2173,7 +2237,8 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                 aria-label="Ẩn bảng AI Co-Pilot"
                 className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-7 md:w-7 md:min-h-0 md:min-w-0"
               >
-                <PanelRightClose className="h-4 w-4" strokeWidth={1.75} />
+                <X className="h-4 w-4 md:hidden" strokeWidth={1.75} />
+                <PanelRightClose className="hidden h-4 w-4 md:block" strokeWidth={1.75} />
               </button>
             </div>
           </div>
@@ -2621,7 +2686,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                           </div>
                         )}
 
-                        {/* Compact Document-First Action Row directly below every AI reply */}
+                        {/* Compact Document-First Action Row + Smart Workflow Chips directly below every AI reply */}
                         {!msg.error && msg.content.trim().length > 0 && (
                           <div className="flex flex-wrap items-center gap-1 pt-1">
                             <button
@@ -2631,6 +2696,61 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                             >
                               <Plus className="h-3.5 w-3.5" strokeWidth={2} />
                               <span>Thêm vào tài liệu</span>
+                            </button>
+
+                            {/* Smart Workflow 1: Detect multi-step plan / checklist → 1-tap Mission */}
+                            {activeSession && detectActionablePlanOrChecklist(msg.content) && (
+                              <button
+                                type="button"
+                                data-testid={`open-mission-chip-${msg.id}`}
+                                onClick={() => {
+                                  const derivedTitle = derivePageTitleFromContent(msg.content);
+                                  const base = ensureMissionForSession(activeSession, experienceMode);
+                                  setMissionsBySession((prev) => ({
+                                    ...prev,
+                                    [activeSession.id]: {
+                                      ...base,
+                                      title: derivedTitle || base.title,
+                                      updatedAt: Date.now(),
+                                    },
+                                  }));
+                                  setMissionPanelMode('open');
+                                  onNotify(`Đã mở Mission từ kế hoạch: “${derivedTitle}”.`);
+                                }}
+                                className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] whitespace-nowrap"
+                              >
+                                <Target className="h-3 w-3 text-[var(--accent-primary)]" strokeWidth={1.75} />
+                                <span>Mở thành Mission</span>
+                              </button>
+                            )}
+
+                            {/* Smart Workflow 2: Save completed AI flow into Skill / Pipeline */}
+                            <button
+                              type="button"
+                              data-testid={`save-skill-pipeline-${msg.id}`}
+                              onClick={async () => {
+                                const title = derivePageTitleFromContent(msg.content);
+                                const cmdId = createId('cmd');
+                                const triggerSlug = `/quytrinh_${cmdId.slice(-4)}`;
+                                await db.commands.put({
+                                  id: cmdId,
+                                  trigger: triggerSlug,
+                                  label: title.slice(0, 48),
+                                  description: 'Lưu nhanh từ hội thoại AI Co-Pilot',
+                                  template: msg.content.slice(0, 1800),
+                                  createdAt: Date.now(),
+                                });
+                                onNotify(
+                                  `Đã lưu mẫu "${title.slice(0, 36)}" thành lệnh ${triggerSlug} — mở Tự động hóa / Dạy AI để tinh chỉnh.`,
+                                );
+                                if (onOpenTeachMode) onOpenTeachMode();
+                                else if (onOpenAutomation) onOpenAutomation();
+                              }}
+                              title="Lưu quy trình này thành Kỹ năng / Pipeline tái sử dụng"
+                              className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                            >
+                              <BookmarkPlus className="h-3 w-3" strokeWidth={1.75} />
+                              <span>Lưu thành Kỹ năng / Pipeline</span>
                             </button>
 
                             <button
@@ -2973,13 +3093,17 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         onToggleStrict={(val) => updateActiveSession({ strictSourcesOnly: val })}
       />
 
-      {/* Gemini Live Voice & Vision Overlay */}
-      <LiveVoiceOverlay
-        open={liveOpen}
-        settings={settings}
-        systemInstruction={liveSystemInstruction}
-        onCloseAndSave={handleLiveCloseAndSave}
-      />
+      {/* Gemini Live Voice & Vision Overlay (Lazy-loaded) */}
+      {liveOpen && (
+        <Suspense fallback={null}>
+          <LiveVoiceOverlay
+            open={liveOpen}
+            settings={settings}
+            systemInstruction={liveSystemInstruction}
+            onCloseAndSave={handleLiveCloseAndSave}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };
