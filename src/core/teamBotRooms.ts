@@ -1,4 +1,4 @@
-export type TeamBotCoordinationMode = 'mention' | 'debate' | 'handoff';
+export type TeamBotCoordinationMode = 'mention' | 'debate' | 'handoff' | 'foreman';
 
 export interface BotMemoryEntry {
   id: string;
@@ -63,8 +63,27 @@ export interface TeamBotRoom {
 
 export interface PlannedBotTurn {
   bot: TeamBotProfile;
-  roleInTurn: 'mentioned' | 'primary' | 'debater' | 'synthesizer' | 'handoff_target';
+  roleInTurn: 'mentioned' | 'primary' | 'debater' | 'synthesizer' | 'handoff_target' | 'foreman_dispatcher';
   handoffMeta?: TeamBotHandoffMeta;
+}
+
+export function evaluateRoomBotCapacity(botCount: number): {
+  optimal: boolean;
+  label: string;
+  hint: string;
+} {
+  if (botCount <= 3) {
+    return {
+      optimal: true,
+      label: `${botCount}/3 Bot (Tối ưu)`,
+      hint: 'Đạt chuẩn One-Bot-One-Job (≤ 3 Bot mỗi phòng để giữ tập trung & giảm nhiễu).',
+    };
+  }
+  return {
+    optimal: false,
+    label: `${botCount} Bot (Gợi ý tối ưu ≤ 3)`,
+    hint: 'Phòng đang có trên 3 Bot — nên giữ tối đa 3 Bot chuyên trách + Foreman điều phối để phản hồi sắc nét nhất.',
+  };
 }
 
 export function normalizeBotHandle(raw: string): string {
@@ -318,6 +337,28 @@ export function routeRoomTurn(params: {
     return turns;
   }
 
+  // Foreman Dispatcher Mode (Grok Bot V5): Pure coordinator reads request & @mentions right specialist (no direct tool execution)
+  if (params.mode === 'foreman') {
+    const explicitTarget = mentioned.find((b) => b.id !== primaryBot.id) ?? null;
+    const inferred = selectBestSpecialistForHandoff(params.text, roomBots, primaryBot);
+    const chosen = explicitTarget ?? inferred.target ?? roomBots.find((b) => b.id !== primaryBot.id) ?? null;
+    if (!chosen) {
+      return [{ bot: primaryBot, roleInTurn: 'foreman_dispatcher' }];
+    }
+    const foremanMeta: TeamBotHandoffMeta = {
+      fromHandle: primaryBot.handle,
+      toHandle: chosen.handle,
+      reason: explicitTarget
+        ? `Foreman phân việc trực tiếp cho ${chosen.handle}`
+        : `Foreman phân việc theo chuyên môn "${chosen.specialty}" (${inferred.matchedKeywords.join(', ') || 'phù hợp nhất'})`,
+      contextSummary: `Foreman điều phối thuần (không cầm tool) · Yêu cầu: "${params.text.trim().slice(0, 160)}"`,
+    };
+    return [
+      { bot: primaryBot, roleInTurn: 'foreman_dispatcher', handoffMeta: foremanMeta },
+      { bot: chosen, roleInTurn: 'handoff_target', handoffMeta: foremanMeta },
+    ];
+  }
+
   // Auto Handoff: Primary Bot evaluates and hands off to the best-matching specialist (or mentioned specialist)
   const explicitTarget = mentioned.find((b) => b.id !== primaryBot.id) ?? null;
   const inferred = selectBestSpecialistForHandoff(params.text, roomBots, primaryBot);
@@ -388,15 +429,17 @@ export function buildBotTurnSystemPrompt(params: {
       : '(Chưa có ký ức riêng)';
 
   const roleDirective =
-    roleInTurn === 'debater'
-      ? 'Vai trò trong phiên: Thành viên Hội đồng Phản biện. Đưa góc nhìn sắc bén theo đúng chuyên môn hẹp của bạn và phản biện trực tiếp nếu thấy điểm yếu từ các Bot phát biểu trước (trình bày gọn 4–6 gạch đầu dòng).'
-      : roleInTurn === 'synthesizer'
-        ? 'Vai trò trong phiên: Primary Bot Tổng hợp. Đối chiếu toàn bộ ý kiến phản biện chéo ở trên, phân giải mâu thuẫn và chốt 1 phương án hành động cuối cùng kèm các bước ưu tiên.'
-        : roleInTurn === 'handoff_target' && handoffMeta
-          ? `Vai trò trong phiên: Nhận bàn giao tự động từ ${handoffMeta.fromHandle}. Lý do bàn giao: ${handoffMeta.reason}. Tập trung giải quyết triệt để phần chuyên môn của bạn.`
-          : roleInTurn === 'primary' && handoffMeta
-            ? `Vai trò trong phiên: Primary Bot điều phối. Tóm tắt nhanh ngữ cảnh trong 2–3 câu và bàn giao rõ ràng sang ${handoffMeta.toHandle} (${handoffMeta.reason}).`
-            : 'Vai trò trong phiên: Trả lời trực tiếp yêu cầu trong phòng chat theo đúng chuyên môn của bạn.';
+    roleInTurn === 'foreman_dispatcher' && handoffMeta
+      ? `Vai trò trong phiên: Dispatcher Bot (Foreman thuần điều phối — KHÔNG tự chạy công cụ). Tóm tắt yêu cầu trong 2 câu, chia rõ tiêu chí nghiệm thu và @mention giao việc cho ${handoffMeta.toHandle}.`
+      : roleInTurn === 'debater'
+        ? 'Vai trò trong phiên: Thành viên Hội đồng Phản biện. Đưa góc nhìn sắc bén theo đúng chuyên môn hẹp của bạn và phản biện trực tiếp nếu thấy điểm yếu từ các Bot phát biểu trước (trình bày gọn 4–6 gạch đầu dòng).'
+        : roleInTurn === 'synthesizer'
+          ? 'Vai trò trong phiên: Primary Bot Tổng hợp. Đối chiếu toàn bộ ý kiến phản biện chéo ở trên, phân giải mâu thuẫn và chốt 1 phương án hành động cuối cùng kèm các bước ưu tiên.'
+          : roleInTurn === 'handoff_target' && handoffMeta
+            ? `Vai trò trong phiên: Nhận bàn giao tự động từ ${handoffMeta.fromHandle}. Lý do bàn giao: ${handoffMeta.reason}. Tập trung giải quyết triệt để phần chuyên môn của bạn.`
+            : roleInTurn === 'primary' && handoffMeta
+              ? `Vai trò trong phiên: Primary Bot điều phối. Tóm tắt nhanh ngữ cảnh trong 2–3 câu và bàn giao rõ ràng sang ${handoffMeta.toHandle} (${handoffMeta.reason}).`
+              : 'Vai trò trong phiên: Trả lời trực tiếp yêu cầu trong phòng chat theo đúng chuyên môn của bạn.';
 
   const priorBlock =
     priorTurnSummaries.length > 0

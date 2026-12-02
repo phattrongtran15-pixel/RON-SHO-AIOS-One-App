@@ -18,6 +18,25 @@ import {
   OperationType,
 } from '../lib/firebase';
 import type {
+  LocalAgentCheckpoint,
+  LocalAgentFileDiff,
+  LocalAgentPlanStep,
+  LocalAgentTask,
+  LocalAgentTaskStatus,
+  LocalAgentTerminalLine,
+  LocalApprovalPolicy,
+  LocalSandboxMode,
+} from './localPcAgent';
+import {
+  normalizeBotHandle,
+  type BotMemoryEntry,
+  type TeamBotCoordinationMode,
+  type TeamBotHandoffMeta,
+  type TeamBotProfile,
+  type TeamBotRoom,
+  type TeamBotRoomMessage,
+} from './teamBotRooms';
+import type {
   ChatMessage,
   MediaAsset,
   PageVersion,
@@ -35,6 +54,9 @@ export interface CloudWorkspaceSnapshot {
   mediaAssets: MediaAsset[];
   pipelines?: Pipeline[];
   triggers?: TriggerItem[];
+  teamBots?: TeamBotProfile[];
+  teamBotRooms?: TeamBotRoom[];
+  localAgentTasks?: LocalAgentTask[];
 }
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]+$/;
@@ -145,14 +167,35 @@ export async function fetchCloudWorkspace(user: User): Promise<CloudWorkspaceSna
   const sessionsPath = `users/${uid}/sessions`;
   const mediaPath = `users/${uid}/media_assets`;
   const automationsPath = `users/${uid}/automations`;
+  const teamBotsPath = `users/${uid}/team_bots`;
+  const teamBotRoomsPath = `users/${uid}/team_bot_rooms`;
+  const localAgentTasksPath = `users/${uid}/local_agent_tasks`;
 
   try {
-    const [projSnap, pageSnap, sessSnap, mediaSnap, autoSnap] = await Promise.all([
+    const [
+      projSnap,
+      pageSnap,
+      sessSnap,
+      mediaSnap,
+      autoSnap,
+      botsSnap,
+      roomsSnap,
+      tasksSnap,
+    ] = await Promise.all([
       getDocs(query(collection(firestoreDb, projectsPath), where('ownerId', '==', uid))),
       getDocs(query(collection(firestoreDb, pagesPath), where('ownerId', '==', uid))),
       getDocs(query(collection(firestoreDb, sessionsPath), where('ownerId', '==', uid))),
       getDocs(query(collection(firestoreDb, mediaPath), where('ownerId', '==', uid))),
       getDocs(query(collection(firestoreDb, automationsPath), where('ownerId', '==', uid))).catch(
+        () => null,
+      ),
+      getDocs(query(collection(firestoreDb, teamBotsPath), where('ownerId', '==', uid))).catch(
+        () => null,
+      ),
+      getDocs(query(collection(firestoreDb, teamBotRoomsPath), where('ownerId', '==', uid))).catch(
+        () => null,
+      ),
+      getDocs(query(collection(firestoreDb, localAgentTasksPath), where('ownerId', '==', uid))).catch(
         () => null,
       ),
     ]);
@@ -257,7 +300,44 @@ export async function fetchCloudWorkspace(user: User): Promise<CloudWorkspaceSna
       }
     }
 
-    return { projects, pages, sessions, mediaAssets, pipelines, triggers };
+    const teamBots: TeamBotProfile[] = botsSnap
+      ? botsSnap.docs.map((d) => {
+          const data = d.data();
+          const createdAt = Number(data.createdAt) || Date.now();
+          knownCreatedAt.set(`${teamBotsPath}/${d.id}`, createdAt);
+          return parseCloudTeamBot(d.id, data);
+        })
+      : [];
+
+    const teamBotRooms: TeamBotRoom[] = roomsSnap
+      ? roomsSnap.docs.map((d) => {
+          const data = d.data();
+          const createdAt = Number(data.createdAt) || Date.now();
+          knownCreatedAt.set(`${teamBotRoomsPath}/${d.id}`, createdAt);
+          return parseCloudTeamBotRoom(d.id, data);
+        })
+      : [];
+
+    const localAgentTasks: LocalAgentTask[] = tasksSnap
+      ? tasksSnap.docs.map((d) => {
+          const data = d.data();
+          const createdAt = Number(data.createdAt) || Date.now();
+          knownCreatedAt.set(`${localAgentTasksPath}/${d.id}`, createdAt);
+          return parseCloudLocalAgentTask(d.id, data);
+        })
+      : [];
+
+    return {
+      projects,
+      pages,
+      sessions,
+      mediaAssets,
+      pipelines,
+      triggers,
+      teamBots,
+      teamBotRooms,
+      localAgentTasks,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, `users/${uid}`);
   }
@@ -510,3 +590,499 @@ export async function deleteAutomationFromCloud(user: User | null, itemId: strin
     handleFirestoreError(error, OperationType.DELETE, docPath);
   }
 }
+
+// =============================================================================
+// Team Bots, Multi-Bot Group Chat Rooms & Local PC Agent Cloud Sync (Firestore)
+// =============================================================================
+
+function sanitizeStringList(items: string[] | undefined, maxItems: number, maxLen: number): string[] {
+  if (!Array.isArray(items)) return [];
+  return items
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim().slice(0, maxLen))
+    .slice(0, maxItems);
+}
+
+function sanitizeBotMemoriesForFirestore(memories: BotMemoryEntry[] | undefined): Array<{
+  id: string;
+  content: string;
+  source: 'manual' | 'learned';
+  pinned: boolean;
+  createdAt: number;
+}> {
+  if (!Array.isArray(memories)) return [];
+  return memories.slice(0, 20).map((m) => ({
+    id: sanitizeFirestoreId(m.id || `mem_${Date.now()}`),
+    content: (m.content || '').trim().slice(0, 320),
+    source: m.source === 'learned' ? 'learned' : 'manual',
+    pinned: Boolean(m.pinned),
+    createdAt: Number(m.createdAt) || Date.now(),
+  }));
+}
+
+function parseCloudTeamBot(docId: string, data: Record<string, unknown>): TeamBotProfile {
+  const createdAt = Number(data.createdAt) || Date.now();
+  const rawMemories = Array.isArray(data.memories) ? data.memories : [];
+  const memories: BotMemoryEntry[] = rawMemories
+    .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+    .slice(0, 20)
+    .map((m, idx) => ({
+      id: String(m.id || `mem_${createdAt}_${idx}`),
+      content: String(m.content || ''),
+      source: m.source === 'learned' ? 'learned' : 'manual',
+      pinned: Boolean(m.pinned),
+      createdAt: Number(m.createdAt) || createdAt,
+    }));
+
+  return {
+    id: String(data.id || docId),
+    name: String(data.name || 'Bot Chuyên trách'),
+    handle: normalizeBotHandle(String(data.handle || '@bot')),
+    specialty: String(data.specialty || ''),
+    description: String(data.description || ''),
+    isPrimary: Boolean(data.isPrimary),
+    systemPrompt: String(data.systemPrompt || ''),
+    keywords: Array.isArray(data.keywords) ? data.keywords.map(String) : [],
+    allowedTools: Array.isArray(data.allowedTools) ? data.allowedTools.map(String) : [],
+    attachedDocIds: Array.isArray(data.attachedDocIds) ? data.attachedDocIds.map(String) : [],
+    credentialsScope: String(data.credentialsScope || 'workspace:read'),
+    memories,
+    createdAt,
+    updatedAt: Number(data.updatedAt) || createdAt,
+  };
+}
+
+function sanitizeRoomMessagesForFirestore(messages: TeamBotRoomMessage[] | undefined): Array<{
+  id: string;
+  senderType: 'user' | 'bot' | 'system';
+  botId: string;
+  botHandle: string;
+  botName: string;
+  botSpecialty: string;
+  content: string;
+  modeUsed: TeamBotCoordinationMode | '';
+  memoryUsedCount: number;
+  handoff: TeamBotHandoffMeta | null;
+  modelUsed: string;
+  error: string;
+  createdAt: number;
+}> {
+  if (!Array.isArray(messages)) return [];
+  return messages.slice(-80).map((m) => ({
+    id: sanitizeFirestoreId(m.id || `rmsg_${Date.now()}`),
+    senderType: m.senderType === 'user' || m.senderType === 'bot' ? m.senderType : 'system',
+    botId: sanitizeOptionalId(m.botId),
+    botHandle: (m.botHandle || '').slice(0, 64),
+    botName: (m.botName || '').slice(0, 120),
+    botSpecialty: (m.botSpecialty || '').slice(0, 160),
+    content: (m.content || '').slice(0, 4000),
+    modeUsed:
+      m.modeUsed === 'mention' || m.modeUsed === 'debate' || m.modeUsed === 'handoff'
+        ? m.modeUsed
+        : '',
+    memoryUsedCount: Number(m.memoryUsedCount) || 0,
+    handoff: m.handoff
+      ? {
+          fromHandle: (m.handoff.fromHandle || '').slice(0, 64),
+          toHandle: (m.handoff.toHandle || '').slice(0, 64),
+          reason: (m.handoff.reason || '').slice(0, 300),
+          contextSummary: (m.handoff.contextSummary || '').slice(0, 400),
+        }
+      : null,
+    modelUsed: (m.modelUsed || '').slice(0, 80),
+    error: (m.error || '').slice(0, 500),
+    createdAt: Number(m.createdAt) || Date.now(),
+  }));
+}
+
+function parseCloudTeamBotRoom(docId: string, data: Record<string, unknown>): TeamBotRoom {
+  const createdAt = Number(data.createdAt) || Date.now();
+  const rawMode = String(data.coordinationMode || 'debate');
+  const coordinationMode: TeamBotCoordinationMode =
+    rawMode === 'mention' || rawMode === 'handoff' ? rawMode : 'debate';
+  const rawMsgs = Array.isArray(data.messages) ? data.messages : [];
+  const messages: TeamBotRoomMessage[] = rawMsgs
+    .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+    .slice(-80)
+    .map((m, idx) => {
+      const rawHandoff = m.handoff && typeof m.handoff === 'object' ? (m.handoff as Record<string, unknown>) : null;
+      const modeVal = String(m.modeUsed || '');
+      return {
+        id: String(m.id || `rmsg_${createdAt}_${idx}`),
+        senderType: m.senderType === 'user' || m.senderType === 'bot' ? m.senderType : 'system',
+        botId: m.botId ? String(m.botId) : undefined,
+        botHandle: m.botHandle ? String(m.botHandle) : undefined,
+        botName: m.botName ? String(m.botName) : undefined,
+        botSpecialty: m.botSpecialty ? String(m.botSpecialty) : undefined,
+        content: String(m.content || ''),
+        modeUsed:
+          modeVal === 'mention' || modeVal === 'debate' || modeVal === 'handoff'
+            ? (modeVal as TeamBotCoordinationMode)
+            : undefined,
+        memoryUsedCount: typeof m.memoryUsedCount === 'number' ? m.memoryUsedCount : undefined,
+        handoff: rawHandoff
+          ? {
+              fromHandle: String(rawHandoff.fromHandle || ''),
+              toHandle: String(rawHandoff.toHandle || ''),
+              reason: String(rawHandoff.reason || ''),
+              contextSummary: String(rawHandoff.contextSummary || ''),
+            }
+          : undefined,
+        modelUsed: m.modelUsed ? String(m.modelUsed) : undefined,
+        error: m.error ? String(m.error) : undefined,
+        createdAt: Number(m.createdAt) || createdAt,
+      };
+    });
+
+  return {
+    id: String(data.id || docId),
+    name: String(data.name || 'Phòng Chat Đội Bot'),
+    topic: String(data.topic || ''),
+    projectId: data.projectId ? String(data.projectId) : null,
+    botIds: Array.isArray(data.botIds) ? data.botIds.map(String) : [],
+    coordinationMode,
+    pinned: Boolean(data.pinned),
+    messages,
+    createdAt,
+    updatedAt: Number(data.updatedAt) || createdAt,
+  };
+}
+
+function sanitizePlanStepsForFirestore(steps: LocalAgentPlanStep[] | undefined) {
+  if (!Array.isArray(steps)) return [];
+  return steps.slice(0, 40).map((s) => ({
+    id: sanitizeFirestoreId(s.id || `step_${Date.now()}`),
+    title: (s.title || '').slice(0, 200),
+    command: (s.command || '').slice(0, 500),
+    status: s.status || 'pending',
+    hmacReceiptId: (s.hmacReceiptId || '').slice(0, 64),
+  }));
+}
+
+function sanitizeFileDiffsForFirestore(diffs: LocalAgentFileDiff[] | undefined) {
+  if (!Array.isArray(diffs)) return [];
+  return diffs.slice(0, 20).map((d) => ({
+    path: (d.path || '').slice(0, 300),
+    beforeContent: (d.beforeContent || '').slice(0, 12000),
+    afterContent: (d.afterContent || '').slice(0, 12000),
+    updatedAt: Number(d.updatedAt) || Date.now(),
+  }));
+}
+
+function sanitizeTerminalLogForFirestore(lines: LocalAgentTerminalLine[] | undefined) {
+  if (!Array.isArray(lines)) return [];
+  return lines.slice(-120).map((l) => ({
+    id: sanitizeFirestoreId(l.id || `term_${Date.now()}`),
+    stream: l.stream || 'system',
+    text: (l.text || '').slice(0, 2000),
+    timestamp: Number(l.timestamp) || Date.now(),
+  }));
+}
+
+function sanitizeCheckpointsForFirestore(checkpoints: LocalAgentCheckpoint[] | undefined) {
+  if (!Array.isArray(checkpoints)) return [];
+  return checkpoints.slice(0, 15).map((cp) => ({
+    id: sanitizeFirestoreId(cp.id || `chk_${Date.now()}`),
+    label: (cp.label || 'Checkpoint').slice(0, 160),
+    status: cp.status || 'planning',
+    planSteps: sanitizePlanStepsForFirestore(cp.planSteps).slice(0, 20),
+    fileDiffs: sanitizeFileDiffsForFirestore(cp.fileDiffs).slice(0, 8),
+    terminalCount: Number(cp.terminalCount) || 0,
+    createdAt: Number(cp.createdAt) || Date.now(),
+  }));
+}
+
+function parseCloudLocalAgentTask(docId: string, data: Record<string, unknown>): LocalAgentTask {
+  const createdAt = Number(data.createdAt) || Date.now();
+  const rawStatus = String(data.status || 'planning');
+  const status: LocalAgentTaskStatus =
+    rawStatus === 'awaiting_approval' ||
+    rawStatus === 'running' ||
+    rawStatus === 'paused' ||
+    rawStatus === 'completed' ||
+    rawStatus === 'error'
+      ? rawStatus
+      : 'planning';
+  const rawSandbox = String(data.sandboxMode || 'workspace_write');
+  const sandboxMode: LocalSandboxMode =
+    rawSandbox === 'read_only' || rawSandbox === 'full_access_supervised'
+      ? rawSandbox
+      : 'workspace_write';
+  const rawPolicy = String(data.approvalPolicy || 'auto_read_only');
+  const approvalPolicy: LocalApprovalPolicy =
+    rawPolicy === 'ask_every_command' || rawPolicy === 'bounded_auto'
+      ? rawPolicy
+      : 'auto_read_only';
+
+  const parseSteps = (arr: unknown): LocalAgentPlanStep[] =>
+    Array.isArray(arr)
+      ? arr
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+          .slice(0, 40)
+          .map((s, i) => ({
+            id: String(s.id || `step_${i}`),
+            title: String(s.title || ''),
+            command: String(s.command || ''),
+            status: (String(s.status || 'pending') as LocalAgentPlanStep['status']),
+            hmacReceiptId: s.hmacReceiptId ? String(s.hmacReceiptId) : undefined,
+          }))
+      : [];
+
+  const parseDiffs = (arr: unknown): LocalAgentFileDiff[] =>
+    Array.isArray(arr)
+      ? arr
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+          .slice(0, 20)
+          .map((d) => ({
+            path: String(d.path || ''),
+            beforeContent: String(d.beforeContent || ''),
+            afterContent: String(d.afterContent || ''),
+            updatedAt: Number(d.updatedAt) || createdAt,
+          }))
+      : [];
+
+  const terminalLog: LocalAgentTerminalLine[] = Array.isArray(data.terminalLog)
+    ? data.terminalLog
+        .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+        .slice(-120)
+        .map((l, i) => ({
+          id: String(l.id || `term_${i}`),
+          stream: (String(l.stream || 'system') as LocalAgentTerminalLine['stream']),
+          text: String(l.text || ''),
+          timestamp: Number(l.timestamp) || createdAt,
+        }))
+    : [];
+
+  const checkpoints: LocalAgentCheckpoint[] = Array.isArray(data.checkpoints)
+    ? data.checkpoints
+        .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+        .slice(0, 15)
+        .map((cp, i) => ({
+          id: String(cp.id || `chk_${i}`),
+          label: String(cp.label || 'Checkpoint'),
+          status: (String(cp.status || 'planning') as LocalAgentTaskStatus),
+          planSteps: parseSteps(cp.planSteps),
+          fileDiffs: parseDiffs(cp.fileDiffs),
+          terminalCount: Number(cp.terminalCount) || 0,
+          createdAt: Number(cp.createdAt) || createdAt,
+        }))
+    : [];
+
+  return {
+    id: String(data.id || docId),
+    title: String(data.title || 'Tác vụ Local PC Agent'),
+    projectId: data.projectId ? String(data.projectId) : null,
+    workingDirectory: String(data.workingDirectory || ''),
+    status,
+    sandboxMode,
+    approvalPolicy,
+    planSteps: parseSteps(data.planSteps),
+    terminalLog,
+    fileDiffs: parseDiffs(data.fileDiffs),
+    checkpoints,
+    lastError: data.lastError ? String(data.lastError) : null,
+    createdAt,
+    updatedAt: Number(data.updatedAt) || createdAt,
+  };
+}
+
+export async function syncTeamBotToCloud(
+  user: User | null,
+  bot: TeamBotProfile,
+): Promise<void> {
+  if (!user || !user.emailVerified) return;
+  const uid = sanitizeFirestoreId(user.uid);
+  const id = sanitizeFirestoreId(bot.id);
+  const docPath = `users/${uid}/team_bots/${id}`;
+
+  await ensureUserProfile(user);
+  const createdAt = knownCreatedAt.get(docPath) ?? (Number(bot.createdAt) || Date.now());
+  knownCreatedAt.set(docPath, createdAt);
+
+  try {
+    await setDoc(doc(firestoreDb, 'users', uid, 'team_bots', id), {
+      id,
+      ownerId: uid,
+      name: (bot.name || 'Bot Chuyên trách').trim().slice(0, 120) || 'Bot Chuyên trách',
+      handle: normalizeBotHandle(bot.handle).slice(0, 64),
+      specialty: (bot.specialty || '').slice(0, 160),
+      description: (bot.description || '').slice(0, 500),
+      isPrimary: Boolean(bot.isPrimary),
+      systemPrompt: (bot.systemPrompt || '').slice(0, 4000),
+      keywords: sanitizeStringList(bot.keywords, 20, 40),
+      allowedTools: sanitizeStringList(bot.allowedTools, 20, 64),
+      attachedDocIds: (bot.attachedDocIds ?? [])
+        .map((d) => sanitizeOptionalId(d))
+        .filter(Boolean)
+        .slice(0, 20),
+      credentialsScope: (bot.credentialsScope || 'workspace:read').slice(0, 64),
+      memories: sanitizeBotMemoriesForFirestore(bot.memories),
+      createdAt,
+      updatedAt: Number(bot.updatedAt) || Date.now(),
+      syncedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function deleteTeamBotFromCloud(
+  user: User | null,
+  botId: string,
+): Promise<void> {
+  if (!user || !user.emailVerified) return;
+  const uid = sanitizeFirestoreId(user.uid);
+  const id = sanitizeFirestoreId(botId);
+  const docPath = `users/${uid}/team_bots/${id}`;
+
+  try {
+    await deleteDoc(doc(firestoreDb, 'users', uid, 'team_bots', id));
+    knownCreatedAt.delete(docPath);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
+export async function syncTeamBotRoomToCloud(
+  user: User | null,
+  room: TeamBotRoom,
+): Promise<void> {
+  if (!user || !user.emailVerified) return;
+  const uid = sanitizeFirestoreId(user.uid);
+  const id = sanitizeFirestoreId(room.id);
+  const docPath = `users/${uid}/team_bot_rooms/${id}`;
+
+  await ensureUserProfile(user);
+  const createdAt = knownCreatedAt.get(docPath) ?? (Number(room.createdAt) || Date.now());
+  knownCreatedAt.set(docPath, createdAt);
+
+  try {
+    await setDoc(doc(firestoreDb, 'users', uid, 'team_bot_rooms', id), {
+      id,
+      ownerId: uid,
+      projectId: sanitizeOptionalId(room.projectId),
+      name: (room.name || 'Phòng Chat Đội Bot').trim().slice(0, 160) || 'Phòng Chat Đội Bot',
+      topic: (room.topic || '').slice(0, 500),
+      botIds: (room.botIds ?? [])
+        .map((bid) => sanitizeOptionalId(bid))
+        .filter(Boolean)
+        .slice(0, 20),
+      coordinationMode:
+        room.coordinationMode === 'mention' || room.coordinationMode === 'handoff'
+          ? room.coordinationMode
+          : 'debate',
+      pinned: Boolean(room.pinned),
+      messages: sanitizeRoomMessagesForFirestore(room.messages),
+      createdAt,
+      updatedAt: Number(room.updatedAt) || Date.now(),
+      syncedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function deleteTeamBotRoomFromCloud(
+  user: User | null,
+  roomId: string,
+): Promise<void> {
+  if (!user || !user.emailVerified) return;
+  const uid = sanitizeFirestoreId(user.uid);
+  const id = sanitizeFirestoreId(roomId);
+  const docPath = `users/${uid}/team_bot_rooms/${id}`;
+
+  try {
+    await deleteDoc(doc(firestoreDb, 'users', uid, 'team_bot_rooms', id));
+    knownCreatedAt.delete(docPath);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
+export async function syncLocalAgentTaskToCloud(
+  user: User | null,
+  task: LocalAgentTask,
+): Promise<void> {
+  if (!user || !user.emailVerified) return;
+  const uid = sanitizeFirestoreId(user.uid);
+  const id = sanitizeFirestoreId(task.id);
+  const docPath = `users/${uid}/local_agent_tasks/${id}`;
+
+  await ensureUserProfile(user);
+  const createdAt = knownCreatedAt.get(docPath) ?? (Number(task.createdAt) || Date.now());
+  knownCreatedAt.set(docPath, createdAt);
+
+  try {
+    await setDoc(doc(firestoreDb, 'users', uid, 'local_agent_tasks', id), {
+      id,
+      ownerId: uid,
+      projectId: sanitizeOptionalId(task.projectId),
+      title: (task.title || 'Tác vụ PC').trim().slice(0, 200) || 'Tác vụ PC',
+      workingDirectory: (task.workingDirectory || '').slice(0, 500),
+      status:
+        task.status === 'awaiting_approval' ||
+        task.status === 'running' ||
+        task.status === 'paused' ||
+        task.status === 'completed' ||
+        task.status === 'error'
+          ? task.status
+          : 'planning',
+      sandboxMode: task.sandboxMode || 'workspace_write',
+      approvalPolicy: task.approvalPolicy || 'auto_read_only',
+      planSteps: sanitizePlanStepsForFirestore(task.planSteps),
+      terminalLog: sanitizeTerminalLogForFirestore(task.terminalLog),
+      fileDiffs: sanitizeFileDiffsForFirestore(task.fileDiffs),
+      checkpoints: sanitizeCheckpointsForFirestore(task.checkpoints),
+      lastError: (task.lastError || '').slice(0, 1000),
+      createdAt,
+      updatedAt: Number(task.updatedAt) || Date.now(),
+      syncedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function deleteLocalAgentTaskFromCloud(
+  user: User | null,
+  taskId: string,
+): Promise<void> {
+  if (!user || !user.emailVerified) return;
+  const uid = sanitizeFirestoreId(user.uid);
+  const id = sanitizeFirestoreId(taskId);
+  const docPath = `users/${uid}/local_agent_tasks/${id}`;
+
+  try {
+    await deleteDoc(doc(firestoreDb, 'users', uid, 'local_agent_tasks', id));
+    knownCreatedAt.delete(docPath);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
+export function subscribeCloudTeamBotRooms(
+  user: User,
+  onRooms: (rooms: TeamBotRoom[]) => void,
+): Unsubscribe {
+  if (!user.emailVerified) return () => {};
+  const uid = sanitizeFirestoreId(user.uid);
+  const roomsPath = `users/${uid}/team_bot_rooms`;
+  const q = query(collection(firestoreDb, roomsPath), where('ownerId', '==', uid));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const nextRooms = snapshot.docs.map((d) => {
+        const data = d.data();
+        const createdAt = Number(data.createdAt) || Date.now();
+        knownCreatedAt.set(`${roomsPath}/${d.id}`, createdAt);
+        return parseCloudTeamBotRoom(d.id, data);
+      });
+      onRooms(nextRooms);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, roomsPath);
+    },
+  );
+}
+

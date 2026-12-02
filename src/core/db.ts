@@ -6,6 +6,7 @@ import type {
   AppSettings,
   ArtifactItem,
   AuditLog,
+  BrowserBookmarkItem,
   ContextBlock,
   MediaAsset,
   Pipeline,
@@ -32,6 +33,36 @@ import {
   createStarterLocalAgentTasks,
   type LocalAgentTask,
 } from './localPcAgent';
+import {
+  createStarterCustomAgents,
+  createStarterKnowledgeQueue,
+  createStarterQuickTasks,
+  createStarterSeriesCampaigns,
+  type CustomAgentProfile,
+  type KnowledgeQueueItem,
+  type QuickDropTask,
+  type SeriesCampaign,
+} from './customAgentsSeries';
+import {
+  createStarterConnectorPolicies,
+  createStarterJsonHooks,
+  redactVaultForExport,
+  type JsonHookRule,
+  type ToolConnectorPolicy,
+  type VaultSecretItem,
+} from './securityGovernanceV5';
+import {
+  createStarterExperienceLedger,
+  createStarterSkillTreeNodes,
+  type ExperienceLedgerEntry,
+  type SkillTreeNode,
+} from './experienceSkillTree';
+import {
+  createStarterGdplPatterns,
+  createStarterGenAutomationRuns,
+  type GdplPattern,
+  type GenAutomationRun,
+} from './genAutomationLedger';
 
 export class RonShoDB extends Dexie {
   pages!: Table<WorkspacePage, string>;
@@ -53,6 +84,18 @@ export class RonShoDB extends Dexie {
   team_bots!: Table<TeamBotProfile, string>;
   team_bot_rooms!: Table<TeamBotRoom, string>;
   local_agent_tasks!: Table<LocalAgentTask, string>;
+  custom_agents!: Table<CustomAgentProfile, string>;
+  series_campaigns!: Table<SeriesCampaign, string>;
+  quick_tasks!: Table<QuickDropTask, string>;
+  knowledge_queue!: Table<KnowledgeQueueItem, string>;
+  connector_policies!: Table<ToolConnectorPolicy, string>;
+  vault_secrets!: Table<VaultSecretItem, string>;
+  json_hooks!: Table<JsonHookRule, string>;
+  experience_ledger!: Table<ExperienceLedgerEntry, string>;
+  skill_tree_nodes!: Table<SkillTreeNode, string>;
+  gen_automation_runs!: Table<GenAutomationRun, string>;
+  gdpl_patterns!: Table<GdplPattern, string>;
+  browser_bookmarks!: Table<BrowserBookmarkItem, string>;
 
   constructor() {
     super('RON_SHO_ONE_APP_DB');
@@ -140,6 +183,67 @@ export class RonShoDB extends Dexie {
       team_bot_rooms: 'id, projectId, pinned, updatedAt',
       local_agent_tasks: 'id, projectId, status, updatedAt',
     });
+    this.version(6).stores({
+      pages: 'id, projectId, pinned, updatedAt, createdAt',
+      sessions: 'id, projectId, pinned, updatedAt, createdAt',
+      projects: 'id, name, updatedAt, createdAt',
+      artifacts: 'id, sessionId, messageId, updatedAt',
+      sources: 'id, projectId, enabled, createdAt',
+      roles: 'id, name, isDefault, createdAt',
+      contexts: 'id, title, enabledByDefault, createdAt',
+      commands: 'id, trigger, createdAt',
+      pipelines: 'id, name, updatedAt',
+      pipeline_runs: 'id, pipelineId, createdAt',
+      triggers: 'id, name, createdAt',
+      audit_logs: 'id, decision, timestamp',
+      settings: 'id',
+      media_assets: 'id, kind, createdAt',
+      learning_sessions: 'id, status, updatedAt, startedAt',
+      workforce_state: 'id',
+      team_bots: 'id, handle, isPrimary, createdAt, updatedAt',
+      team_bot_rooms: 'id, projectId, pinned, updatedAt',
+      local_agent_tasks: 'id, projectId, status, updatedAt',
+      custom_agents: 'id, handle, defaultMode, updatedAt',
+      series_campaigns: 'id, projectId, agentId, updatedAt',
+      quick_tasks: 'id, projectId, priority, status, updatedAt',
+      knowledge_queue: 'id, agentId, status, createdAt',
+      connector_policies: 'id, toolKey, state, updatedAt',
+      vault_secrets: 'id, category, updatedAt',
+      json_hooks: 'id, event, enabled, updatedAt',
+    });
+    this.version(7).stores({
+      pages: 'id, projectId, pinned, updatedAt, createdAt',
+      sessions: 'id, projectId, pinned, updatedAt, createdAt',
+      projects: 'id, name, updatedAt, createdAt',
+      artifacts: 'id, sessionId, messageId, updatedAt',
+      sources: 'id, projectId, enabled, createdAt',
+      roles: 'id, name, isDefault, createdAt',
+      contexts: 'id, title, enabledByDefault, createdAt',
+      commands: 'id, trigger, createdAt',
+      pipelines: 'id, name, updatedAt',
+      pipeline_runs: 'id, pipelineId, createdAt',
+      triggers: 'id, name, createdAt',
+      audit_logs: 'id, decision, timestamp',
+      settings: 'id',
+      media_assets: 'id, kind, createdAt',
+      learning_sessions: 'id, status, updatedAt, startedAt',
+      workforce_state: 'id',
+      team_bots: 'id, handle, isPrimary, createdAt, updatedAt',
+      team_bot_rooms: 'id, projectId, pinned, updatedAt',
+      local_agent_tasks: 'id, projectId, status, updatedAt',
+      custom_agents: 'id, handle, defaultMode, updatedAt',
+      series_campaigns: 'id, projectId, agentId, updatedAt',
+      quick_tasks: 'id, projectId, priority, status, updatedAt',
+      knowledge_queue: 'id, agentId, status, createdAt',
+      connector_policies: 'id, toolKey, state, updatedAt',
+      vault_secrets: 'id, category, updatedAt',
+      json_hooks: 'id, event, enabled, updatedAt',
+      experience_ledger: 'id, kind, skill_id, pillar, createdAt',
+      skill_tree_nodes: 'id, skill_id, pillar, level, updatedAt',
+      gen_automation_runs: 'run_id, source, pillar, status, createdAt',
+      gdpl_patterns: 'pattern_id, enforcement, enabled, createdAt',
+      browser_bookmarks: 'id, category, updatedAt',
+    });
   }
 }
 
@@ -153,6 +257,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   fontSize: 'md',
   uiDensity: 'comfortable',
   interfaceLayout: 'knowledge',
+  motionPreference: 'smooth',
   sendKey: 'enter',
   messageQueueMode: 'immediate',
   localPermissionMode: 'ask',
@@ -601,6 +706,75 @@ async function seedAndNormalizeDatabase(): Promise<void> {
   if (localTaskCount === 0) {
     await db.local_agent_tasks.bulkPut(createStarterLocalAgentTasks(now));
   }
+  const customAgentCount = await db.custom_agents.count();
+  if (customAgentCount === 0) {
+    await db.custom_agents.bulkPut(createStarterCustomAgents(now));
+  }
+  const seriesCount = await db.series_campaigns.count();
+  if (seriesCount === 0) {
+    await db.series_campaigns.bulkPut(createStarterSeriesCampaigns(now));
+  }
+  const quickTaskCount = await db.quick_tasks.count();
+  if (quickTaskCount === 0) {
+    await db.quick_tasks.bulkPut(createStarterQuickTasks(now));
+  }
+  const knowledgeCount = await db.knowledge_queue.count();
+  if (knowledgeCount === 0) {
+    await db.knowledge_queue.bulkPut(createStarterKnowledgeQueue(now));
+  }
+  const policyCount = await db.connector_policies.count();
+  if (policyCount === 0) {
+    await db.connector_policies.bulkPut(createStarterConnectorPolicies(now));
+  }
+  const hookCount = await db.json_hooks.count();
+  if (hookCount === 0) {
+    await db.json_hooks.bulkPut(createStarterJsonHooks(now));
+  }
+  const expCount = await db.experience_ledger.count();
+  if (expCount === 0) {
+    await db.experience_ledger.bulkPut(createStarterExperienceLedger(now));
+  }
+  const skillTreeCount = await db.skill_tree_nodes.count();
+  if (skillTreeCount === 0) {
+    await db.skill_tree_nodes.bulkPut(createStarterSkillTreeNodes(now));
+  }
+  const genRunCount = await db.gen_automation_runs.count();
+  if (genRunCount === 0) {
+    await db.gen_automation_runs.bulkPut(createStarterGenAutomationRuns(now));
+  }
+  const gdplCount = await db.gdpl_patterns.count();
+  if (gdplCount === 0) {
+    await db.gdpl_patterns.bulkPut(createStarterGdplPatterns(now));
+  }
+  const bookmarkCount = await db.browser_bookmarks.count();
+  if (bookmarkCount === 0) {
+    await db.browser_bookmarks.bulkPut([
+      {
+        id: 'bm_example_docs',
+        title: 'Wikipedia — Kiến thức Mở (Hỗ trợ Sandbox)',
+        url: 'https://vi.wikipedia.org/wiki/Tr%C3%AD_tu%E1%BB%87_nh%C3%A2n_t%E1%BA%A1o',
+        category: 'docs',
+        modeHint: 'sandbox',
+        updatedAt: now - 3000,
+      },
+      {
+        id: 'bm_gmail_cdp',
+        title: 'Gmail Workspace (Phiên Chrome CDP)',
+        url: 'https://mail.google.com',
+        category: 'workspace',
+        modeHint: 'cdp_session',
+        updatedAt: now - 2000,
+      },
+      {
+        id: 'bm_notion_cdp',
+        title: 'Notion Workspace (Phiên Chrome CDP)',
+        url: 'https://www.notion.so',
+        category: 'crm',
+        modeHint: 'cdp_session',
+        updatedAt: now - 1000,
+      },
+    ]);
+  }
 
   // 9. Auto-dedupe empty unpinned sessions on boot
   const allSessions = await db.sessions.toArray();
@@ -693,6 +867,18 @@ export interface FullBackupPayload {
     team_bots?: TeamBotProfile[];
     team_bot_rooms?: TeamBotRoom[];
     local_agent_tasks?: LocalAgentTask[];
+    custom_agents?: CustomAgentProfile[];
+    series_campaigns?: SeriesCampaign[];
+    quick_tasks?: QuickDropTask[];
+    knowledge_queue?: KnowledgeQueueItem[];
+    connector_policies?: ToolConnectorPolicy[];
+    vault_secrets?: VaultSecretItem[];
+    json_hooks?: JsonHookRule[];
+    experience_ledger?: ExperienceLedgerEntry[];
+    skill_tree_nodes?: SkillTreeNode[];
+    gen_automation_runs?: GenAutomationRun[];
+    gdpl_patterns?: GdplPattern[];
+    browser_bookmarks?: BrowserBookmarkItem[];
   };
 }
 
@@ -717,6 +903,18 @@ export async function exportAllData(options?: { includeSecrets?: boolean }): Pro
     team_bots,
     team_bot_rooms,
     local_agent_tasks,
+    custom_agents,
+    series_campaigns,
+    quick_tasks,
+    knowledge_queue,
+    connector_policies,
+    vault_secrets,
+    json_hooks,
+    experience_ledger,
+    skill_tree_nodes,
+    gen_automation_runs,
+    gdpl_patterns,
+    browser_bookmarks,
   ] = await Promise.all([
     db.pages.toArray(),
     db.sessions.toArray(),
@@ -736,10 +934,22 @@ export async function exportAllData(options?: { includeSecrets?: boolean }): Pro
     db.team_bots.toArray(),
     db.team_bot_rooms.toArray(),
     db.local_agent_tasks.toArray(),
+    db.custom_agents.toArray(),
+    db.series_campaigns.toArray(),
+    db.quick_tasks.toArray(),
+    db.knowledge_queue.toArray(),
+    db.connector_policies.toArray(),
+    db.vault_secrets.toArray(),
+    db.json_hooks.toArray(),
+    db.experience_ledger.toArray(),
+    db.skill_tree_nodes.toArray(),
+    db.gen_automation_runs.toArray(),
+    db.gdpl_patterns.toArray(),
+    db.browser_bookmarks.toArray(),
   ]);
 
   return {
-    schemaVersion: 4,
+    schemaVersion: 7,
     exportedAt: new Date().toISOString(),
     credentialsRedacted: !includeSecrets,
     tables: {
@@ -761,6 +971,18 @@ export async function exportAllData(options?: { includeSecrets?: boolean }): Pro
       team_bots,
       team_bot_rooms,
       local_agent_tasks,
+      custom_agents,
+      series_campaigns,
+      quick_tasks,
+      knowledge_queue,
+      connector_policies,
+      vault_secrets: includeSecrets ? vault_secrets : redactVaultForExport(vault_secrets),
+      json_hooks,
+      experience_ledger,
+      skill_tree_nodes,
+      gen_automation_runs,
+      gdpl_patterns,
+      browser_bookmarks,
     },
   };
 }
@@ -793,6 +1015,18 @@ export async function importAllData(payload: FullBackupPayload): Promise<void> {
       db.team_bots,
       db.team_bot_rooms,
       db.local_agent_tasks,
+      db.custom_agents,
+      db.series_campaigns,
+      db.quick_tasks,
+      db.knowledge_queue,
+      db.connector_policies,
+      db.vault_secrets,
+      db.json_hooks,
+      db.experience_ledger,
+      db.skill_tree_nodes,
+      db.gen_automation_runs,
+      db.gdpl_patterns,
+      db.browser_bookmarks,
     ],
     async () => {
       await Promise.all([
@@ -814,6 +1048,18 @@ export async function importAllData(payload: FullBackupPayload): Promise<void> {
         db.team_bots.clear(),
         db.team_bot_rooms.clear(),
         db.local_agent_tasks.clear(),
+        db.custom_agents.clear(),
+        db.series_campaigns.clear(),
+        db.quick_tasks.clear(),
+        db.knowledge_queue.clear(),
+        db.connector_policies.clear(),
+        db.vault_secrets.clear(),
+        db.json_hooks.clear(),
+        db.experience_ledger.clear(),
+        db.skill_tree_nodes.clear(),
+        db.gen_automation_runs.clear(),
+        db.gdpl_patterns.clear(),
+        db.browser_bookmarks.clear(),
       ]);
 
       if (Array.isArray(t.pages)) await db.pages.bulkPut(t.pages);
@@ -833,6 +1079,18 @@ export async function importAllData(payload: FullBackupPayload): Promise<void> {
       if (Array.isArray(t.team_bots)) await db.team_bots.bulkPut(t.team_bots);
       if (Array.isArray(t.team_bot_rooms)) await db.team_bot_rooms.bulkPut(t.team_bot_rooms);
       if (Array.isArray(t.local_agent_tasks)) await db.local_agent_tasks.bulkPut(t.local_agent_tasks);
+      if (Array.isArray(t.custom_agents)) await db.custom_agents.bulkPut(t.custom_agents);
+      if (Array.isArray(t.series_campaigns)) await db.series_campaigns.bulkPut(t.series_campaigns);
+      if (Array.isArray(t.quick_tasks)) await db.quick_tasks.bulkPut(t.quick_tasks);
+      if (Array.isArray(t.knowledge_queue)) await db.knowledge_queue.bulkPut(t.knowledge_queue);
+      if (Array.isArray(t.connector_policies)) await db.connector_policies.bulkPut(t.connector_policies);
+      if (Array.isArray(t.vault_secrets)) await db.vault_secrets.bulkPut(t.vault_secrets);
+      if (Array.isArray(t.json_hooks)) await db.json_hooks.bulkPut(t.json_hooks);
+      if (Array.isArray(t.experience_ledger)) await db.experience_ledger.bulkPut(t.experience_ledger);
+      if (Array.isArray(t.skill_tree_nodes)) await db.skill_tree_nodes.bulkPut(t.skill_tree_nodes);
+      if (Array.isArray(t.gen_automation_runs)) await db.gen_automation_runs.bulkPut(t.gen_automation_runs);
+      if (Array.isArray(t.gdpl_patterns)) await db.gdpl_patterns.bulkPut(t.gdpl_patterns);
+      if (Array.isArray(t.browser_bookmarks)) await db.browser_bookmarks.bulkPut(t.browser_bookmarks);
       if (Array.isArray(t.settings) && t.settings.length > 0) {
         const mergedSettings = t.settings.map((s) =>
           s.id === 'primary' ? mergeImportedSettings(s, existingLocalSettings) : s,

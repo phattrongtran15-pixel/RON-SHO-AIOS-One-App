@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import type { User } from 'firebase/auth';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertTriangle,
   ArrowRightLeft,
+  Bot,
   Check,
   CheckCircle2,
   PauseCircle,
@@ -17,7 +19,9 @@ import {
   X,
 } from 'lucide-react';
 import { streamAiResponse } from '../../core/aiGateway';
+import { syncTeamBotToCloud } from '../../core/cloudSync';
 import { createId, db, getOrInitWorkforceState, logAudit } from '../../core/db';
+import { normalizeBotHandle, type TeamBotProfile } from '../../core/teamBotRooms';
 import type { AiRole, AppSettings } from '../../core/types';
 import {
   attributeExecutionFailure,
@@ -39,6 +43,8 @@ interface WorkforceRosterPanelProps {
   settings: AppSettings;
   serverGeminiConfigured?: boolean;
   bridgeConnected?: boolean | null;
+  authUser?: User | null;
+  onOpenBotRoom?: () => void;
   onOpenArenaWithComparison?: (params: {
     prompt: string;
     leftRoleId: string;
@@ -64,6 +70,8 @@ export const WorkforceRosterPanel: React.FC<WorkforceRosterPanelProps> = ({
   settings,
   serverGeminiConfigured = false,
   bridgeConnected = null,
+  authUser = null,
+  onOpenBotRoom,
   onOpenArenaWithComparison,
   onNotify,
 }) => {
@@ -117,6 +125,56 @@ export const WorkforceRosterPanel: React.FC<WorkforceRosterPanelProps> = ({
 
   const saveWorkforce = async (next: WorkforceWorkspaceRecord) => {
     await db.workforce_state.put({ ...next, updatedAt: Date.now() });
+  };
+
+  const handlePromoteRoleToTeamBot = async (role: AiRole) => {
+    const profile = getProfile(role);
+    const botId = `bot_role_${role.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    const existingBot = await db.team_bots.get(botId);
+    const now = Date.now();
+    const handle = normalizeBotHandle(role.name);
+    const bot: TeamBotProfile = existingBot
+      ? {
+          ...existingBot,
+          name: role.name,
+          specialty: role.description || profile.job,
+          systemPrompt: role.systemPrompt,
+          updatedAt: now,
+        }
+      : {
+          id: botId,
+          name: role.name,
+          handle,
+          specialty: role.description || profile.job,
+          description: profile.job,
+          isPrimary: false,
+          systemPrompt: role.systemPrompt,
+          keywords: `${role.name} ${role.description}`
+            .toLowerCase()
+            .split(/[\s,&/]+/)
+            .filter((w) => w.length >= 2)
+            .slice(0, 12),
+          allowedTools: profile.allowedTools.slice(0, 10),
+          attachedDocIds: [],
+          credentialsScope: profile.authorityScope || 'workspace:read',
+          memories: [
+            {
+              id: createId('mem'),
+              content: `Nhiệm vụ cốt lõi: ${profile.job}`.slice(0, 320),
+              source: 'manual',
+              pinned: true,
+              createdAt: now,
+            },
+          ],
+          createdAt: now,
+          updatedAt: now,
+        };
+    await db.team_bots.put(bot);
+    if (authUser?.emailVerified) {
+      void syncTeamBotToCloud(authUser, bot).catch(() => {});
+    }
+    onNotify(`Đã đưa ${bot.handle} vào hệ thống Team Bot (có Bộ nhớ riêng & đồng bộ Cloud).`);
+    onOpenBotRoom?.();
   };
 
   // A01: Manager Demand Match (Reuse Existing Specialist Before Recruiting)
@@ -813,6 +871,16 @@ export const WorkforceRosterPanel: React.FC<WorkforceRosterPanelProps> = ({
                           <span>Tạm ngưng</span>
                         </>
                       )}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`workforce-promote-bot-${role.id}`}
+                      onClick={() => void handlePromoteRoleToTeamBot(role)}
+                      title="Đưa chuyên gia này vào hệ thống Team Bot để mời vào Phòng Chat nhóm"
+                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                    >
+                      <Bot className="h-3.5 w-3.5 text-[var(--accent-primary)]" strokeWidth={1.75} />
+                      <span>Đưa vào Đội Bot</span>
                     </button>
                     <button
                       type="button"

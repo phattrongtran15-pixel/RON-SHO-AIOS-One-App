@@ -52,16 +52,24 @@ service cloud.firestore {
         (ids.size() == 0 || (ids[0] is string && ids[0].size() <= 128));
     }
 
+    function isValidStringList(items, maxItems, maxItemLen) {
+      return items is list &&
+        items.size() <= maxItems &&
+        (items.size() == 0 || (items[0] is string && items[0].size() <= maxItemLen));
+    }
+
+    function isValidMapList(items, maxItems) {
+      return items is list &&
+        items.size() <= maxItems &&
+        (items.size() == 0 || items[0] is map);
+    }
+
     function isValidMessageList(msgs) {
-      return msgs is list &&
-        msgs.size() <= 60 &&
-        (msgs.size() == 0 || msgs[0] is map);
+      return isValidMapList(msgs, 60);
     }
 
     function isValidVersionList(vers) {
-      return vers is list &&
-        vers.size() <= 10 &&
-        (vers.size() == 0 || vers[0] is map);
+      return isValidMapList(vers, 10);
     }
 
     // Validation Blueprints
@@ -193,6 +201,97 @@ service cloud.firestore {
         data.syncedAt == request.time;
     }
 
+    function isValidTeamBot(data, userId, botId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'handle', 'specialty', 'description',
+          'isPrimary', 'systemPrompt', 'keywords', 'allowedTools', 'attachedDocIds',
+          'credentialsScope', 'memories', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'handle', 'specialty', 'description',
+          'isPrimary', 'systemPrompt', 'keywords', 'allowedTools', 'attachedDocIds',
+          'credentialsScope', 'memories', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == botId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 64 &&
+        data.handle.matches('^@[a-z0-9_]+$') &&
+        data.specialty is string && data.specialty.size() <= 160 &&
+        data.description is string && data.description.size() <= 500 &&
+        data.isPrimary is bool &&
+        data.systemPrompt is string && data.systemPrompt.size() <= 4000 &&
+        isValidStringList(data.keywords, 20, 40) &&
+        isValidStringList(data.allowedTools, 20, 64) &&
+        isValidStringList(data.attachedDocIds, 20, 128) &&
+        data.credentialsScope is string && data.credentialsScope.size() <= 64 &&
+        isValidMapList(data.memories, 20) &&
+        data.createdAt is number &&
+        data.updatedAt is number &&
+        data.syncedAt == request.time;
+    }
+
+    function isValidTeamBotRoom(data, userId, roomId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'name', 'topic', 'botIds',
+          'coordinationMode', 'pinned', 'messages', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'name', 'topic', 'botIds',
+          'coordinationMode', 'pinned', 'messages', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == roomId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        isOptionalId(data.projectId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.topic is string && data.topic.size() <= 500 &&
+        isValidStringList(data.botIds, 20, 128) &&
+        data.coordinationMode is string && data.coordinationMode in ['mention', 'debate', 'handoff'] &&
+        data.pinned is bool &&
+        isValidMapList(data.messages, 80) &&
+        data.createdAt is number &&
+        data.updatedAt is number &&
+        data.syncedAt == request.time;
+    }
+
+    function isValidLocalAgentTask(data, userId, taskId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'projectId', 'title', 'workingDirectory', 'status',
+          'sandboxMode', 'approvalPolicy', 'planSteps', 'terminalLog',
+          'fileDiffs', 'checkpoints', 'lastError', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'projectId', 'title', 'workingDirectory', 'status',
+          'sandboxMode', 'approvalPolicy', 'planSteps', 'terminalLog',
+          'fileDiffs', 'checkpoints', 'lastError', 'createdAt', 'updatedAt', 'syncedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == taskId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        isOptionalId(data.projectId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.workingDirectory is string && data.workingDirectory.size() <= 500 &&
+        data.status is string && data.status in ['planning', 'awaiting_approval', 'running', 'paused', 'completed', 'error'] &&
+        data.sandboxMode is string && data.sandboxMode in ['read_only', 'workspace_write', 'full_access_supervised'] &&
+        data.approvalPolicy is string && data.approvalPolicy in ['ask_every_command', 'auto_read_only', 'bounded_auto'] &&
+        isValidMapList(data.planSteps, 40) &&
+        isValidMapList(data.terminalLog, 120) &&
+        isValidMapList(data.fileDiffs, 20) &&
+        isValidMapList(data.checkpoints, 15) &&
+        data.lastError is string && data.lastError.size() <= 1000 &&
+        data.createdAt is number &&
+        data.updatedAt is number &&
+        data.syncedAt == request.time;
+    }
+
     // Private User Root Profile (PII strictly isolated to verified owner; no list)
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -314,6 +413,77 @@ service cloud.firestore {
             'name', 'payloadJson', 'updatedAt', 'syncedAt'
           ]);
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(automationId);
+      }
+
+      // Specialist Team Bots with isolated Per-Bot Memory
+      match /team_bots/{botId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(botId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(botId) &&
+          isValidTeamBot(incoming(), userId, botId) &&
+          parentUserExists(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(botId) &&
+          isValidTeamBot(incoming(), userId, botId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'handle', 'specialty', 'description', 'isPrimary',
+            'systemPrompt', 'keywords', 'allowedTools', 'attachedDocIds',
+            'credentialsScope', 'memories', 'updatedAt', 'syncedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(botId);
+      }
+
+      // Multi-Bot Group Chat Rooms
+      match /team_bot_rooms/{roomId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(roomId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(roomId) &&
+          isValidTeamBotRoom(incoming(), userId, roomId) &&
+          parentUserExists(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(roomId) &&
+          isValidTeamBotRoom(incoming(), userId, roomId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'projectId', 'name', 'topic', 'botIds', 'coordinationMode',
+            'pinned', 'messages', 'updatedAt', 'syncedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(roomId);
+      }
+
+      // Project-Scoped Local PC Agent Command Threads & Checkpoints
+      match /local_agent_tasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(taskId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(taskId) &&
+          isValidLocalAgentTask(incoming(), userId, taskId) &&
+          parentUserExists(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(taskId) &&
+          isValidLocalAgentTask(incoming(), userId, taskId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'projectId', 'title', 'workingDirectory', 'status', 'sandboxMode',
+            'approvalPolicy', 'planSteps', 'terminalLog', 'fileDiffs',
+            'checkpoints', 'lastError', 'updatedAt', 'syncedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(taskId);
       }
     }
   }

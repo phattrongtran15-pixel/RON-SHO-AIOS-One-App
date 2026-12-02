@@ -306,6 +306,262 @@
         }
       },
       "required": ["id", "ownerId", "kind", "name", "payloadJson", "createdAt", "updatedAt", "syncedAt"]
+    },
+    "TeamBotRecord": {
+      "title": "TeamBotRecord",
+      "description": "Persistent specialist Team Bot with isolated Per-Bot Memory owned by a workspace user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "handle": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^@[a-z0-9_]+$"
+        },
+        "specialty": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "isPrimary": {
+          "type": "boolean"
+        },
+        "systemPrompt": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "keywords": {
+          "type": "array",
+          "description": "Up to 20 short keyword strings for auto-handoff routing."
+        },
+        "allowedTools": {
+          "type": "array",
+          "description": "Up to 20 allowed tool identifiers."
+        },
+        "attachedDocIds": {
+          "type": "array",
+          "description": "Up to 20 attached workspace document IDs."
+        },
+        "credentialsScope": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "memories": {
+          "type": "array",
+          "description": "Up to 20 isolated Per-Bot Memory map entries."
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "handle",
+        "specialty",
+        "description",
+        "isPrimary",
+        "systemPrompt",
+        "keywords",
+        "allowedTools",
+        "attachedDocIds",
+        "credentialsScope",
+        "memories",
+        "createdAt",
+        "updatedAt",
+        "syncedAt"
+      ]
+    },
+    "TeamBotRoomRecord": {
+      "title": "TeamBotRoomRecord",
+      "description": "Multi-Bot group chat room scoped to a Workspace Project with coordination mode and conversation turns.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "topic": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "botIds": {
+          "type": "array",
+          "description": "Up to 20 invited Team Bot IDs."
+        },
+        "coordinationMode": {
+          "type": "string",
+          "enum": ["mention", "debate", "handoff"]
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "messages": {
+          "type": "array",
+          "description": "Up to 80 compact room message maps."
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "projectId",
+        "name",
+        "topic",
+        "botIds",
+        "coordinationMode",
+        "pinned",
+        "messages",
+        "createdAt",
+        "updatedAt",
+        "syncedAt"
+      ]
+    },
+    "LocalAgentTaskRecord": {
+      "title": "LocalAgentTaskRecord",
+      "description": "Project-scoped Local PC Agent command thread with Sandbox/Approval policy, plan steps, terminal logs, file diffs, and rewind checkpoints.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "workingDirectory": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["planning", "awaiting_approval", "running", "paused", "completed", "error"]
+        },
+        "sandboxMode": {
+          "type": "string",
+          "enum": ["read_only", "workspace_write", "full_access_supervised"]
+        },
+        "approvalPolicy": {
+          "type": "string",
+          "enum": ["ask_every_command", "auto_read_only", "bounded_auto"]
+        },
+        "planSteps": {
+          "type": "array",
+          "description": "Up to 40 execution plan step maps."
+        },
+        "terminalLog": {
+          "type": "array",
+          "description": "Up to 120 terminal output line maps."
+        },
+        "fileDiffs": {
+          "type": "array",
+          "description": "Up to 20 file diff snapshot maps."
+        },
+        "checkpoints": {
+          "type": "array",
+          "description": "Up to 15 rewind checkpoint maps."
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "syncedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "projectId",
+        "title",
+        "workingDirectory",
+        "status",
+        "sandboxMode",
+        "approvalPolicy",
+        "planSteps",
+        "terminalLog",
+        "fileDiffs",
+        "checkpoints",
+        "lastError",
+        "createdAt",
+        "updatedAt",
+        "syncedAt"
+      ]
     }
   },
   "firestore": {
@@ -332,6 +588,18 @@
     "/users/{userId}/automations/{automationId}": {
       "schema": { "$ref": "#/entities/AutomationItem" },
       "description": "User-owned automation pipelines and triggers."
+    },
+    "/users/{userId}/team_bots/{botId}": {
+      "schema": { "$ref": "#/entities/TeamBotRecord" },
+      "description": "User-owned specialist Team Bots with isolated Per-Bot Memory."
+    },
+    "/users/{userId}/team_bot_rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/TeamBotRoomRecord" },
+      "description": "User-owned Multi-Bot group chat rooms."
+    },
+    "/users/{userId}/local_agent_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/LocalAgentTaskRecord" },
+      "description": "User-owned project-scoped Local PC Agent tasks and rewind checkpoints."
     }
   }
 }

@@ -4,6 +4,7 @@ export type LocalAgentTaskStatus =
   | 'planning'
   | 'awaiting_approval'
   | 'running'
+  | 'paused'
   | 'completed'
   | 'error';
 
@@ -52,11 +53,41 @@ export interface LocalAgentCheckpoint {
   createdAt: number;
 }
 
+export interface LocalAgentSubagent {
+  id: string;
+  name: string;
+  goal: string;
+  branchOrScope: string;
+  status: 'queued' | 'running' | 'completed' | 'merged' | 'error';
+  outputSummary: string;
+  updatedAt: number;
+}
+
+export interface BatchedApprovalItem {
+  id: string;
+  command: string;
+  reason: string;
+  riskLevel: PreToolUseEvaluation['riskLevel'];
+  stepId?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+}
+
+export interface ManualInputGateState {
+  active: boolean;
+  prompt: string;
+  kind: '2fa_login' | 'missing_info' | 'sensitive_confirm';
+  submittedValue?: string;
+  requestedAt: number;
+}
+
 export interface LocalAgentTask {
   id: string;
   title: string;
   projectId: string | null;
   workingDirectory: string;
+  additionalFolders?: string[];
+  gitWorktreeBranch?: string;
   status: LocalAgentTaskStatus;
   sandboxMode: LocalSandboxMode;
   approvalPolicy: LocalApprovalPolicy;
@@ -64,6 +95,10 @@ export interface LocalAgentTask {
   terminalLog: LocalAgentTerminalLine[];
   fileDiffs: LocalAgentFileDiff[];
   checkpoints: LocalAgentCheckpoint[];
+  subagents?: LocalAgentSubagent[];
+  batchedApprovals?: BatchedApprovalItem[];
+  humanTakeoverActive?: boolean;
+  manualInputGate?: ManualInputGateState | null;
   lastError?: string | null;
   createdAt: number;
   updatedAt: number;
@@ -313,6 +348,119 @@ export function rewindLocalAgentTask(
   };
 }
 
+export interface BulkTaskActionResult {
+  task: LocalAgentTask;
+  changed: boolean;
+  approvedSteps?: number;
+  blockedSteps?: number;
+}
+
+export function applyBulkApproveToTask(
+  task: LocalAgentTask,
+  now = Date.now(),
+): BulkTaskActionResult {
+  if (task.status === 'completed') {
+    return { task, changed: false, approvedSteps: 0, blockedSteps: 0 };
+  }
+
+  const withCheckpoint = captureLocalAgentCheckpoint(
+    task,
+    'Trước khi phê duyệt hàng loạt',
+    now,
+  );
+
+  let approvedSteps = 0;
+  let blockedSteps = 0;
+  let eligibleSteps = 0;
+
+  const nextSteps = withCheckpoint.planSteps.map((step) => {
+    if (step.status === 'completed') return step;
+    const evaluation = evaluateLocalCommandPolicy(
+      step.command,
+      withCheckpoint.sandboxMode,
+      withCheckpoint.approvalPolicy,
+    );
+    if (evaluation.decision === 'block') {
+      blockedSteps += 1;
+      return { ...step, status: 'blocked' as const, evaluation };
+    }
+    eligibleSteps += 1;
+    if (step.status === 'awaiting_approval' || step.status === 'failed' || step.status === 'pending') {
+      approvedSteps += 1;
+      return { ...step, status: 'pending' as const, evaluation };
+    }
+    return step;
+  });
+
+  const allBlocked = blockedSteps > 0 && eligibleSteps === 0;
+  const nextStatus: LocalAgentTaskStatus = allBlocked ? 'error' : 'running';
+
+  const logEntries: LocalAgentTerminalLine[] = [
+    {
+      id: `term_bulk_approve_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      stream: allBlocked ? 'guard' : 'system',
+      text: allBlocked
+        ? `[BULK APPROVE BLOCKED] PreToolUse Guard chặn toàn bộ ${blockedSteps} bước không hợp lệ trong phạm vi Sandbox "${withCheckpoint.sandboxMode}".`
+        : `[BULK APPROVE] Đã phê duyệt tác vụ (${approvedSteps} bước sẵn sàng${blockedSteps > 0 ? `, ${blockedSteps} bước vẫn bị PreToolUse chặn` : ''}).`,
+      timestamp: now,
+    },
+  ];
+
+  return {
+    changed: true,
+    approvedSteps,
+    blockedSteps,
+    task: {
+      ...withCheckpoint,
+      status: nextStatus,
+      planSteps: nextSteps,
+      terminalLog: [...withCheckpoint.terminalLog, ...logEntries].slice(-120),
+      lastError: allBlocked
+        ? `PreToolUse Guard đã chặn ${blockedSteps} lệnh không hợp lệ.`
+        : null,
+      updatedAt: now,
+    },
+  };
+}
+
+export function applyBulkPauseToTask(
+  task: LocalAgentTask,
+  now = Date.now(),
+): BulkTaskActionResult {
+  if (task.status === 'paused' || task.status === 'completed') {
+    return { task, changed: false };
+  }
+
+  const withCheckpoint = captureLocalAgentCheckpoint(
+    task,
+    'Trước khi tạm dừng hàng loạt',
+    now,
+  );
+
+  const nextSteps = withCheckpoint.planSteps.map((step) =>
+    step.status === 'running' ? { ...step, status: 'pending' as const } : step,
+  );
+
+  return {
+    changed: true,
+    task: {
+      ...withCheckpoint,
+      status: 'paused',
+      planSteps: nextSteps,
+      terminalLog: [
+        ...withCheckpoint.terminalLog,
+        {
+          id: `term_bulk_pause_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          stream: 'system' as const,
+          text: '[BULK PAUSE] Đã tạm dừng tác vụ theo thao tác hàng loạt.',
+          timestamp: now,
+        },
+      ].slice(-120),
+      updatedAt: now,
+    },
+  };
+}
+
 export function createStarterLocalAgentTasks(now = Date.now()): LocalAgentTask[] {
   const initialPlan: LocalAgentPlanStep[] = [
     {
@@ -367,4 +515,158 @@ export function createStarterLocalAgentTasks(now = Date.now()): LocalAgentTask[]
   };
 
   return [captureLocalAgentCheckpoint(baseTask, 'Mốc khởi tạo ban đầu (v0)', now - 1400)];
+}
+
+export function spawnSwarmSubagents(
+  task: LocalAgentTask,
+  goals: string[],
+  now = Date.now(),
+): LocalAgentTask {
+  const cleanGoals = goals.map((g) => g.trim()).filter(Boolean);
+  if (cleanGoals.length === 0) return task;
+  const existing = task.subagents ?? [];
+  const created: LocalAgentSubagent[] = cleanGoals.map((goal, idx) => ({
+    id: `sub_${now.toString(36)}_${idx}`,
+    name: `Subagent #${existing.length + idx + 1}`,
+    goal,
+    branchOrScope: `swarm/${task.id.slice(-6)}-s${existing.length + idx + 1}`,
+    status: 'completed',
+    outputSummary: `Đã cô lập ngữ cảnh & hoàn tất phân tích cho: "${goal}". Sẵn sàng gộp vào nhánh chính.`,
+    updatedAt: now + idx,
+  }));
+  return {
+    ...task,
+    subagents: [...existing, ...created],
+    terminalLog: [
+      ...task.terminalLog,
+      {
+        id: `term_swarm_${now.toString(36)}`,
+        stream: 'system' as const,
+        text: `[/SWARM] Đã khởi chạy ${created.length} Subagent song song trong worktree cô lập.`,
+        timestamp: now,
+      },
+    ].slice(-120),
+    updatedAt: now,
+  };
+}
+
+export function mergeSwarmResults(task: LocalAgentTask, now = Date.now()): LocalAgentTask {
+  const subs = task.subagents ?? [];
+  const ready = subs.filter((s) => s.status === 'completed');
+  if (ready.length === 0) return task;
+  return {
+    ...task,
+    subagents: subs.map((s) =>
+      s.status === 'completed' ? { ...s, status: 'merged' as const, updatedAt: now } : s,
+    ),
+    terminalLog: [
+      ...task.terminalLog,
+      {
+        id: `term_swarm_merge_${now.toString(36)}`,
+        stream: 'stdout' as const,
+        text: `[/SWARM MERGE] Đã gộp kết quả từ ${ready.length} Subagent vào luồng "${task.title}".`,
+        timestamp: now,
+      },
+    ].slice(-120),
+    updatedAt: now,
+  };
+}
+
+export function enqueueBatchedApproval(
+  task: LocalAgentTask,
+  item: Omit<BatchedApprovalItem, 'id' | 'status' | 'createdAt'>,
+  now = Date.now(),
+): LocalAgentTask {
+  const existing = task.batchedApprovals ?? [];
+  const next: BatchedApprovalItem = {
+    ...item,
+    id: `bapp_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    status: 'pending',
+    createdAt: now,
+  };
+  return {
+    ...task,
+    status: 'awaiting_approval',
+    batchedApprovals: [next, ...existing].slice(0, 30),
+    updatedAt: now,
+  };
+}
+
+export function resolveBatchedApprovals(
+  task: LocalAgentTask,
+  ids: string[],
+  decision: 'approved' | 'rejected',
+  now = Date.now(),
+): LocalAgentTask {
+  const targetSet = new Set(ids);
+  const updated = (task.batchedApprovals ?? []).map((b) =>
+    targetSet.has(b.id) && b.status === 'pending' ? { ...b, status: decision } : b,
+  );
+  const stillPending = updated.some((b) => b.status === 'pending');
+  return {
+    ...task,
+    status: stillPending ? 'awaiting_approval' : decision === 'approved' ? 'running' : 'paused',
+    batchedApprovals: updated,
+    terminalLog: [
+      ...task.terminalLog,
+      {
+        id: `term_batch_${now.toString(36)}`,
+        stream: 'system' as const,
+        text: `[BATCHED APPROVAL] Đã ${decision === 'approved' ? 'phê duyệt' : 'từ chối'} ${ids.length} lệnh trong chồng thẻ chờ duyệt.`,
+        timestamp: now,
+      },
+    ].slice(-120),
+    updatedAt: now,
+  };
+}
+
+export function toggleHumanTakeover(
+  task: LocalAgentTask,
+  active: boolean,
+  reason = 'Đăng nhập / 2FA / thao tác nhạy cảm',
+  now = Date.now(),
+): LocalAgentTask {
+  return {
+    ...task,
+    humanTakeoverActive: active,
+    status: active ? 'paused' : 'running',
+    manualInputGate: active
+      ? { active: true, prompt: reason, kind: '2fa_login', requestedAt: now }
+      : null,
+    terminalLog: [
+      ...task.terminalLog,
+      {
+        id: `term_takeover_${now.toString(36)}`,
+        stream: 'system' as const,
+        text: active
+          ? `[HUMAN TAKEOVER] Người dùng đã tiếp quản thủ công (${reason}). Bot tạm dừng chờ bàn giao lại.`
+          : '[HUMAN TAKEOVER] Đã trả quyền điều khiển lại cho Bot chạy tiếp.',
+        timestamp: now,
+      },
+    ].slice(-120),
+    updatedAt: now,
+  };
+}
+
+export function submitManualInputGate(
+  task: LocalAgentTask,
+  value: string,
+  now = Date.now(),
+): LocalAgentTask {
+  return {
+    ...task,
+    humanTakeoverActive: false,
+    status: 'running',
+    manualInputGate: null,
+    terminalLog: [
+      ...task.terminalLog,
+      {
+        id: `term_gate_${now.toString(36)}`,
+        stream: 'system' as const,
+        text: `[MANUAL INPUT GATE] Người dùng đã bổ sung dữ liệu (${value.trim().length} ký tự) — Bot tiếp tục thực thi.`,
+        timestamp: now,
+      },
+    ].slice(-120),
+    updatedAt: now,
+  };
 }

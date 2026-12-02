@@ -1,9 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Play, Plus, Trash2 } from 'lucide-react';
+import type { User } from 'firebase/auth';
+import { Play, Plus, Trash2, Users } from 'lucide-react';
 import { GEMINI_MODELS, streamAiResponse } from '../../core/aiGateway';
 import { createId, db } from '../../core/db';
-import type { AiRole, AppSettings, ContextBlock, SlashCommand } from '../../core/types';
+import type {
+  AiRole,
+  AppSettings,
+  ContextBlock,
+  Project,
+  SlashCommand,
+  WorkspacePage,
+} from '../../core/types';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { BotRooms } from './BotRooms';
 import { WorkforceRosterPanel } from './WorkforceRosterPanel';
 
 interface WorkbenchCustomizeProps {
@@ -11,6 +20,10 @@ interface WorkbenchCustomizeProps {
   contexts: ContextBlock[];
   commands: SlashCommand[];
   settings: AppSettings;
+  projects?: Project[];
+  pages?: WorkspacePage[];
+  activeProjectId?: string | null;
+  authUser?: User | null;
   serverGeminiConfigured?: boolean;
   bridgeConnected?: boolean | null;
   openWorkforceNonce?: number;
@@ -22,12 +35,17 @@ export const WorkbenchCustomize: React.FC<WorkbenchCustomizeProps> = ({
   contexts,
   commands,
   settings,
+  projects = [],
+  pages = [],
+  activeProjectId = null,
+  authUser = null,
   serverGeminiConfigured = false,
   bridgeConnected = null,
   openWorkforceNonce = 0,
   onNotify,
 }) => {
   const [tab, setTab] = useState<'roles' | 'workforce' | 'contexts' | 'commands' | 'arena'>('roles');
+  const [workforceSubView, setWorkforceSubView] = useState<'rooms' | 'roster'>('rooms');
 
   useEffect(() => {
     if (openWorkforceNonce > 0) {
@@ -260,21 +278,77 @@ export const WorkbenchCustomize: React.FC<WorkbenchCustomizeProps> = ({
           </div>
         )}
 
-        {/* Tab 1.5: Đội AI (Workforce Experience v0.4 — Reuses db.roles & Arena) */}
+        {/* Tab 1.5: Đội AI (Workforce upgraded to Team Bot & Multi-Bot Group Chat Room + Roster) */}
         {tab === 'workforce' && (
-          <WorkforceRosterPanel
-            roles={roles}
-            settings={settings}
-            serverGeminiConfigured={serverGeminiConfigured}
-            bridgeConnected={bridgeConnected}
-            onOpenArenaWithComparison={({ prompt, leftRoleId: lId, rightRoleId: rId }) => {
-              setArenaPrompt(prompt);
-              setLeftRoleId(lId);
-              setRightRoleId(rId);
-              setTab('arena');
-            }}
-            onNotify={onNotify}
-          />
+          <div className="flex h-full min-h-[620px] flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-2.5">
+              <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                <Users className="h-4 w-4 text-[var(--accent-primary)]" strokeWidth={1.75} />
+                <span className="font-semibold text-[var(--text-primary)]">
+                  Hệ thống Team Bot &amp; Multi-Bot Group Chat Room
+                </span>
+                <span className="hidden text-[var(--text-muted)] sm:inline">
+                  · Bộ nhớ riêng từng Bot · @mention / Hội đồng Phản biện / Handoff · Dexie + Cloud
+                </span>
+              </div>
+              <div className="flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5">
+                <button
+                  type="button"
+                  data-testid="workforce-subtab-rooms"
+                  onClick={() => setWorkforceSubView('rooms')}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                    workforceSubView === 'rooms'
+                      ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Phòng Chat Nhóm
+                </button>
+                <button
+                  type="button"
+                  data-testid="workforce-subtab-roster"
+                  onClick={() => setWorkforceSubView('roster')}
+                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                    workforceSubView === 'roster'
+                      ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Điều phối &amp; Tuyển dụng
+                </button>
+              </div>
+            </div>
+
+            {workforceSubView === 'rooms' ? (
+              <div className="min-h-[540px] flex-1 overflow-hidden rounded-xl border border-[var(--border-hairline)]">
+                <BotRooms
+                  settings={settings}
+                  projects={projects}
+                  pages={pages}
+                  activeProjectId={activeProjectId}
+                  serverGeminiConfigured={serverGeminiConfigured}
+                  authUser={authUser}
+                  onNotify={onNotify}
+                />
+              </div>
+            ) : (
+              <WorkforceRosterPanel
+                roles={roles}
+                settings={settings}
+                serverGeminiConfigured={serverGeminiConfigured}
+                bridgeConnected={bridgeConnected}
+                authUser={authUser}
+                onOpenBotRoom={() => setWorkforceSubView('rooms')}
+                onOpenArenaWithComparison={({ prompt, leftRoleId: lId, rightRoleId: rId }) => {
+                  setArenaPrompt(prompt);
+                  setLeftRoleId(lId);
+                  setRightRoleId(rId);
+                  setTab('arena');
+                }}
+                onNotify={onNotify}
+              />
+            )}
+          </div>
         )}
 
         {/* Tab 2: Tri thức nền cố định */}

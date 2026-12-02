@@ -7,6 +7,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Mic,
+  PenTool,
   Plus,
   Square,
   Trash2,
@@ -68,6 +69,16 @@ export const StudioMedia: React.FC<StudioMediaProps> = ({
   const [imgError, setImgError] = useState<string | null>(null);
   const [latestImage, setLatestImage] = useState<MediaAsset | null>(null);
   const imgFileRef = useRef<HTMLInputElement>(null);
+
+  // V5 Image Markup Editor (bounding boxes + annotations -> targeted AI edit prompt)
+  const [markupOpen, setMarkupOpen] = useState(false);
+  const [markupBoxes, setMarkupBoxes] = useState<
+    Array<{ id: string; xPct: number; yPct: number; wPct: number; hPct: number; note: string }>
+  >([]);
+  const [markupNote, setMarkupNote] = useState('');
+  const [dragOrigin, setDragOrigin] = useState<{ x: number; y: number } | null>(null);
+  const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
+  const markupContainerRef = useRef<HTMLDivElement>(null);
 
   // Video Generation state (gemini-omni-1.2-flash, 16:9 or 9:16)
   const [vidPrompt, setVidPrompt] = useState('');
@@ -496,13 +507,138 @@ export const StudioMedia: React.FC<StudioMediaProps> = ({
               <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-5">
                 {displayImage ? (
                   <div className="space-y-4">
-                    <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+                    <div
+                      ref={markupContainerRef}
+                      onMouseDown={(e) => {
+                        if (!markupOpen || !markupContainerRef.current) return;
+                        const rect = markupContainerRef.current.getBoundingClientRect();
+                        const x = ((e.clientX - rect.left) / rect.width) * 100;
+                        const y = ((e.clientY - rect.top) / rect.height) * 100;
+                        setDragOrigin({ x, y });
+                        setDragCurrent({ x, y });
+                      }}
+                      onMouseMove={(e) => {
+                        if (!markupOpen || !dragOrigin || !markupContainerRef.current) return;
+                        const rect = markupContainerRef.current.getBoundingClientRect();
+                        const x = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+                        const y = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
+                        setDragCurrent({ x, y });
+                      }}
+                      onMouseUp={() => {
+                        if (!markupOpen || !dragOrigin || !dragCurrent) return;
+                        const xPct = Math.min(dragOrigin.x, dragCurrent.x);
+                        const yPct = Math.min(dragOrigin.y, dragCurrent.y);
+                        const wPct = Math.abs(dragCurrent.x - dragOrigin.x);
+                        const hPct = Math.abs(dragCurrent.y - dragOrigin.y);
+                        if (wPct >= 3 && hPct >= 3) {
+                          setMarkupBoxes((prev) => [
+                            ...prev,
+                            {
+                              id: createId('box'),
+                              xPct: Math.round(xPct),
+                              yPct: Math.round(yPct),
+                              wPct: Math.round(wPct),
+                              hPct: Math.round(hPct),
+                              note: markupNote.trim() || `Vùng sửa #${prev.length + 1}`,
+                            },
+                          ]);
+                          setMarkupNote('');
+                        }
+                        setDragOrigin(null);
+                        setDragCurrent(null);
+                      }}
+                      className={`relative overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] ${
+                        markupOpen ? 'cursor-crosshair select-none' : ''
+                      }`}
+                    >
                       <img
                         src={displayImage.contentUrl}
                         alt={displayImage.prompt}
+                        draggable={false}
                         className="max-h-[420px] w-full object-contain"
                       />
+                      {markupBoxes.map((box, idx) => (
+                        <div
+                          key={box.id}
+                          style={{
+                            left: `${box.xPct}%`,
+                            top: `${box.yPct}%`,
+                            width: `${box.wPct}%`,
+                            height: `${box.hPct}%`,
+                          }}
+                          className="pointer-events-none absolute border-2 border-red-500 bg-red-500/15"
+                        >
+                          <span className="inline-block bg-red-500 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                            #{idx + 1}: {box.note}
+                          </span>
+                        </div>
+                      ))}
+                      {dragOrigin && dragCurrent && (
+                        <div
+                          style={{
+                            left: `${Math.min(dragOrigin.x, dragCurrent.x)}%`,
+                            top: `${Math.min(dragOrigin.y, dragCurrent.y)}%`,
+                            width: `${Math.abs(dragCurrent.x - dragOrigin.x)}%`,
+                            height: `${Math.abs(dragCurrent.y - dragOrigin.y)}%`,
+                          }}
+                          className="pointer-events-none absolute border-2 border-dashed border-amber-400 bg-amber-400/15"
+                        />
+                      )}
                     </div>
+                    {markupOpen && (
+                      <div
+                        data-testid="studio-image-markup-toolbar"
+                        className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            value={markupNote}
+                            onChange={(e) => setMarkupNote(e.target.value)}
+                            placeholder="Ghi chú sửa cho vùng sắp khoanh (VD: Đổi màu nền thành xanh đậm)..."
+                            className="min-w-[200px] flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (markupBoxes.length === 0) {
+                                onNotify('Kéo chuột trên ảnh để khoanh ít nhất 1 vùng cần sửa.');
+                                return;
+                              }
+                              const summary = markupBoxes
+                                .map(
+                                  (b, idx) =>
+                                    `[Vùng #${idx + 1} (${b.xPct}%,${b.yPct}% · ${b.wPct}%x${b.hPct}%): ${b.note}]`,
+                                )
+                                .join('; ');
+                              setSourceImageUrl(displayImage.contentUrl);
+                              setSourceImageMime(displayImage.mimeType || 'image/png');
+                              setImgPrompt((prev) =>
+                                prev.trim()
+                                  ? `${prev.trim()}\nChỉnh sửa theo vùng khoanh: ${summary}`
+                                  : `Chỉnh sửa ảnh theo các vùng khoanh: ${summary}`,
+                              );
+                              onNotify('Đã nạp tọa độ khoanh vùng & ghi chú vào ô lệnh sửa ảnh.');
+                            }}
+                            className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-white"
+                          >
+                            Áp dụng vào lệnh sửa ({markupBoxes.length})
+                          </button>
+                          {markupBoxes.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setMarkupBoxes([])}
+                              className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs text-[var(--text-muted)]"
+                            >
+                              Xóa vùng
+                            </button>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-[var(--text-muted)]">
+                          Kéo chuột trực tiếp trên ảnh phía trên để khoanh vùng cần AI chỉnh sửa chính xác.
+                        </p>
+                      </div>
+                    )}
                     <p className="text-xs text-[var(--text-secondary)]">{displayImage.prompt}</p>
                     <div className="flex flex-wrap items-center gap-2">
                       {activePage && (
@@ -520,6 +656,19 @@ export const StudioMedia: React.FC<StudioMediaProps> = ({
                           <span>Thêm vào tài liệu</span>
                         </button>
                       )}
+                      <button
+                        type="button"
+                        data-testid="studio-image-markup-toggle"
+                        onClick={() => setMarkupOpen((v) => !v)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition-colors ${
+                          markupOpen
+                            ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/12 text-[var(--accent-primary)]'
+                            : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <PenTool className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        <span>{markupOpen ? 'Đóng khoanh vùng' : 'Khoanh vùng sửa (Markup)'}</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => {

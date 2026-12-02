@@ -11,7 +11,9 @@ import {
   Loader2,
   RefreshCw,
   Server,
+  ShieldCheck,
   Sliders,
+  Sparkles,
   Workflow,
 } from 'lucide-react';
 import { isRunningOnStaticHost } from '../../core/aiGateway';
@@ -44,6 +46,18 @@ const WorkbenchAutomation = lazy(() =>
 const WorkbenchCustomize = lazy(() =>
   import('../ai-chat/WorkbenchCustomize').then((m) => ({
     default: m.WorkbenchCustomize,
+  })),
+);
+
+const SecurityGovernanceV5Panel = lazy(() =>
+  import('./SecurityGovernanceV5Panel').then((m) => ({
+    default: m.SecurityGovernanceV5Panel,
+  })),
+);
+
+const GenAutomationLedgerPanel = lazy(() =>
+  import('./GenAutomationLedgerPanel').then((m) => ({
+    default: m.GenAutomationLedgerPanel,
   })),
 );
 
@@ -205,6 +219,8 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
 
   const tabs: Array<{ id: SystemControlTab; label: string; icon: React.ReactNode }> = [
     { id: 'dashboard', label: 'Báo cáo Vận hành', icon: <Activity className="h-3.5 w-3.5" /> },
+    { id: 'gen_ledger', label: 'Sổ tay Gen & Tự học', icon: <Sparkles className="h-3.5 w-3.5" /> },
+    { id: 'governance', label: 'An toàn & MCP V5', icon: <ShieldCheck className="h-3.5 w-3.5" /> },
     { id: 'checkpoints', label: '30 Checkpoints Ship', icon: <CheckCircle2 className="h-3.5 w-3.5" /> },
     { id: 'uat', label: '38 Tính năng & UAT', icon: <FileSpreadsheet className="h-3.5 w-3.5" /> },
     { id: 'automation', label: 'Tự động hóa', icon: <Workflow className="h-3.5 w-3.5" /> },
@@ -386,6 +402,37 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
                 </div>
               </div>
             </div>
+          )}
+
+          {/* TAB 1A: GEN AUTOMATION LEDGER & GDPL */}
+          {activeTab === 'gen_ledger' && (
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center gap-2 py-16 text-xs text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Đang tải Sổ tay Gen &amp; Tự học (GDPL)…</span>
+                </div>
+              }
+            >
+              <GenAutomationLedgerPanel onNotify={(m) => onNotify?.(m)} />
+            </Suspense>
+          )}
+
+          {/* TAB 1B: SECURITY, MCP & GOVERNANCE V5 */}
+          {activeTab === 'governance' && (
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center gap-2 py-16 text-xs text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Đang tải An toàn &amp; MCP V5…</span>
+                </div>
+              }
+            >
+              <SecurityGovernanceV5Panel
+                settings={settings}
+                onNotify={(m) => onNotify?.(m)}
+              />
+            </Suspense>
           )}
 
           {/* TAB 2: 30 SHIP CHECKPOINTS */}

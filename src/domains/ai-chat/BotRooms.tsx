@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   ArrowRightLeft,
@@ -6,6 +7,7 @@ import {
   Bot,
   Brain,
   Check,
+  Cloud,
   Loader2,
   MessageSquarePlus,
   Pin,
@@ -17,9 +19,15 @@ import {
   X,
 } from 'lucide-react';
 import { streamAiResponse } from '../../core/aiGateway';
+import {
+  deleteTeamBotRoomFromCloud,
+  syncTeamBotRoomToCloud,
+  syncTeamBotToCloud,
+} from '../../core/cloudSync';
 import { createId, db, logAudit } from '../../core/db';
 import {
   buildBotTurnSystemPrompt,
+  evaluateRoomBotCapacity,
   normalizeBotHandle,
   routeRoomTurn,
   upsertBotMemory,
@@ -28,15 +36,17 @@ import {
   type TeamBotRoom,
   type TeamBotRoomMessage,
 } from '../../core/teamBotRooms';
+import { evaluateFocusFilter } from '../../core/customAgentsSeries';
 import type { AppSettings, Project, WorkspacePage } from '../../core/types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
-interface TeamBotRoomViewProps {
+export interface BotRoomsProps {
   settings: AppSettings;
   projects: Project[];
   pages: WorkspacePage[];
   activeProjectId: string | null;
   serverGeminiConfigured: boolean;
+  authUser?: User | null;
   onNotify: (msg: string) => void;
 }
 
@@ -45,19 +55,22 @@ const MODE_OPTIONS: Array<{
   label: string;
   desc: string;
 }> = [
-  { id: 'mention', label: '@Mention', desc: 'Gọi đích danh từng Bot bằng @handle' },
-  { id: 'debate', label: 'Hội đồng Phản biện', desc: 'Các Bot phản biện chéo → Primary Bot tổng hợp' },
-  { id: 'handoff', label: 'Tự động bàn giao', desc: 'Primary Bot tự chuyển việc đúng chuyên môn' },
+  { id: 'mention', label: 'Direct (@Mention)', desc: 'Gọi đích danh từng Bot bằng @handle' },
+  { id: 'debate', label: 'Debate (Phản biện)', desc: 'Hội đồng các Bot phản biện chéo → Primary Bot tổng hợp' },
+  { id: 'handoff', label: 'Handoff (Bàn giao)', desc: 'Primary Bot tự động bàn giao đúng chuyên môn' },
+  { id: 'foreman', label: 'Foreman (Điều phối)', desc: 'Bot Điều phối giao việc song song cho Bot chuyên môn rồi tổng hợp 1 báo cáo' },
 ];
 
-export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
+export const BotRooms: React.FC<BotRoomsProps> = ({
   settings,
   projects,
   pages,
   activeProjectId,
   serverGeminiConfigured,
+  authUser = null,
   onNotify,
 }) => {
+  const [syncingCloud, setSyncingCloud] = useState(false);
   const bots =
     useLiveQuery(
       () =>
@@ -123,6 +136,17 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
       .filter((b): b is TeamBotProfile => Boolean(b));
   }, [activeRoom, bots]);
 
+  const botCapacity = useMemo(
+    () => evaluateRoomBotCapacity(activeRoomBots.length),
+    [activeRoomBots.length],
+  );
+
+  const focusFilterResult = useMemo(() => {
+    if (!input.trim() || !settings.quarterlyGoals?.length) return null;
+    const res = evaluateFocusFilter(input, settings.quarterlyGoals);
+    return res.aligned ? null : res;
+  }, [input, settings.quarterlyGoals]);
+
   const selectedBot: TeamBotProfile | null = useMemo(() => {
     if (selectedBotId) {
       const hit = bots.find((b) => b.id === selectedBotId);
@@ -163,6 +187,39 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
     inputRef.current?.focus();
   };
 
+  const persistBot = async (bot: TeamBotProfile) => {
+    await db.team_bots.put(bot);
+    if (authUser?.emailVerified) {
+      void syncTeamBotToCloud(authUser, bot).catch(() => {});
+    }
+  };
+
+  const persistRoom = async (room: TeamBotRoom) => {
+    await db.team_bot_rooms.put(room);
+    if (authUser?.emailVerified) {
+      void syncTeamBotRoomToCloud(authUser, room).catch(() => {});
+    }
+  };
+
+  const handleSyncTeamToCloud = async () => {
+    if (!authUser?.emailVerified) {
+      onNotify('Đăng nhập Google trong Cài đặt để đồng bộ Đội Bot & Phòng Chat lên Cloud.');
+      return;
+    }
+    setSyncingCloud(true);
+    try {
+      await Promise.all([
+        ...bots.map((b) => syncTeamBotToCloud(authUser, b)),
+        ...rooms.map((r) => syncTeamBotRoomToCloud(authUser, r)),
+      ]);
+      onNotify(`Đã đồng bộ ${bots.length} Bot và ${rooms.length} Phòng Chat lên Firestore Cloud.`);
+    } catch {
+      onNotify('Không thể đồng bộ Cloud lúc này. Dữ liệu vẫn an toàn trong Dexie cục bộ.');
+    } finally {
+      setSyncingCloud(false);
+    }
+  };
+
   const handleCreateRoom = async () => {
     const name = newRoomName.trim();
     if (!name) {
@@ -190,7 +247,7 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
       createdAt: now,
       updatedAt: now,
     };
-    await db.team_bot_rooms.put(room);
+    await persistRoom(room);
     setSelectedRoomId(room.id);
     setCreatingRoom(false);
     setNewRoomName('');
@@ -200,6 +257,9 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
 
   const handleDeleteRoom = async (room: TeamBotRoom) => {
     await db.team_bot_rooms.delete(room.id);
+    if (authUser?.emailVerified) {
+      void deleteTeamBotRoomFromCloud(authUser, room.id).catch(() => {});
+    }
     if (selectedRoomId === room.id) setSelectedRoomId(null);
     onNotify(`Đã xóa phòng "${room.name}".`);
   };
@@ -214,7 +274,8 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
     const nextIds = exists
       ? activeRoom.botIds.filter((id) => id !== botId)
       : [...activeRoom.botIds, botId];
-    await db.team_bot_rooms.update(activeRoom.id, {
+    await persistRoom({
+      ...activeRoom,
       botIds: nextIds,
       updatedAt: Date.now(),
     });
@@ -222,7 +283,8 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
 
   const handleChangeMode = async (mode: TeamBotCoordinationMode) => {
     if (!activeRoom) return;
-    await db.team_bot_rooms.update(activeRoom.id, {
+    await persistRoom({
+      ...activeRoom,
       coordinationMode: mode,
       updatedAt: Date.now(),
     });
@@ -232,7 +294,8 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
     const cleaned = text.trim();
     if (!cleaned) return;
     const nextMemories = upsertBotMemory(bot.memories, cleaned, source, Date.now());
-    await db.team_bots.update(bot.id, {
+    await persistBot({
+      ...bot,
       memories: nextMemories,
       updatedAt: Date.now(),
     });
@@ -241,7 +304,8 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
   };
 
   const handleDeleteBotMemory = async (bot: TeamBotProfile, memId: string) => {
-    await db.team_bots.update(bot.id, {
+    await persistBot({
+      ...bot,
       memories: bot.memories.filter((m) => m.id !== memId),
       updatedAt: Date.now(),
     });
@@ -277,7 +341,7 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
       createdAt: now,
       updatedAt: now,
     };
-    await db.team_bots.put(bot);
+    await persistBot(bot);
     setSelectedBotId(bot.id);
     setCreatingBot(false);
     setNewBotName('');
@@ -418,7 +482,8 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
           );
         }
 
-        await db.team_bot_rooms.update(activeRoom.id, {
+        await persistRoom({
+          ...activeRoom,
           messages: workingMessages,
           updatedAt: Date.now(),
         });
@@ -445,18 +510,18 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
       <aside className="flex w-full shrink-0 flex-col border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] lg:w-[290px] lg:border-b-0 lg:border-r">
         <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-3">
           <div className="min-w-0">
-            <h2 className="truncate text-[14px] font-semibold">Phòng Chat Đội Bot</h2>
-            <p className="text-[11px] text-[var(--text-muted)]">
-              {rooms.length} phòng · {bots.length} Bot chuyên môn
+            <h2 className="truncate text-[14px] font-semibold">Phòng Chat Nhóm</h2>
+            <p className="truncate text-[11px] text-[var(--text-muted)]">
+              {rooms.length} phòng · {bots.length} @Bot
             </p>
           </div>
           <button
             type="button"
             data-testid="create-bot-room-btn"
             onClick={() => setCreatingRoom((v) => !v)}
-            className="inline-flex h-8 items-center gap-1 rounded-[8px] bg-[var(--accent-primary)] px-2.5 text-[12px] font-medium text-white hover:opacity-90"
+            className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-[8px] bg-[var(--accent-primary)] px-2.5 text-[12px] font-medium text-white hover:opacity-90"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5 shrink-0" />
             <span>Tạo phòng</span>
           </button>
         </div>
@@ -910,34 +975,63 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
                         </div>
                       )}
                     </div>
+                    <span
+                      data-testid="room-bot-capacity-note"
+                      title={botCapacity.hint}
+                      className={`text-[11px] font-medium ${
+                        botCapacity.optimal ? 'text-emerald-500' : 'text-amber-500'
+                      }`}
+                    >
+                      · {botCapacity.optimal ? `Tối ưu (${activeRoomBots.length}/3 Bot)` : `Đông (${activeRoomBots.length} Bot · nên ≤ 3)`}
+                    </span>
+                    <span className="hidden text-[11px] text-[var(--text-muted)] sm:inline">
+                      · Bộ nhớ riêng từng Bot · Tài liệu chung: {pages.length} trang
+                    </span>
                   </div>
                 </div>
 
-                {/* 3 Coordination Modes */}
-                <div
-                  role="group"
-                  aria-label="Chế độ điều phối phòng Bot"
-                  className="flex items-center rounded-[9px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-0.5"
-                >
-                  {MODE_OPTIONS.map((opt) => {
-                    const active = activeRoom.coordinationMode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        data-testid={`room-mode-${opt.id}`}
-                        title={opt.desc}
-                        onClick={() => void handleChangeMode(opt.id)}
-                        className={`rounded-[7px] px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-                          active
-                            ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
+                {/* 3 Coordination Modes + Cloud Sync */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    role="group"
+                    aria-label="Chế độ điều phối phòng Bot"
+                    className="flex items-center rounded-[9px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-0.5"
+                  >
+                    {MODE_OPTIONS.map((opt) => {
+                      const active = activeRoom.coordinationMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`room-mode-${opt.id}`}
+                          title={opt.desc}
+                          onClick={() => void handleChangeMode(opt.id)}
+                          className={`rounded-[7px] px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                            active
+                              ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="team-bot-cloud-sync-btn"
+                    disabled={syncingCloud}
+                    onClick={() => void handleSyncTeamToCloud()}
+                    title={
+                      authUser?.emailVerified
+                        ? 'Đồng bộ Đội Bot, Bộ nhớ riêng & Phòng Chat lên Firestore Cloud'
+                        : 'Đang lưu cục bộ trên Dexie (đăng nhập Google để đồng bộ Cloud)'
+                    }
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-[var(--border-hairline)] px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  >
+                    <Cloud className="h-3.5 w-3.5" />
+                    <span>{authUser?.emailVerified ? 'Cloud Sync' : 'Dexie Local'}</span>
+                  </button>
                 </div>
               </div>
 
@@ -1075,6 +1169,15 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
                     </div>
                   )}
 
+                  {focusFilterResult && (
+                    <div
+                      data-testid="bot-room-focus-filter-nudge"
+                      className="mb-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[11.5px] text-amber-400"
+                    >
+                      {focusFilterResult.warning}
+                    </div>
+                  )}
+
                   <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-2.5 focus-within:border-[var(--accent-primary)]/70">
                     <textarea
                       ref={inputRef}
@@ -1089,11 +1192,13 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
                         }
                       }}
                       placeholder={
-                        activeRoom.coordinationMode === 'debate'
-                          ? 'Đưa 1 bài toán để cả Hội đồng Bot phản biện chéo và chốt phương án...'
-                          : activeRoom.coordinationMode === 'handoff'
-                            ? 'Mô tả yêu cầu để Primary Bot tự bàn giao cho Bot đúng chuyên môn...'
-                            : 'Gõ @ để gọi đích danh Bot (VD: @tai_chinh @phan_bien_gp07 kiểm tra ngân sách)...'
+                        activeRoom.coordinationMode === 'foreman'
+                          ? 'Giao 1 mục tiêu để Foreman Bot chia việc cho chuyên gia và chốt báo cáo tổng hợp...'
+                          : activeRoom.coordinationMode === 'debate'
+                            ? 'Đưa 1 bài toán để cả Hội đồng Bot phản biện chéo và chốt phương án...'
+                            : activeRoom.coordinationMode === 'handoff'
+                              ? 'Mô tả yêu cầu để Primary Bot tự bàn giao cho Bot đúng chuyên môn...'
+                              : 'Gõ @ để gọi đích danh Bot (VD: @tai_chinh @phan_bien_gp07 kiểm tra ngân sách)...'
                       }
                       className="w-full resize-none bg-transparent px-1.5 text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
                     />
@@ -1143,3 +1248,6 @@ export const TeamBotRoomView: React.FC<TeamBotRoomViewProps> = ({
     </div>
   );
 };
+
+export const TeamBotRoomView = BotRooms;
+export default BotRooms;

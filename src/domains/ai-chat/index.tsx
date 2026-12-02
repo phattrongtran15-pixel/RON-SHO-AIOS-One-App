@@ -1,4 +1,5 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertCircle,
@@ -8,6 +9,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Edit2,
   ExternalLink,
@@ -20,20 +22,25 @@ import {
   Maximize2,
   Minimize2,
   PanelLeft,
+  PanelRight,
   PanelRightClose,
   Pause,
+  PictureInPicture2,
   Play,
   Plus,
+  Presentation,
   Radio,
   RefreshCw,
   Replace,
   RotateCcw,
+  Send,
   Settings,
   ShieldAlert,
   Sparkles,
   Square,
   Target,
   Terminal,
+  Undo2,
   X,
 } from 'lucide-react';
 import {
@@ -137,10 +144,20 @@ import {
   buildMultiLayerCognitiveInstruction,
   parseMultiLayerResponse,
 } from '../../core/cognitiveLoop';
-import { LocalPcAgentView } from './LocalPcAgentView';
-import { TeamBotRoomView } from './TeamBotRoomView';
-import { WorkbenchCustomize } from './WorkbenchCustomize';
+import { LocalAgent } from './LocalAgent';
+import { BotRooms } from './BotRooms';
+import {
+  AGENT_PROMPTS_GALLERY,
+  MEETING_TRANSFORMER_TEMPLATES,
+} from '../../core/customAgentsSeries';
+import { parseNaturalScheduleCommand } from '../../core/securityGovernanceV5';
 
+const WorkbenchCustomize = lazy(() =>
+  import('./WorkbenchCustomize').then((m) => ({ default: m.WorkbenchCustomize })),
+);
+const CustomAgentsSeriesView = lazy(() =>
+  import('./CustomAgentsSeriesView').then((m) => ({ default: m.CustomAgentsSeriesView })),
+);
 const LiveVoiceOverlay = lazy(() =>
   import('./LiveVoiceOverlay').then((m) => ({ default: m.LiveVoiceOverlay })),
 );
@@ -178,6 +195,7 @@ interface WorkspaceDomainProps {
   serverGeminiConfigured: boolean;
   bridgeConnected: boolean | null;
   isOnline: boolean;
+  authUser?: User | null;
   authSignedIn: boolean;
   authDisplayName?: string | null;
   onRecheckServerStatus?: () => Promise<void> | void;
@@ -286,6 +304,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   serverGeminiConfigured,
   bridgeConnected,
   isOnline,
+  authUser = null,
   authSignedIn,
   authDisplayName = null,
   onRecheckServerStatus,
@@ -330,8 +349,28 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
   const [copilotExpanded, setCopilotExpanded] = useState(false);
+  const [copilotFloating, setCopilotFloating] = useState(false);
   const [copilotWidth, setCopilotWidth] = useState(400);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
+
+  // V5 Fullspace Chat state: /btw side-thread, /goal loop, Auxiliary Pane + Slide Deck, Templates Gallery
+  const [btwCard, setBtwCard] = useState<{
+    question: string;
+    answer: string;
+    loading: boolean;
+  } | null>(null);
+  const [activeGoalLoop, setActiveGoalLoop] = useState<{
+    objective: string;
+    step: number;
+    totalSteps: number;
+    completed: boolean;
+  } | null>(null);
+  const [auxPaneOpen, setAuxPaneOpen] = useState(false);
+  const [auxPaneTab, setAuxPaneTab] = useState<'slides' | 'artifacts' | 'terminal'>('slides');
+  const [slideIndex, setSlideIndex] = useState(0);
+  const [templatesGalleryOpen, setTemplatesGalleryOpen] = useState(false);
+  const [galleryFilter, setGalleryFilter] = useState<'meeting' | 'prompts'>('meeting');
+  const recentLocalTasks = useLiveQuery(() => db.local_agent_tasks.toArray(), []) ?? [];
 
   // Composer & Chat states
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -348,11 +387,19 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [recheckingServer, setRecheckingServer] = useState(false);
+  const [queuedMessagesBySession, setQueuedMessagesBySession] = useState<
+    Record<string, Array<{ id: string; content: string; createdAt: number }>>
+  >({});
+  const stoppedManuallyRef = useRef(false);
+  const prevStreamingRef = useRef(false);
 
   const activeApprovalBatch = activeSession
     ? approvalBatchBySession[activeSession.id] ?? null
     : null;
   const pendingApprovals = activeApprovalBatch?.proposals ?? [];
+  const activeQueuedMessages = activeSession
+    ? queuedMessagesBySession[activeSession.id] ?? []
+    : [];
 
   // Capability drawers & overlays
   const [notebookOpen, setNotebookOpen] = useState(false);
@@ -1507,6 +1554,162 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     const content = (overrideText !== undefined ? overrideText : session.draft).trim();
     if (!content && attachments.length === 0) return;
 
+    // V5 Smart Slash Command 1: /btw <question> — Side-thread answer without polluting main chat
+    if (/^\/btw(?:\s+|$)/i.test(content)) {
+      const sideQuestion = content.replace(/^\/btw\s*/i, '').trim() || 'Tóm tắt nhanh ngữ cảnh phiên hiện tại';
+      await persistSessionDraft(session.id, '');
+      setBtwCard({
+        question: sideQuestion,
+        answer: 'Đang trả lời nhanh bên lề mà không ngắt mạch hội thoại chính…',
+        loading: true,
+      });
+      if (
+        settings.activeProvider === 'gemini' &&
+        !serverGeminiConfigured &&
+        !settings.geminiApiKey.trim()
+      ) {
+        setBtwCard({
+          question: sideQuestion,
+          answer: `Ghi nhận câu hỏi bên lề: "${sideQuestion}". (Chưa có Gemini API Key nên hiển thị phản hồi cục bộ — mạch chat chính hoàn toàn giữ nguyên.)`,
+          loading: false,
+        });
+        return;
+      }
+      try {
+        let sideAcc = '';
+        const sideFinal = await streamAiResponse({
+          settings,
+          model: session.model || settings.defaultModel || 'auto',
+          messages: [
+            {
+              id: createId('btw'),
+              role: 'user',
+              content: sideQuestion,
+              createdAt: Date.now(),
+            },
+          ],
+          systemInstruction:
+            'Đây là câu hỏi bên lề (/btw). Trả lời thật ngắn gọn trong 2–4 câu tiếng Việt, đi thẳng vào trọng tâm.',
+          enableWebSearch: false,
+          enableTools: false,
+          serverGeminiConfigured,
+          onChunk: (delta) => {
+            sideAcc += delta;
+            setBtwCard({ question: sideQuestion, answer: sideAcc, loading: true });
+          },
+        });
+        setBtwCard({
+          question: sideQuestion,
+          answer: (sideFinal || sideAcc).trim() || 'Đã xử lý câu hỏi bên lề.',
+          loading: false,
+        });
+      } catch {
+        setBtwCard({
+          question: sideQuestion,
+          answer: `Đã ghi nhận câu hỏi bên lề "${sideQuestion}" ngoài luồng chính.`,
+          loading: false,
+        });
+      }
+      return;
+    }
+
+    // V5 Smart Slash Command 2: /goal <objective> — Lock goal loop banner
+    if (/^\/goal(?:\s+|$)/i.test(content)) {
+      const objective = content.replace(/^\/goal\s*/i, '').trim();
+      if (!objective) {
+        onNotify('Nhập mục tiêu sau /goal (VD: /goal Hoàn tất báo cáo quý và kiểm tra số liệu).');
+        return;
+      }
+      await persistSessionDraft(session.id, '');
+      setActiveGoalLoop({
+        objective,
+        step: 1,
+        totalSteps: 3,
+        completed: false,
+      });
+      onNotify(`Đã khóa mục tiêu /goal: "${objective}".`);
+      return;
+    }
+
+    // V5 Smart Slash Command 3: /learn <rule> — Push user correction to Bot Knowledge Approval Queue
+    if (/^\/learn(?:\s+|$)/i.test(content)) {
+      const learnedRule = content.replace(/^\/learn\s*/i, '').trim();
+      if (!learnedRule) {
+        onNotify('Nhập bài học/quy tắc sau /learn (VD: /learn Luôn dùng giọng văn ngắn gọn, không dùng từ sáo rỗng).');
+        return;
+      }
+      const now = Date.now();
+      const firstAgent = (await db.custom_agents.toArray())[0];
+      await db.knowledge_queue.put({
+        id: createId('kq'),
+        agentId: firstAgent?.id ?? 'agent_default',
+        agentName: firstAgent?.name ?? 'Trợ lý Chiến lược',
+        source: 'slash_learn',
+        ruleText: learnedRule,
+        tier: 'core_identity',
+        status: 'pending',
+        createdAt: now,
+      });
+      await logAudit({
+        action: 'slash_learn_queued',
+        target: firstAgent?.name ?? 'AgentOS',
+        decision: 'executed',
+        detail: learnedRule,
+      });
+      await persistSessionDraft(session.id, '');
+      onNotify('Đã đưa bản học /learn vào Hàng đợi duyệt Tri thức Bot (AgentOS & Series Studio).');
+      return;
+    }
+
+    // V5 Smart Slash Command 4: /schedule <natural Vietnamese prompt> — Create real automation Trigger
+    if (/^\/schedule(?:\s+|$)/i.test(content)) {
+      const rawPrompt = content.replace(/^\/schedule\s*/i, '').trim();
+      if (!rawPrompt) {
+        onNotify('Nhập lịch chạy sau /schedule (VD: /schedule mỗi sáng 7h tóm tắt công việc ưu tiên).');
+        return;
+      }
+      const parsed = parseNaturalScheduleCommand(rawPrompt);
+      const now = Date.now();
+      const newTrigger: TriggerItem = {
+        id: createId('trig'),
+        name: parsed.name,
+        method: 'POST',
+        url: '/api/automation/jobs',
+        targetMode: 'auto',
+        headersJson: JSON.stringify({ 'Content-Type': 'application/json' }),
+        bodyJson: JSON.stringify({
+          cron: parsed.cron,
+          humanCadence: parsed.humanCadence,
+          taskPrompt: parsed.taskPrompt,
+        }),
+        createdAt: now,
+      };
+      await db.triggers.put(newTrigger);
+      onSyncAutomation?.('trigger', newTrigger);
+      if (!isRunningOnStaticHost()) {
+        void fetch('/api/automation/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: newTrigger.id,
+            name: newTrigger.name,
+            cronExpr: parsed.cron,
+            prompt: parsed.taskPrompt,
+            enabled: true,
+          }),
+        }).catch(() => {});
+      }
+      await logAudit({
+        action: 'slash_schedule_created',
+        target: newTrigger.name,
+        decision: 'executed',
+        detail: `${parsed.humanCadence} (${parsed.cron})`,
+      });
+      await persistSessionDraft(session.id, '');
+      onNotify(`Đã tạo lịch chạy tự động "${parsed.name}" (${parsed.humanCadence} · ${parsed.cron}).`);
+      return;
+    }
+
     // Plan Mode (B06 + B10): outline execution steps first before running
     if (planModeEnabled && !bypassPlan) {
       setPendingPlan({
@@ -1571,8 +1774,90 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   }, [pendingPromptRequest]);
 
   const handleStopStreaming = () => {
+    stoppedManuallyRef.current = true;
     abortRef.current?.abort();
   };
+
+  const handleQueueMessage = async (text: string) => {
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    const session = await ensureSession();
+    if (!isStreaming) {
+      void handleSendPrompt(cleaned);
+      return;
+    }
+    const queuedItem = {
+      id: createId('qmsg'),
+      content: cleaned,
+      createdAt: Date.now(),
+    };
+    setQueuedMessagesBySession((prev) => ({
+      ...prev,
+      [session.id]: [...(prev[session.id] ?? []), queuedItem],
+    }));
+    onNotify('Đã đưa vào hàng đợi tin nhắn đang chờ — sẽ tự gửi sau khi AI trả lời xong.');
+  };
+
+  const handleRemoveQueuedMessage = (sessionId: string, queuedId: string) => {
+    setQueuedMessagesBySession((prev) => ({
+      ...prev,
+      [sessionId]: (prev[sessionId] ?? []).filter((item) => item.id !== queuedId),
+    }));
+    onNotify('Đã thu hồi tin nhắn đang chờ.');
+  };
+
+  const handleEditQueuedMessage = async (sessionId: string, queuedId: string) => {
+    const list = queuedMessagesBySession[sessionId] ?? [];
+    const target = list.find((item) => item.id === queuedId);
+    if (!target) return;
+    setQueuedMessagesBySession((prev) => ({
+      ...prev,
+      [sessionId]: (prev[sessionId] ?? []).filter((item) => item.id !== queuedId),
+    }));
+    await persistSessionDraft(sessionId, target.content);
+    onNotify('Đã đưa tin nhắn đang chờ xuống khung nhập để chỉnh sửa.');
+  };
+
+  const handleSendQueuedNow = (sessionId: string, queuedId: string) => {
+    const list = queuedMessagesBySession[sessionId] ?? [];
+    const target = list.find((item) => item.id === queuedId);
+    if (!target) return;
+    setQueuedMessagesBySession((prev) => ({
+      ...prev,
+      [sessionId]: (prev[sessionId] ?? []).filter((item) => item.id !== queuedId),
+    }));
+    if (isStreaming) {
+      stoppedManuallyRef.current = true;
+      abortRef.current?.abort();
+      window.setTimeout(() => {
+        stoppedManuallyRef.current = false;
+        void handleSendPrompt(target.content);
+      }, 120);
+    } else {
+      void handleSendPrompt(target.content);
+    }
+  };
+
+  // Auto-dispatch next pending queued message right after a streaming turn finishes naturally
+  useEffect(() => {
+    const justFinished = prevStreamingRef.current && !isStreaming;
+    prevStreamingRef.current = isStreaming;
+    if (!justFinished || !activeSession) return;
+    if (stoppedManuallyRef.current) {
+      stoppedManuallyRef.current = false;
+      return;
+    }
+    const queue = queuedMessagesBySession[activeSession.id] ?? [];
+    if (queue.length === 0) return;
+    const [nextItem, ...rest] = queue;
+    setQueuedMessagesBySession((prev) => ({
+      ...prev,
+      [activeSession.id]: rest,
+    }));
+    window.setTimeout(() => {
+      void handleSendPrompt(nextItem.content);
+    }, 60);
+  }, [isStreaming, activeSession, queuedMessagesBySession]);
 
   const finalizeApprovalResolution = async (
     session: Session,
@@ -1803,6 +2088,15 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       return;
     }
 
+    // V5 Read-Only Page Preservation: never overwrite a locked page; create linked copy instead
+    if (activePage.readOnlyLocked) {
+      const copyTitle = `${activePage.title || 'Trang tài liệu'} (Bản AI cập nhật)`;
+      const copyBody = `> Bản sao liên kết từ trang gốc đã khóa bảo vệ: **${activePage.title}**\n\n${activePage.content}\n\n---\n\n${markedReply}`;
+      await onCreatePage(activePage.projectId ?? scopedProjectId, copyTitle, copyBody);
+      onNotify(`Trang gốc đang bật khóa Chỉ đọc — đã tạo bản sao liên kết “${copyTitle}”.`);
+      return;
+    }
+
     const previousSnapshot = {
       title: activePage.title,
       content: activePage.content,
@@ -1869,6 +2163,11 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     const idx = activeSession.messages.findIndex((m) => m.id === msgId);
     if (idx === -1) return;
 
+    if (isStreaming) {
+      stoppedManuallyRef.current = true;
+      abortRef.current?.abort();
+    }
+
     const sessionId = activeSession.id;
     const prevMessages = [...activeSession.messages];
     const updatedMsgs = activeSession.messages.slice(0, idx + 1).map((m, i) =>
@@ -1880,13 +2179,63 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     setEditingMsgId(null);
     setEditingText('');
     onNotify('Đã chỉnh sửa và gửi lại tin nhắn.', () => {
+      stoppedManuallyRef.current = true;
       abortRef.current?.abort();
       void persistSessionUpdate(sessionId, { messages: prevMessages }).then(async () => {
         const restored = await db.sessions.get(sessionId);
         if (restored) onSyncSession(restored);
       });
     });
+
+    if (
+      settings.activeProvider === 'gemini' &&
+      !serverGeminiConfigured &&
+      !settings.geminiApiKey.trim()
+    ) {
+      return;
+    }
+    stoppedManuallyRef.current = false;
     await runAssistantTurn({ ...activeSession, messages: updatedMsgs }, updatedMsgs);
+  };
+
+  const handleRecallUserMessage = async (msgId: string) => {
+    if (!activeSession) return;
+    const idx = activeSession.messages.findIndex((m) => m.id === msgId);
+    if (idx === -1) return;
+
+    if (isStreaming) {
+      stoppedManuallyRef.current = true;
+      abortRef.current?.abort();
+    }
+
+    const sessionId = activeSession.id;
+    const prevMessages = [...activeSession.messages];
+    const targetMsg = activeSession.messages[idx];
+    // Remove the recalled user message and its paired assistant reply immediately following it (if any)
+    const nextHasAssistantReply = activeSession.messages[idx + 1]?.role === 'assistant';
+    const removeCount = nextHasAssistantReply ? 2 : 1;
+    const nextMessages = [
+      ...activeSession.messages.slice(0, idx),
+      ...activeSession.messages.slice(idx + removeCount),
+    ];
+
+    const nextDraft = activeSession.draft.trim() ? activeSession.draft : targetMsg.content;
+    await persistSessionUpdate(sessionId, {
+      messages: nextMessages,
+      draft: nextDraft,
+    });
+    const synced = await db.sessions.get(sessionId);
+    if (synced) onSyncSession(synced);
+    if (editingMsgId === msgId) {
+      setEditingMsgId(null);
+      setEditingText('');
+    }
+    onNotify('Đã thu hồi tin nhắn (nội dung đã trả về khung nhập).', () => {
+      void persistSessionUpdate(sessionId, { messages: prevMessages }).then(async () => {
+        const restored = await db.sessions.get(sessionId);
+        if (restored) onSyncSession(restored);
+      });
+    });
   };
 
   const handleRegenerateReply = async (assistantMsgId: string) => {
@@ -1901,6 +2250,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     const synced = await db.sessions.get(sessionId);
     if (synced) onSyncSession(synced);
     onNotify('Đang tạo lại phản hồi AI.', () => {
+      stoppedManuallyRef.current = true;
       abortRef.current?.abort();
       void persistSessionUpdate(sessionId, { messages: prevMessages }).then(async () => {
         const restored = await db.sessions.get(sessionId);
@@ -1910,16 +2260,20 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     await runAssistantTurn({ ...activeSession, messages: truncated }, truncated);
   };
 
-  const handleForkFromMessage = async (assistantMsgId: string) => {
-    if (!activeSession || isStreaming) return;
+  const handleForkFromMessage = async (targetMsgId: string) => {
+    if (!activeSession) return;
+    if (isStreaming) {
+      stoppedManuallyRef.current = true;
+      abortRef.current?.abort();
+    }
     const forked = forkSessionFromMessage({
       sourceSession: activeSession,
-      messageId: assistantMsgId,
+      messageId: targetMsgId,
       newSessionId: createId('sess'),
       idFactory: () => createId('msg'),
     });
     if (!forked) {
-      onNotify('Không tìm thấy phản hồi AI để rẽ nhánh.');
+      onNotify('Không tìm thấy tin nhắn để mở nhánh.');
       return;
     }
     await db.sessions.put(forked);
@@ -1935,7 +2289,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       }));
     }
     onSelectSession(forked.id);
-    onNotify(`Đã rẽ nhánh thành hội thoại mới “${forked.title}” và giữ nguyên toàn bộ ngữ cảnh.`);
+    onNotify(`Đã mở nhánh hội thoại mới “${forked.title}” và giữ nguyên toàn bộ ngữ cảnh.`);
   };
 
   const handleClearProjectSources = async () => {
@@ -2023,7 +2377,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
   if (workspaceView === 'automation') {
     return (
-      <div className="flex h-full w-full flex-col overflow-hidden pb-[56px] md:pb-0">
+      <div className="flex h-full w-full flex-col overflow-hidden">
         {renderSubviewTopbar('Tự động hóa')}
         <div className="min-h-0 flex-1 overflow-hidden">
           <Suspense fallback={renderLazyFallback('Tự động hóa')}>
@@ -2046,27 +2400,56 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
   if (workspaceView === 'customize') {
     return (
-      <div className="flex h-full w-full flex-col overflow-hidden pb-[56px] md:pb-0">
+      <div className="flex h-full w-full flex-col overflow-hidden">
         {renderSubviewTopbar('Tùy chỉnh')}
         <div className="min-h-0 flex-1 overflow-hidden">
-          <WorkbenchCustomize
-            roles={roles}
-            contexts={contexts}
-            commands={commands}
+          <Suspense fallback={renderLazyFallback('Tùy chỉnh AI')}>
+            <WorkbenchCustomize
+              roles={roles}
+              contexts={contexts}
+              commands={commands}
+              settings={settings}
+              projects={projects}
+              pages={pages}
+              activeProjectId={scopedProjectId}
+              authUser={authUser}
+              serverGeminiConfigured={serverGeminiConfigured}
+              bridgeConnected={bridgeConnected}
+              openWorkforceNonce={openWorkforceNonce}
+              onNotify={(msg) => onNotify(msg)}
+            />
+          </Suspense>
+        </div>
+      </div>
+    );
+  }
+
+  if (workspaceView === 'agents_studio') {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        <Suspense fallback={renderLazyFallback('AgentOS & Series Studio')}>
+          <CustomAgentsSeriesView
+            pages={pages}
+            projects={projects}
+            activeProjectId={scopedProjectId}
             settings={settings}
-            serverGeminiConfigured={serverGeminiConfigured}
-            bridgeConnected={bridgeConnected}
-            openWorkforceNonce={openWorkforceNonce}
+            onCreateWorkspacePage={async (title, content) => {
+              await onCreatePage(scopedProjectId, title, content);
+            }}
+            onOpenPage={(pageId) => {
+              onSelectPage?.(pageId);
+              onOpenDocumentView();
+            }}
             onNotify={(msg) => onNotify(msg)}
           />
-        </div>
+        </Suspense>
       </div>
     );
   }
 
   if (workspaceView === 'studio') {
     return (
-      <div className="flex h-full w-full flex-col overflow-hidden pb-[56px] md:pb-0">
+      <div className="flex h-full w-full flex-col overflow-hidden">
         {renderSubviewTopbar('Studio Media')}
         <div className="min-h-0 flex-1 overflow-hidden">
           <Suspense fallback={renderLazyFallback('Studio Media')}>
@@ -2089,7 +2472,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
   if (workspaceView === 'office') {
     return (
-      <div className="flex h-full w-full flex-col overflow-hidden pb-[56px] md:pb-0">
+      <div className="flex h-full w-full flex-col overflow-hidden">
         {renderSubviewTopbar('Google Workspace & Office')}
         <div className="min-h-0 flex-1 overflow-hidden">
           <Suspense fallback={renderLazyFallback('Google Workspace & Office')}>
@@ -2110,12 +2493,13 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   if (workspaceView === 'bot_rooms') {
     return (
       <div className="flex h-full w-full flex-col overflow-hidden">
-        <TeamBotRoomView
+        <BotRooms
           settings={settings}
           projects={projects}
           pages={pages}
           activeProjectId={scopedProjectId}
           serverGeminiConfigured={serverGeminiConfigured}
+          authUser={authUser}
           onNotify={(msg) => onNotify(msg)}
         />
       </div>
@@ -2125,10 +2509,11 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   if (workspaceView === 'local_agent') {
     return (
       <div className="flex h-full w-full flex-col overflow-hidden">
-        <LocalPcAgentView
+        <LocalAgent
           settings={settings}
           projects={projects}
           activeProjectId={scopedProjectId}
+          authUser={authUser}
           onOpenBridgeSettings={onOpenSettings}
           onNotify={(msg) => onNotify(msg)}
         />
@@ -2223,6 +2608,75 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           experienceMode === 'execute' ||
           experienceMode === 'agent')));
 
+  const renderQueuedMessagesPanel = () => {
+    if (!activeSession || activeQueuedMessages.length === 0) return null;
+    return (
+      <div
+        data-testid="queued-messages-panel"
+        className="rounded-xl border border-[var(--accent-primary)]/35 bg-[var(--bg-elevated)]/90 px-3 py-2 text-xs"
+      >
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 font-medium text-[var(--accent-primary)]">
+            <Clock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+            <span>Tin nhắn đang chờ ({activeQueuedMessages.length})</span>
+          </span>
+          <span className="text-[10.5px] text-[var(--text-muted)]">
+            Tự gửi sau lượt hiện tại
+          </span>
+        </div>
+        <div className="space-y-1.5">
+          {activeQueuedMessages.map((qItem, qIdx) => (
+            <div
+              key={qItem.id}
+              data-testid={`queued-message-item-${qItem.id}`}
+              className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5"
+            >
+              <div className="min-w-0 flex-1">
+                <span className="mr-1.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                  #{qIdx + 1}
+                </span>
+                <span className="break-words text-[12px] text-[var(--text-primary)]">
+                  {qItem.content}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  data-testid={`queued-send-now-${qItem.id}`}
+                  onClick={() => handleSendQueuedNow(activeSession.id, qItem.id)}
+                  title="Dừng lượt hiện tại và gửi ngay tin nhắn này"
+                  className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--accent-primary)]/15 px-2 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/25"
+                >
+                  <Send className="h-3 w-3" strokeWidth={1.75} />
+                  <span>Gửi ngay</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid={`queued-edit-${qItem.id}`}
+                  onClick={() => void handleEditQueuedMessage(activeSession.id, qItem.id)}
+                  title="Đưa xuống khung nhập để sửa"
+                  className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Edit2 className="h-3 w-3" strokeWidth={1.75} />
+                  <span className="hidden sm:inline">Sửa</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid={`queued-remove-${qItem.id}`}
+                  onClick={() => handleRemoveQueuedMessage(activeSession.id, qItem.id)}
+                  title="Thu hồi tin nhắn đang chờ"
+                  className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-400"
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
   // AI-FIRST LAUNCH SCREEN & FULLSPACE CHAT (workspaceView === 'chat')
   if (workspaceView === 'chat') {
     const isEmptyChat = messages.length === 0 && !isStreaming;
@@ -2276,6 +2730,34 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                   <span>Rewind</span>
                 </button>
               )}
+              <button
+                type="button"
+                data-testid="chat-templates-gallery-btn"
+                onClick={() => setTemplatesGalleryOpen((v) => !v)}
+                title="12 Mẫu biến đổi ghi chú họp & Thư viện Prompt AgentOS"
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                  templatesGalleryOpen
+                    ? 'border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Mẫu họp &amp; Prompt</span>
+              </button>
+              <button
+                type="button"
+                data-testid="chat-aux-pane-toggle"
+                onClick={() => setAuxPaneOpen((v) => !v)}
+                title="Ngăn phụ: Xem nhanh Slide Deck, Artifact & Terminal song song khung Chat"
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                  auxPaneOpen
+                    ? 'border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <PanelRight className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">Ngăn phụ</span>
+              </button>
               {onOpenArtifacts && (
                 <button
                   type="button"
@@ -2300,10 +2782,183 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             </div>
           </header>
 
+          {/* V5 Goal Loop Banner (/goal) & Side-Thread Card (/btw) & Templates Gallery Drawer */}
+          {(activeGoalLoop || btwCard || templatesGalleryOpen) && (
+            <div className="shrink-0 space-y-2 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/45 px-4 py-2.5 sm:px-6">
+              {activeGoalLoop && (
+                <div
+                  data-testid="chat-goal-loop-banner"
+                  className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3.5 py-2 text-xs"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Target className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
+                    <div className="min-w-0">
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        Mục tiêu đang khóa (/goal):{' '}
+                      </span>
+                      <span className="text-[var(--text-secondary)]">{activeGoalLoop.objective}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                      Bước {activeGoalLoop.step}/{activeGoalLoop.totalSteps}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActiveGoalLoop((g) =>
+                          g
+                            ? {
+                                ...g,
+                                step: Math.min(g.totalSteps, g.step + 1),
+                                completed: g.step + 1 >= g.totalSteps,
+                              }
+                            : null,
+                        )
+                      }
+                      className="rounded-md border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                    >
+                      {activeGoalLoop.completed ? 'Đã hoàn thành' : 'Tiến 1 bước'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveGoalLoop(null)}
+                      aria-label="Đóng mục tiêu"
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {btwCard && (
+                <div
+                  data-testid="chat-btw-card"
+                  className="mx-auto max-w-3xl rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-3 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[var(--accent-primary)]">
+                      Hỏi nhanh bên lề (/btw) · Không ngắt mạch chính
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setBtwCard(null)}
+                      aria-label="Đóng thẻ /btw"
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="mt-1 font-medium text-[var(--text-primary)]">
+                    Hỏi: {btwCard.question}
+                  </div>
+                  <p className="mt-1 whitespace-pre-wrap leading-relaxed text-[var(--text-secondary)]">
+                    {btwCard.answer}
+                  </p>
+                </div>
+              )}
+
+              {templatesGalleryOpen && (
+                <div
+                  data-testid="chat-templates-gallery-panel"
+                  className="mx-auto max-w-4xl space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setGalleryFilter('meeting')}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
+                          galleryFilter === 'meeting'
+                            ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                        }`}
+                      >
+                        12 Mẫu biến đổi Ghi chú Họp
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setGalleryFilter('prompts')}
+                        className={`rounded-lg px-2.5 py-1 text-xs font-medium ${
+                          galleryFilter === 'prompts'
+                            ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                        }`}
+                      >
+                        Thư viện Prompt AgentOS ({AGENT_PROMPTS_GALLERY.length})
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTemplatesGalleryOpen(false)}
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {galleryFilter === 'meeting' ? (
+                    <div className="grid max-h-56 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
+                      {MEETING_TRANSFORMER_TEMPLATES.map((tpl) => (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={async () => {
+                            const s = await ensureSession();
+                            await persistSessionDraft(
+                              s.id,
+                              `${tpl.promptPrefix}\n\n[Dán ghi chú cuộc họp vào đây]`,
+                            );
+                            setTemplatesGalleryOpen(false);
+                            onNotify(`Đã nạp mẫu "${tpl.label}" vào ô nhập lệnh.`);
+                          }}
+                          className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 p-2.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-semibold text-[var(--text-primary)]">{tpl.label}</span>
+                            <span className="text-[10px] uppercase text-[var(--text-muted)]">{tpl.category}</span>
+                          </div>
+                          <div className="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-muted)]">
+                            {tpl.promptPrefix}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="grid max-h-56 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
+                      {AGENT_PROMPTS_GALLERY.map((pr) => (
+                        <button
+                          key={pr.id}
+                          type="button"
+                          onClick={async () => {
+                            const s = await ensureSession();
+                            await persistSessionDraft(s.id, pr.prompt);
+                            setTemplatesGalleryOpen(false);
+                            onNotify(`Đã nạp Prompt "${pr.title}" vào ô nhập lệnh.`);
+                          }}
+                          className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 p-2.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-semibold text-[var(--text-primary)]">{pr.title}</span>
+                            <span className="text-[10px] text-[var(--text-muted)]">{pr.mode}</span>
+                          </div>
+                          <div className="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-muted)]">
+                            {pr.prompt}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Main Area: Centered Spacious Hero on Empty Chat, or Clean Thread on Active Chat */}
           {isEmptyChat ? (
-            <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-8 sm:px-8">
-              <div className="w-full max-w-2xl space-y-6">
+            <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-6 sm:px-8">
+              <div className="w-full max-w-2xl space-y-5">
                 <div className="text-center">
                   <h1
                     data-testid="ai-first-greeting"
@@ -2398,6 +3053,8 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                   settings={settings}
                   isStreaming={isStreaming}
                   onSend={(text) => handleSendPrompt(text)}
+                  onQueueMessage={(text) => void handleQueueMessage(text)}
+                  queuedCount={activeQueuedMessages.length}
                   onStop={handleStopStreaming}
                   onOpenLive={() => setLiveOpen(true)}
                   experienceMode={experienceMode}
@@ -2460,23 +3117,143 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
               <div
                 ref={scrollRef}
                 onScroll={handleScroll}
-                className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6"
+                className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6 sm:py-6"
               >
-                <div className="mx-auto max-w-3xl space-y-6">
+                <div className="mx-auto max-w-3xl space-y-5 pb-4">
                   {messages.map((msg) => {
                     const isUser = msg.role === 'user';
+                    const isEditing = editingMsgId === msg.id;
                     const linkedArts = (msg.artifactIds ?? [])
                       .map((id) => artifacts.find((a) => a.id === id))
                       .filter(Boolean) as ArtifactItem[];
                     return (
                       <div
                         key={msg.id}
-                        className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                        data-testid={`chat-message-${msg.id}`}
+                        className={`group flex flex-col gap-1.5 ${isUser ? 'items-end' : 'items-start'}`}
                       >
                         {isUser ? (
-                          <div className="max-w-[85%] rounded-2xl bg-[var(--bg-elevated)] px-4 py-2.5 text-sm leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
-                            {msg.content}
-                          </div>
+                          <>
+                            {msg.attachments && msg.attachments.length > 0 && (
+                              <div className="flex max-w-[90%] flex-wrap justify-end gap-1.5">
+                                {msg.attachments.map((att) => (
+                                  <div
+                                    key={att.id}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 py-1 text-xs text-[var(--text-secondary)]"
+                                  >
+                                    {att.dataUrl ? (
+                                      <img
+                                        src={att.dataUrl}
+                                        alt={att.name}
+                                        className="h-6 w-6 rounded object-cover"
+                                      />
+                                    ) : (
+                                      <FileText className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                    )}
+                                    <span className="max-w-[160px] truncate">{att.name}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {isEditing ? (
+                              <div
+                                data-testid={`edit-msg-box-${msg.id}`}
+                                className="w-full max-w-[92%] space-y-2 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3"
+                              >
+                                <textarea
+                                  rows={3}
+                                  data-testid={`edit-msg-input-${msg.id}`}
+                                  value={editingText}
+                                  onChange={(e) => setEditingText(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                                      e.preventDefault();
+                                      void handleSaveEditedUserMessage(msg.id);
+                                    } else if (e.key === 'Escape') {
+                                      setEditingMsgId(null);
+                                    }
+                                  }}
+                                  className="w-full resize-none bg-transparent text-sm leading-relaxed text-[var(--text-primary)] focus:outline-none"
+                                />
+                                <div className="flex justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingMsgId(null)}
+                                    className="rounded-lg px-2.5 py-1 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                  >
+                                    Hủy
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`edit-msg-save-${msg.id}`}
+                                    onClick={() => void handleSaveEditedUserMessage(msg.id)}
+                                    className="rounded-lg bg-[var(--btn-primary-bg)] px-3 py-1 text-xs font-semibold text-[var(--btn-primary-fg)] hover:opacity-90"
+                                  >
+                                    Lưu &amp; Gửi lại
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="max-w-[88%] break-words rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-2.5 text-sm leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
+                                  {msg.content}
+                                </div>
+                                <div className="flex flex-wrap items-center justify-end gap-1 text-[11px] text-[var(--text-muted)] opacity-100 transition-opacity sm:opacity-75 sm:group-hover:opacity-100">
+                                  <span className="mr-1 font-mono tabular-nums">
+                                    {formatViTime(msg.createdAt)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    data-testid={`edit-msg-${msg.id}`}
+                                    onClick={() => {
+                                      setEditingMsgId(msg.id);
+                                      setEditingText(msg.content);
+                                    }}
+                                    className="inline-flex h-7 items-center gap-1 rounded-md px-2 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                  >
+                                    <Edit2 className="h-3 w-3" strokeWidth={1.75} />
+                                    <span>Sửa</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`recall-msg-${msg.id}`}
+                                    onClick={() => void handleRecallUserMessage(msg.id)}
+                                    className="inline-flex h-7 items-center gap-1 rounded-md px-2 hover:bg-[var(--bg-hover)] hover:text-amber-400"
+                                  >
+                                    <Undo2 className="h-3 w-3" strokeWidth={1.75} />
+                                    <span>Thu hồi</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`fork-msg-${msg.id}`}
+                                    onClick={() => void handleForkFromMessage(msg.id)}
+                                    className="inline-flex h-7 items-center gap-1 rounded-md px-2 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                  >
+                                    <GitBranch className="h-3 w-3" strokeWidth={1.75} />
+                                    <span>Mở nhánh</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCopyReply(msg.id, msg.content)}
+                                    className="inline-flex h-7 items-center gap-1 rounded-md px-2 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                  >
+                                    {copiedMsgId === msg.id ? (
+                                      <>
+                                        <Check className="h-3 w-3 text-emerald-400" strokeWidth={1.75} />
+                                        <span>Đã chép</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                        <span>Chép</span>
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                              </>
+                            )}
+                          </>
                         ) : (
                           <div className="w-full space-y-2.5">
                             {msg.toolSteps && msg.toolSteps.length > 0 && (
@@ -2520,6 +3297,45 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                                 ))}
                               </div>
                             )}
+
+                            {/* Assistant Message Actions (Copy, Branch, Regenerate) */}
+                            <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[11px] text-[var(--text-muted)]">
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyReply(msg.id, msg.content)}
+                                className="inline-flex h-7 items-center gap-1 rounded-md px-2 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                              >
+                                {copiedMsgId === msg.id ? (
+                                  <>
+                                    <Check className="h-3 w-3 text-emerald-400" strokeWidth={1.75} />
+                                    <span>Đã chép</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                    <span>Chép</span>
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`fork-reply-${msg.id}`}
+                                onClick={() => void handleForkFromMessage(msg.id)}
+                                className="inline-flex h-7 items-center gap-1 rounded-md px-2 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                              >
+                                <GitBranch className="h-3 w-3" strokeWidth={1.75} />
+                                <span>Mở nhánh</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleRegenerateReply(msg.id)}
+                                disabled={isStreaming}
+                                className="inline-flex h-7 items-center gap-1 rounded-md px-2 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                              >
+                                <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
+                                <span>Tạo lại</span>
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -2533,10 +3349,11 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                           <MarkdownRenderer content={streamingContent} />
                         </div>
                       ) : (
-                        <div className="flex items-center gap-1.5 py-2 text-xs text-[var(--text-muted)]">
+                        <div className="flex items-center gap-2 py-2 text-xs text-[var(--text-muted)]">
                           <span className="ron-dot h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]" />
                           <span className="ron-dot ron-dot-2 h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]" />
                           <span className="ron-dot ron-dot-3 h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]" />
+                          <span className="ml-1 text-[11px]">AI đang phản hồi…</span>
                         </div>
                       )}
                     </div>
@@ -2544,8 +3361,10 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                 </div>
               </div>
 
-              <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-3 sm:px-6">
+              <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5 sm:px-6 sm:py-3">
                 <div className="mx-auto max-w-3xl space-y-2">
+                  {renderQueuedMessagesPanel()}
+
                   {pendingPlan && (
                     <div
                       data-testid="plan-mode-preview-card"
@@ -2617,6 +3436,8 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                     settings={settings}
                     isStreaming={isStreaming}
                     onSend={(text) => handleSendPrompt(text)}
+                    onQueueMessage={(text) => void handleQueueMessage(text)}
+                    queuedCount={activeQueuedMessages.length}
                     onStop={handleStopStreaming}
                     onOpenLive={() => setLiveOpen(true)}
                     experienceMode={experienceMode}
@@ -2642,6 +3463,135 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             </>
           )}
         </div>
+
+        {/* V5 Collapsible Auxiliary Pane (Interactive Slide Deck · Artifacts · PC Terminal) */}
+        {auxPaneOpen && !openArtifact && (() => {
+          const slideSourceText =
+            artifacts[0]?.versions?.[artifacts[0].versions.length - 1]?.content ||
+            activePage?.content ||
+            '# RON-SHO AIOS V5\n\nKhông gian làm việc AI-First toàn diện.\n\n---\n\n## Slide 2 — Kiến trúc 5 Nhóm\n\n- Pin & Yêu thích\n- AI Workspace & AgentOS\n- System Control & Projects\n\n---\n\n## Slide 3 — Sẵn sàng thực thi\n\nSử dụng lệnh `/btw`, `/goal`, `/learn`, `/schedule` ngay trong khung chat.';
+          const slides = slideSourceText
+            .split(/\n---+\n/g)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const safeSlideIdx = Math.min(slideIndex, Math.max(0, slides.length - 1));
+          return (
+            <aside
+              data-testid="chat-auxiliary-pane"
+              aria-label="Ngăn phụ xem nhanh"
+              className="hidden h-full w-[380px] shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-elevated)]/40 xl:flex"
+            >
+              <div className="flex h-12 items-center justify-between border-b border-[var(--border-hairline)] px-3">
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      { id: 'slides', label: 'Slide Deck' },
+                      { id: 'artifacts', label: `Artifact (${artifacts.length})` },
+                      { id: 'terminal', label: 'Terminal PC' },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setAuxPaneTab(t.id)}
+                      className={`rounded-md px-2 py-1 text-[11.5px] font-medium ${
+                        auxPaneTab === t.id
+                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAuxPaneOpen(false)}
+                  aria-label="Đóng ngăn phụ"
+                  className="rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto p-4">
+                {auxPaneTab === 'slides' && (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                      <span className="inline-flex items-center gap-1 font-medium text-[var(--text-primary)]">
+                        <Presentation className="h-3.5 w-3.5" />
+                        Trình chiếu nhanh
+                      </span>
+                      <span className="font-mono tabular-nums">
+                        Slide {safeSlideIdx + 1}/{Math.max(1, slides.length)}
+                      </span>
+                    </div>
+                    <div className="min-h-[220px] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 text-xs">
+                      <MarkdownRenderer content={slides[safeSlideIdx] || ''} />
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <button
+                        type="button"
+                        disabled={safeSlideIdx <= 0}
+                        onClick={() => setSlideIndex((i) => Math.max(0, i - 1))}
+                        className="rounded-lg border border-[var(--border-hairline)] px-3 py-1 text-xs disabled:opacity-40"
+                      >
+                        ← Trước
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeSlideIdx >= slides.length - 1}
+                        onClick={() => setSlideIndex((i) => Math.min(slides.length - 1, i + 1))}
+                        className="rounded-lg border border-[var(--border-hairline)] px-3 py-1 text-xs disabled:opacity-40"
+                      >
+                        Tiếp →
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {auxPaneTab === 'artifacts' && (
+                  <div className="space-y-2">
+                    {artifacts.length === 0 ? (
+                      <p className="text-xs text-[var(--text-muted)]">Chưa có Artifact nào.</p>
+                    ) : (
+                      artifacts.slice(0, 8).map((art) => (
+                        <button
+                          key={art.id}
+                          type="button"
+                          onClick={() => setOpenArtifactId(art.id)}
+                          className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-left hover:bg-[var(--bg-hover)]"
+                        >
+                          <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                            {art.title}
+                          </div>
+                          <div className="mt-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                            {art.kind} · v{art.currentVersion}
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+                {auxPaneTab === 'terminal' && (
+                  <div className="space-y-2 font-mono text-[11px]">
+                    {(recentLocalTasks[0]?.terminalLog ?? []).slice(-12).map((line) => (
+                      <div
+                        key={line.id}
+                        className="rounded border border-[var(--border-hairline)] bg-[var(--code-bg)] px-2.5 py-1.5 text-[var(--text-secondary)]"
+                      >
+                        {line.text}
+                      </div>
+                    ))}
+                    {(recentLocalTasks[0]?.terminalLog ?? []).length === 0 && (
+                      <p className="font-sans text-xs text-[var(--text-muted)]">
+                        Chưa có log Local PC Agent gần đây.
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            </aside>
+          );
+        })()}
 
         {/* Split Artifact Runner beside AI-First Chat when opened */}
         {openArtifact && (
@@ -2837,7 +3787,9 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           className={`relative flex h-full flex-col bg-[var(--bg-canvas)] ${
             copilotExpanded
               ? 'min-w-0 flex-1 max-md:fixed max-md:inset-0 max-md:z-40'
-              : 'w-full shrink-0 border-l border-[var(--border-hairline)] lg:w-[var(--copilot-w)] max-lg:fixed max-lg:z-40 max-lg:shadow-2xl max-lg:md:right-0 max-lg:md:left-auto max-lg:md:bottom-0 max-lg:md:top-[44px] max-lg:md:h-auto max-lg:md:w-[420px] max-lg:md:max-w-[92vw] max-md:inset-x-0 max-md:bottom-0 max-md:top-auto max-md:h-[78dvh] max-md:rounded-t-2xl max-md:border-l-0 max-md:border-t max-md:border-[var(--border-strong)]'
+              : copilotFloating
+                ? 'fixed right-5 bottom-5 z-40 h-[72vh] w-[420px] max-w-[92vw] overflow-hidden rounded-2xl border border-[var(--border-strong)] shadow-2xl'
+                : 'w-full shrink-0 border-l border-[var(--border-hairline)] lg:w-[var(--copilot-w)] max-lg:fixed max-lg:z-40 max-lg:shadow-2xl max-lg:md:right-0 max-lg:md:left-auto max-lg:md:bottom-0 max-lg:md:top-[44px] max-lg:md:h-auto max-lg:md:w-[420px] max-lg:md:max-w-[92vw] max-md:inset-x-0 max-md:bottom-0 max-md:top-auto max-md:h-[78dvh] max-md:rounded-t-2xl max-md:border-l-0 max-md:border-t max-md:border-[var(--border-strong)]'
           }`}
         >
           {/* Mobile Bottom Sheet Drag Indicator */}
@@ -3006,8 +3958,29 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
               <button
                 type="button"
+                data-testid="copilot-floating-toggle"
+                onClick={() => {
+                  setCopilotExpanded(false);
+                  setCopilotFloating((v) => !v);
+                }}
+                title={copilotFloating ? 'Gắn cố định lại bên phải (Docked)' : 'Chế độ nổi (Floating Co-Pilot)'}
+                aria-label="Chuyển chế độ nổi Floating Co-Pilot"
+                className={`hidden h-7 w-7 items-center justify-center rounded-[8px] transition-colors md:flex ${
+                  copilotFloating
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <PictureInPicture2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </button>
+
+              <button
+                type="button"
                 data-testid="copilot-expand-toggle"
-                onClick={() => setCopilotExpanded((v) => !v)}
+                onClick={() => {
+                  setCopilotFloating(false);
+                  setCopilotExpanded((v) => !v);
+                }}
                 title={copilotExpanded ? 'Thu gọn về thanh bên phải' : 'Mở rộng toàn màn hình'}
                 aria-label={copilotExpanded ? 'Thu gọn Co-Pilot' : 'Mở rộng Co-Pilot toàn màn hình'}
                 className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-7 md:w-7 md:min-h-0 md:min-w-0"
@@ -3332,20 +4305,39 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                           )}
 
                           {!isEditing && (
-                            <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                              <span className="font-mono tabular-nums">
+                            <div className="flex flex-wrap items-center justify-end gap-1 text-[11px] text-[var(--text-muted)] opacity-100 transition-opacity sm:opacity-75 sm:group-hover:opacity-100 focus-within:opacity-100">
+                              <span className="mr-1 font-mono tabular-nums">
                                 {formatViTime(msg.createdAt)}
                               </span>
                               <button
                                 type="button"
+                                data-testid={`copilot-edit-msg-${msg.id}`}
                                 onClick={() => {
                                   setEditingMsgId(msg.id);
                                   setEditingText(msg.content);
                                 }}
-                                className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
+                                className="inline-flex h-6 items-center gap-1 rounded px-1.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                               >
                                 <Edit2 className="h-3 w-3" strokeWidth={1.75} />
                                 <span>Sửa</span>
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`copilot-recall-msg-${msg.id}`}
+                                onClick={() => void handleRecallUserMessage(msg.id)}
+                                className="inline-flex h-6 items-center gap-1 rounded px-1.5 hover:bg-[var(--bg-hover)] hover:text-amber-400"
+                              >
+                                <Undo2 className="h-3 w-3" strokeWidth={1.75} />
+                                <span>Thu hồi</span>
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`copilot-fork-msg-${msg.id}`}
+                                onClick={() => void handleForkFromMessage(msg.id)}
+                                className="inline-flex h-6 items-center gap-1 rounded px-1.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                              >
+                                <GitBranch className="h-3 w-3" strokeWidth={1.75} />
+                                <span>Mở nhánh</span>
                               </button>
                             </div>
                           )}
@@ -3761,6 +4753,8 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
               </div>
             )}
 
+            {renderQueuedMessagesPanel()}
+
             <ChatComposer
               sessionId={activeSession?.id ?? null}
               draft={activeSession?.draft ?? ''}
@@ -3791,6 +4785,8 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
               settings={settings}
               isStreaming={isStreaming}
               onSend={(text) => handleSendPrompt(text)}
+              onQueueMessage={(text) => void handleQueueMessage(text)}
+              queuedCount={activeQueuedMessages.length}
               onStop={handleStopStreaming}
               onOpenLive={() => setLiveOpen(true)}
               experienceMode={experienceMode}

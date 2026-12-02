@@ -19,6 +19,7 @@ import {
   Shield,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Trash2,
   Upload,
   UserCircle2,
@@ -30,12 +31,15 @@ import {
 } from '../../core/aiGateway';
 import { db, exportAllData, importAllData, type FullBackupPayload } from '../../core/db';
 import { formatViDateTime } from '../../core/logic';
+import type { MasterInstructionsConfig } from '../../core/masterInstructions';
+import type { LocalPinLockRecord } from '../../core/pinAuthSecurity';
 import {
   isDefaultSidebarLayout,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_SECTION_LABELS,
   type SidebarSectionId,
 } from '../../core/sidebarLayout';
+import { computeUsageQuotaSnapshot } from '../../core/securityGovernanceV5';
 import type {
   AccentPresetId,
   AppSettings,
@@ -44,6 +48,7 @@ import type {
   GeminiModelId,
   InterfaceLayoutMode,
   MessageQueueBehavior,
+  MotionPreferenceSetting,
   PermissionPolicyMode,
   ProviderId,
   SendKeyBehavior,
@@ -52,9 +57,13 @@ import type {
   WorkspaceRole,
 } from '../../core/types';
 import { usePWAInstall } from '../../core/usePWAInstall';
+import { EmailPasswordAuthPanel, PinLockSettingsCard } from '../../components/AuthPinLockControls';
+import { MasterInstructionsStudio } from '../../components/MasterInstructionsStudio';
+import { QrPairingCard } from '../../components/QrPairingCard';
 
 export type SettingsModalTab =
   | 'general'
+  | 'personalization'
   | 'appearance'
   | 'models'
   | 'account'
@@ -65,7 +74,7 @@ export type SettingsModalTab =
   | 'backup'
   | 'audit';
 
-type CanonicalSettingsTab = 'general' | 'appearance' | 'models' | 'account';
+type CanonicalSettingsTab = 'general' | 'personalization' | 'appearance' | 'models' | 'account';
 
 interface SettingsModalProps {
   open: boolean;
@@ -84,6 +93,11 @@ interface SettingsModalProps {
   auditLogs: AuditLog[];
   onBridgeStatusChange: (connected: boolean) => void;
   onNotify: (msg: string) => void;
+  masterInstructions?: MasterInstructionsConfig;
+  onMasterInstructionsChange?: (next: MasterInstructionsConfig) => void;
+  pinRecord?: LocalPinLockRecord | null;
+  onPinRecordChange?: (rec: LocalPinLockRecord | null) => void;
+  onLockNow?: () => void;
 }
 
 const SURFACE_THEMES: Array<{
@@ -160,6 +174,7 @@ const PERMISSION_MODES: Array<{ id: PermissionPolicyMode; label: string; desc: s
 ];
 
 function normalizeTab(tab: SettingsModalTab): CanonicalSettingsTab {
+  if (tab === 'personalization') return 'personalization';
   if (tab === 'appearance') return 'appearance';
   if (tab === 'models' || tab === 'providers') return 'models';
   if (tab === 'account' || tab === 'backup' || tab === 'audit' || tab === 'shortcuts') return 'account';
@@ -183,6 +198,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   auditLogs,
   onBridgeStatusChange,
   onNotify,
+  masterInstructions,
+  onMasterInstructionsChange,
+  pinRecord = null,
+  onPinRecordChange,
+  onLockNow,
 }) => {
   const [tab, setTab] = useState<CanonicalSettingsTab>(() => normalizeTab(initialTab));
   const [searchQuery, setSearchQuery] = useState('');
@@ -315,25 +335,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         keywords: 'chung bo cuc interface layout knowledge work system ops input enter ctrl queue voice zephyr sidebar reset',
       },
       {
+        id: 'personalization',
+        label: 'Cá nhân hóa & Chỉ thị nền',
+        subtitle: 'Hồ sơ Chủ nhân · RON-SHO.md · Tính cách',
+        icon: <Sparkles className="h-4 w-4" strokeWidth={1.75} />,
+        keywords: 'ca nhan hoa chi thi nen master instructions ron-sho.md agents.md tinh cach personality style anh ron phan bien gp-07',
+      },
+      {
         id: 'appearance',
         label: 'Giao diện & Màu sắc',
-        subtitle: '5 Theme · 6 Accent · Cỡ chữ',
+        subtitle: '5 Theme · 6 Accent · Motion · Cỡ chữ',
         icon: <Palette className="h-4 w-4" strokeWidth={1.75} />,
-        keywords: 'giao dien mau sac theme paper charcoal midnight sepia accent cobalt emerald violet amber rose ink font size density',
+        keywords: 'giao dien mau sac theme paper charcoal midnight sepia accent cobalt emerald violet amber rose ink font size density motion chuyen canh',
       },
       {
         id: 'models',
         label: 'AI, Quyền hạn & Kết nối',
-        subtitle: 'Model · Bridge PC · Local/Remote',
+        subtitle: 'Model · Bridge PC · QR Mobile',
         icon: <Cpu className="h-4 w-4" strokeWidth={1.75} />,
-        keywords: 'ai model gemini provider byok api key bridge pc ollama quyen han permission local remote role owner manager member',
+        keywords: 'ai model gemini provider byok api key bridge pc ollama qr code mobile remote quyen han permission local remote role owner manager member',
       },
       {
         id: 'account',
-        label: 'Tài khoản, Dữ liệu & Phím tắt',
-        subtitle: 'Google · Sao lưu · Ctrl+/ · Audit',
+        label: 'Tài khoản, Bảo mật & Dữ liệu',
+        subtitle: 'Email/Google · PIN Lock · Sao lưu · Audit',
         icon: <UserCircle2 className="h-4 w-4" strokeWidth={1.75} />,
-        keywords: 'tai khoan google cloud sync du lieu indexeddb backup export import json phim tat shortcuts ctrl audit log pwa',
+        keywords: 'tai khoan google email password mat khau pin lock khoa ung dung bao mat cloud sync du lieu indexeddb backup export import json phim tat shortcuts ctrl audit log pwa',
       },
     ],
     [],
@@ -625,6 +652,105 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </section>
 
+                {/* V5 Quota & Usage Meter + Prevent Sleep + Focus Filter Quarterly Goals */}
+                <section className="space-y-4 border-b border-[var(--border-hairline)] pb-7">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                      Hạn mức 5h/7 ngày, Chống ngủ máy &amp; Mục tiêu Quý (V5)
+                    </h3>
+                    <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                      Theo dõi hạn mức luân phiên, bật Wake Lock khi chạy tác vụ AI dài và khóa mục tiêu cho Focus Filter.
+                    </p>
+                  </div>
+                  {(() => {
+                    const quota = computeUsageQuotaSnapshot({
+                      messagesLast5h: Math.min(80, auditLogs.length * 2),
+                      messagesLast7d: Math.min(600, (storageStats?.sessions ?? 0) * 12 + auditLogs.length * 4),
+                    });
+                    return (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3">
+                          <div className="flex justify-between text-xs">
+                            <span className="font-medium">Cửa sổ 5 giờ</span>
+                            <span className="font-mono tabular-nums">{quota.pct5h}%</span>
+                          </div>
+                          <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[var(--bg-canvas)]">
+                            <div
+                              className="h-full bg-[var(--accent-primary)]"
+                              style={{ width: `${quota.pct5h}%` }}
+                            />
+                          </div>
+                          <div className="mt-1 text-[10.5px] text-[var(--text-muted)]">
+                            Làm mới sau {quota.reset5hLabel}
+                          </div>
+                        </div>
+                        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3">
+                          <div className="flex justify-between text-xs">
+                            <span className="font-medium">Cửa sổ 7 ngày</span>
+                            <span className="font-mono tabular-nums">{quota.pct7d}%</span>
+                          </div>
+                          <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[var(--bg-canvas)]">
+                            <div
+                              className="h-full bg-emerald-500"
+                              style={{ width: `${quota.pct7d}%` }}
+                            />
+                          </div>
+                          <div className="mt-1 text-[10.5px] text-[var(--text-muted)]">
+                            Làm mới sau {quota.reset7dLabel}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3.5 py-2.5">
+                    <div>
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        Prevent Sleep (Wake Lock API)
+                      </div>
+                      <div className="text-[11px] text-[var(--text-secondary)]">
+                        Giữ máy tỉnh táo khi chạy Local PC Agent hoặc AgentOS tự động dài.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="settings-prevent-sleep-toggle"
+                      onClick={() => {
+                        const next = !settings.preventSleep;
+                        void updateSettings({ preventSleep: next });
+                        onNotify(next ? 'Đã bật chống ngủ máy (Prevent Sleep).' : 'Đã tắt Prevent Sleep.');
+                      }}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                        settings.preventSleep
+                          ? 'border-emerald-500/50 bg-emerald-500/12 text-emerald-400'
+                          : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {settings.preventSleep ? 'Đang bật' : 'Đang tắt'}
+                    </button>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[var(--text-primary)]">
+                      Mục tiêu Quý cho Focus Filter (mỗi dòng 1 mục tiêu)
+                    </label>
+                    <textarea
+                      rows={2}
+                      data-testid="settings-quarterly-goals-input"
+                      value={(settings.quarterlyGoals ?? []).join('\n')}
+                      onChange={(e) => {
+                        const goals = e.target.value
+                          .split('\n')
+                          .map((g) => g.trim())
+                          .filter(Boolean);
+                        void updateSettings({ quarterlyGoals: goals });
+                      }}
+                      placeholder="VD: Hoàn thiện phát hành V5 RON-SHO AIOS&#10;Tăng trưởng chuỗi video YouTube Series"
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                    />
+                  </div>
+                </section>
+
                 {/* Reset Sidebar Layout */}
                 <section className="space-y-3">
                   <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
@@ -652,6 +778,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </section>
               </>
+            )}
+
+            {/* TAB 1B: CÁ NHÂN HÓA & CHỈ THỊ NỀN (MASTER INSTRUCTIONS / RON-SHO.MD) */}
+            {effectiveTab === 'personalization' && masterInstructions && onMasterInstructionsChange && (
+              <MasterInstructionsStudio
+                config={masterInstructions}
+                onChange={onMasterInstructionsChange}
+                onNotify={onNotify}
+              />
             )}
 
             {/* TAB 2: GIAO DIỆN & MÀU SẮC */}
@@ -812,6 +947,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           {opt.label}
                         </button>
                       ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col justify-between gap-3 border-t border-[var(--border-hairline)] pt-4 sm:flex-row sm:items-center">
+                    <div>
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        Hiệu ứng chuyển cảnh (Motion)
+                      </div>
+                      <div className="text-[11px] text-[var(--text-secondary)]">
+                        Tôn trọng prefers-reduced-motion; chuyển tab và cửa sổ mượt chuẩn Linear/Notion.
+                      </div>
+                    </div>
+                    <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-0.5">
+                      {(
+                        [
+                          { id: 'smooth', label: 'Mượt (Mặc định)' },
+                          { id: 'minimal', label: 'Tối giản' },
+                          { id: 'off', label: 'Tắt' },
+                        ] as Array<{ id: MotionPreferenceSetting; label: string }>
+                      ).map((opt) => {
+                        const currentMotion: MotionPreferenceSetting = settings.motionPreference ?? 'smooth';
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            data-testid={`motion-pref-${opt.id}`}
+                            onClick={() => {
+                              void updateSettings({ motionPreference: opt.id });
+                              onNotify(`Đã chuyển hiệu ứng Motion sang: ${opt.label}.`);
+                            }}
+                            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                              currentMotion === opt.id
+                                ? 'bg-[var(--bg-canvas)] text-[var(--text-primary)] shadow-xs'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 </section>
@@ -1035,6 +1210,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span className="text-xs text-[var(--text-secondary)]">{ollamaStatusMsg}</span>
                     )}
                   </div>
+
+                  {/* Safe Origin-Only QR Pairing for Mobile Remote */}
+                  <div className="pt-2">
+                    <QrPairingCard bridgeBaseUrl={settings.bridgeBaseUrl} onNotify={onNotify} />
+                  </div>
                 </section>
 
                 {/* Workspace Role Preview (tucked cleanly here, removed from Sidebar footer) */}
@@ -1114,6 +1294,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span>Đăng nhập Google</span>
                     </button>
                   )}
+                </section>
+
+                {/* V5.1 Email & Password Auth Gate + Local SHA-256 PIN Lock */}
+                <section className="space-y-4 border-b border-[var(--border-hairline)] pb-6">
+                  <EmailPasswordAuthPanel currentUser={authUser} onNotify={onNotify} />
+                  <PinLockSettingsCard
+                    pinRecord={pinRecord}
+                    onPinRecordChange={(rec) => onPinRecordChange?.(rec)}
+                    onLockNow={onLockNow}
+                    onNotify={onNotify}
+                  />
                 </section>
 
                 {/* Local IndexedDB Storage & Backup */}

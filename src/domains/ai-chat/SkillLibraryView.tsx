@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Cpu,
+  GitBranch,
   GraduationCap,
   Search,
   Settings,
@@ -13,6 +14,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { TeachTaskStudio } from './TeachTaskStudio';
+import { SpecSkillTreeTab } from './SpecSkillTreeTab';
 import type {
   AuditLog,
   PipelineRun,
@@ -67,7 +69,7 @@ export const SkillLibraryView: React.FC<SkillLibraryViewProps> = ({
   onOpenNotebook,
   onNotify,
 }) => {
-  const [activeTab, setActiveTab] = useState<'skills' | 'runtime' | 'teach'>('skills');
+  const [activeTab, setActiveTab] = useState<'skills' | 'skill_tree' | 'runtime' | 'teach'>('skills');
   const [selectedGroup, setSelectedGroup] = useState<SkillGroupId | 'all'>('all');
   const [query, setQuery] = useState('');
   const [expandedCardIds, setExpandedCardIds] = useState<Record<string, boolean>>({});
@@ -167,6 +169,20 @@ export const SkillLibraryView: React.FC<SkillLibraryViewProps> = ({
               <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
                 {skills.length}
               </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="skill-tab-tree"
+              onClick={() => setActiveTab('skill_tree')}
+              className={`inline-flex items-center gap-2 border-b-2 pb-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
+                activeTab === 'skill_tree'
+                  ? 'border-[var(--accent-primary)] text-[var(--text-primary)]'
+                  : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <GitBranch className="h-4 w-4" strokeWidth={1.75} />
+              <span>Cây Kỹ năng (L1–L5) &amp; Fail/Win</span>
             </button>
 
             <button
@@ -490,6 +506,11 @@ export const SkillLibraryView: React.FC<SkillLibraryViewProps> = ({
               ))}
             </div>
           </section>
+        )}
+
+        {/* TAB 2B: Spec Skill Tree (4 Pillars L1-L5) & Fail/Win Ledger */}
+        {activeTab === 'skill_tree' && (
+          <SpecSkillTreeTab onNotify={(msg) => onNotify?.(msg)} />
         )}
 
         {/* TAB 3: Teach a Task & Capability Learning v0.4 */}

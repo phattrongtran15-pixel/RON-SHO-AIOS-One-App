@@ -9,6 +9,8 @@ export type ChatWorkspaceView =
   | 'document'
   | 'bot_rooms'
   | 'local_agent'
+  | 'agents_studio'
+  | 'managed_browser'
   | 'artifacts'
   | 'studio'
   | 'office'
@@ -22,6 +24,8 @@ export type SystemControlTab =
   | 'uat'
   | 'automation'
   | 'customize'
+  | 'governance'
+  | 'gen_ledger'
   | 'manifest';
 
 export type AiExperienceMode =
@@ -121,6 +125,14 @@ export interface PageVersion {
   createdAt: number;
 }
 
+export interface DocumentInlineComment {
+  id: string;
+  selectedText: string;
+  comment: string;
+  resolved: boolean;
+  createdAt: number;
+}
+
 export interface WorkspacePage {
   id: string;
   projectId: string | null;
@@ -129,6 +141,9 @@ export interface WorkspacePage {
   tags?: string[];
   pinned: boolean;
   highPriority?: boolean;
+  readOnlyLocked?: boolean;
+  visibility?: 'internal' | 'client_shared';
+  inlineComments?: DocumentInlineComment[];
   versions: PageVersion[];
   createdAt: number;
   updatedAt: number;
@@ -406,6 +421,17 @@ export type SendKeyBehavior = 'enter' | 'ctrl_enter';
 export type MessageQueueBehavior = 'immediate' | 'queue';
 export type PermissionPolicyMode = 'ask' | 'safe' | 'bounded_auto';
 
+export type MotionPreferenceSetting = 'smooth' | 'minimal' | 'off';
+
+export interface BrowserBookmarkItem {
+  id: string;
+  title: string;
+  url: string;
+  category: 'dashboard' | 'docs' | 'crm' | 'workspace' | 'custom';
+  modeHint: 'sandbox' | 'cdp_session';
+  updatedAt: number;
+}
+
 export interface AppSettings {
   id: 'primary';
   theme: 'dark' | 'light';
@@ -414,6 +440,7 @@ export interface AppSettings {
   fontSize?: FontSizeScale;
   uiDensity?: UiDensity;
   interfaceLayout?: InterfaceLayoutMode;
+  motionPreference?: MotionPreferenceSetting;
   sendKey?: SendKeyBehavior;
   messageQueueMode?: MessageQueueBehavior;
   localPermissionMode?: PermissionPolicyMode;
@@ -427,6 +454,10 @@ export interface AppSettings {
   ollamaModel: string;
   enableAgentTools: boolean;
   liveVoiceName: string;
+  preventSleep?: boolean;
+  creditOverageEnabled?: boolean;
+  syncedStyleGuide?: string;
+  quarterlyGoals?: string[];
 }
 
 export interface SessionGroupBuckets {

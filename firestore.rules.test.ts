@@ -149,4 +149,19 @@ describe('Firestore Security Rules — Dirty Dozen & Blueprint Invariants', () =
 
     assert.equal(isValidPagePayload(validUser, 'user_ron_123', 'page_01', makeValidPage(), SERVER_TIME), true);
   });
+
+  it('enforces hardened schema blueprints for team_bots, team_bot_rooms, and local_agent_tasks', () => {
+    const rules = fs.readFileSync(RULES_PATH, 'utf8');
+    assert.match(rules, /function isValidTeamBot\(data, userId, botId\)/);
+    assert.match(rules, /function isValidTeamBotRoom\(data, userId, roomId\)/);
+    assert.match(rules, /function isValidLocalAgentTask\(data, userId, taskId\)/);
+    assert.match(rules, /match \/team_bots\/\{botId\}/);
+    assert.match(rules, /match \/team_bot_rooms\/\{roomId\}/);
+    assert.match(rules, /match \/local_agent_tasks\/\{taskId\}/);
+    assert.match(rules, /data\.handle\.matches\('\^@\[a-z0-9_\]\+\$'\)/);
+    assert.match(rules, /data\.coordinationMode in \['mention', 'debate', 'handoff'\]/);
+    assert.match(rules, /data\.sandboxMode in \['read_only', 'workspace_write', 'full_access_supervised'\]/);
+    assert.match(rules, /data\.approvalPolicy in \['ask_every_command', 'auto_read_only', 'bounded_auto'\]/);
+    assert.match(rules, /data\.status in \['planning', 'awaiting_approval', 'running', 'paused', 'completed', 'error'\]/);
+  });
 });

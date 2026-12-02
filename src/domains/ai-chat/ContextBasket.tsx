@@ -44,6 +44,10 @@ interface ContextBasketProps {
   attachments: Attachment[];
   onRemoveAttachment: (attachmentId: string) => void;
   activeMission: MissionRecord | null;
+  masterInstructionsEnabled?: boolean;
+  masterInstructionsTokens?: number;
+  onToggleMasterInstructions?: () => void;
+  onOpenPersonalization?: () => void;
 }
 
 const CONFIDENCE_STYLE: Record<ProvenanceConfidenceLevel, string> = {
@@ -74,6 +78,10 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
   attachments,
   onRemoveAttachment,
   activeMission,
+  masterInstructionsEnabled = false,
+  masterInstructionsTokens = 0,
+  onToggleMasterInstructions,
+  onOpenPersonalization,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const [onlyNeedsReview, setOnlyNeedsReview] = useState(false);
@@ -165,6 +173,25 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
               {activeMission.workId}
             </span>
           )}
+          {onToggleMasterInstructions && (
+            <button
+              type="button"
+              data-testid="context-toggle-master-instructions"
+              onClick={onToggleMasterInstructions}
+              className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors whitespace-nowrap tabular-nums ${
+                masterInstructionsEnabled
+                  ? 'text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]'
+                  : 'text-[var(--text-muted)] line-through hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+              title={
+                masterInstructionsEnabled
+                  ? `Đang nạp Chỉ thị nền RON-SHO.md (~${masterInstructionsTokens} tokens) — nhấn để tắt tạm nhằm tiết kiệm token`
+                  : 'Chỉ thị nền RON-SHO.md đang tắt — nhấn để bật nạp tự động vào System Instruction'
+              }
+            >
+              RON-SHO.md {masterInstructionsEnabled ? `~${masterInstructionsTokens}t` : 'Tắt'}
+            </button>
+          )}
           {activePage && (
             <button
               type="button"
@@ -210,6 +237,47 @@ export const ContextBasket: React.FC<ContextBasketProps> = ({
               <span>· {provenance.totalIncludedChars.toLocaleString('vi-VN')} ký tự</span>
             </div>
           </div>
+
+          {onToggleMasterInstructions && (
+            <div
+              data-testid="context-master-instructions-card"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-2"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]">
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  <span>Chỉ thị nền (RON-SHO.md) &amp; Tính cách AI</span>
+                  <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                    ~{masterInstructionsTokens} tokens
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                  {masterInstructionsEnabled
+                    ? 'Đang tự động nạp Hồ sơ Chủ nhân, Tri thức RON-SHO.md và Phong cách AI vào System Instruction.'
+                    : 'Đang tạm tắt để tiết kiệm ngân sách token cho phiên này.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {onOpenPersonalization && (
+                  <button
+                    type="button"
+                    data-testid="context-open-personalization"
+                    onClick={onOpenPersonalization}
+                    className="rounded px-2 py-1 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    Chỉnh sửa
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onToggleMasterInstructions}
+                  className="rounded border border-[var(--border-hairline)] px-2 py-1 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  {masterInstructionsEnabled ? 'Tắt tạm' : 'Bật lại'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {needsReviewCount > 0 && (
             <div className="flex items-center justify-between gap-2 text-[10px]">

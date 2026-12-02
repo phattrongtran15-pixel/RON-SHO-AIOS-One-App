@@ -5,6 +5,7 @@ import {
   BookOpen,
   Check,
   ChevronDown,
+  Clock,
   FileText,
   Globe,
   Layers,
@@ -13,6 +14,7 @@ import {
   MicOff,
   Paperclip,
   Plus,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -20,10 +22,14 @@ import {
   UserCog,
   X,
 } from 'lucide-react';
-import { GEMINI_MODELS, transcribeAudioFile } from '../../core/aiGateway';
-import { createId } from '../../core/db';
+import { GEMINI_MODELS, streamChatReply, transcribeAudioFile } from '../../core/aiGateway';
+import { createId, db, logAudit } from '../../core/db';
 import { filterSlashCommands } from '../../core/logic';
 import { extractTextFromFile, readFileAsDataUrl } from '../../core/pdfExtract';
+import {
+  detectTranscriptSecrets,
+  type SecretGuardResult,
+} from '../../core/securityGovernanceV5';
 import type {
   AiExperienceMode,
   AiRole,
@@ -64,6 +70,8 @@ interface ChatComposerProps {
   settings: AppSettings;
   isStreaming: boolean;
   onSend: (text?: string) => void;
+  onQueueMessage?: (text: string) => void;
+  queuedCount?: number;
   onStop: () => void;
   onOpenLive: () => void;
   experienceMode?: AiExperienceMode;
@@ -108,6 +116,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   settings,
   isStreaming,
   onSend,
+  onQueueMessage,
+  queuedCount = 0,
   onStop,
   onOpenLive,
   experienceMode = 'auto',
@@ -168,9 +178,10 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     }, 280);
   };
 
-  // Reset localDraft cleanly when switching sessions
+  // Reset localDraft cleanly when switching sessions (preserve draft on initial null -> new session hydration)
   useEffect(() => {
     if (lastSessionIdRef.current !== sessionId) {
+      const prevSessionId = lastSessionIdRef.current;
       if (persistTimerRef.current) {
         window.clearTimeout(persistTimerRef.current);
         persistTimerRef.current = null;
@@ -178,8 +189,10 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       lastSessionIdRef.current = sessionId;
       dirtyRef.current = false;
       isComposingRef.current = false;
-      lastPersistedRef.current = draft;
-      setLocalDraft(draft);
+      if (prevSessionId !== null || draft.length > 0) {
+        lastPersistedRef.current = draft;
+        setLocalDraft(draft);
+      }
     }
   }, [sessionId, draft]);
 
@@ -214,6 +227,17 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [dismissedSkillSuggestionId, setDismissedSkillSuggestionId] = useState<string | null>(null);
+  const [secretGuardAlert, setSecretGuardAlert] = useState<SecretGuardResult | null>(null);
+  const [btwThread, setBtwThread] = useState<{
+    question: string;
+    answer: string;
+    loading: boolean;
+  } | null>(null);
+  const [goalLoop, setGoalLoop] = useState<{
+    objective: string;
+    criteria: string;
+    steps: Array<{ id: string; text: string; done: boolean }>;
+  } | null>(null);
 
   const slashMatches = useMemo(() => filterSlashCommands(localDraft, commands), [localDraft, commands]);
   const showSlashMenu = !slashDismissed && slashMatches.length > 0;
@@ -409,7 +433,117 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
   const triggerSend = () => {
     const textToSend = localDraftRef.current;
-    if (isStreaming || (!textToSend.trim() && attachments.length === 0)) return;
+    const hasContent = textToSend.trim().length > 0 || attachments.length > 0;
+    if (!hasContent) return;
+
+    // V5 Transcript Secret Guard (#55): prevent accidental API Key / Token leakage into chat transcript
+    const secretCheck = detectTranscriptSecrets(textToSend);
+    if (secretCheck.hasSecrets) {
+      setSecretGuardAlert(secretCheck);
+      onNotify(
+        `Đã chặn gửi để bảo vệ bí mật (${secretCheck.matches.map((f) => f.kind).join(', ')}). Hãy lưu vào Vault hoặc che khóa.`,
+      );
+      return;
+    }
+    setSecretGuardAlert(null);
+
+    // Reset IME composing flag unconditionally: clearing controlled textarea programmatically on Android Chrome can skip compositionend
+    isComposingRef.current = false;
+
+    // V5.1 Direct /btw side-thread inquiry (does NOT mutate main chat history)
+    const trimmed = textToSend.trim();
+    if (/^\/btw(\s+|$)/i.test(trimmed)) {
+      const question = trimmed.replace(/^\/btw\s*/i, '').trim() || 'Tóm tắt nhanh ngữ cảnh hiện tại?';
+      if (persistTimerRef.current) {
+        window.clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+      dirtyRef.current = false;
+      lastPersistedRef.current = '';
+      setLocalDraft('');
+      onDraftChangeRef.current('');
+      setBtwThread({ question, answer: '', loading: true });
+      void (async () => {
+        try {
+          let acc = '';
+          const res = await streamChatReply({
+            settings,
+            modelOverride: model,
+            systemInstruction:
+              'Bạn đang trả lời trong luồng phụ /btw (Side Inquiry). Hãy trả lời siêu gọn, trực diện bằng tiếng Việt trong 2-4 dòng, không làm loãng luồng chat chính.',
+            messages: [
+              {
+                id: 'btw_q',
+                sessionId: sessionId ?? 'btw',
+                role: 'user',
+                content: question,
+                createdAt: Date.now(),
+              },
+            ],
+            webSearch: false,
+            onChunk: (chunk) => {
+              acc += chunk;
+              setBtwThread((prev) => (prev ? { ...prev, answer: acc, loading: true } : null));
+            },
+          });
+          setBtwThread({
+            question,
+            answer: res.text.trim() || acc.trim() || 'Đã tiếp nhận câu hỏi bên lề (/btw).',
+            loading: false,
+          });
+        } catch (err) {
+          setBtwThread({
+            question,
+            answer:
+              err instanceof Error
+                ? `Ghi chú bên lề cục bộ (chưa gọi được AI): ${err.message}`
+                : 'Đã lưu câu hỏi bên lề /btw cục bộ mà không ảnh hưởng luồng chính.',
+            loading: false,
+          });
+        }
+      })();
+      return;
+    }
+
+    // V5.1 Direct /goal state-managed Goal Loop tracker
+    if (/^\/goal(\s+|$)/i.test(trimmed)) {
+      const objective =
+        trimmed.replace(/^\/goal\s*/i, '').trim() || 'Hoàn thành mục tiêu trọng tâm có kiểm chứng';
+      if (persistTimerRef.current) {
+        window.clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+      dirtyRef.current = false;
+      lastPersistedRef.current = '';
+      setLocalDraft('');
+      onDraftChangeRef.current('');
+      setGoalLoop({
+        objective,
+        criteria: 'Có bằng chứng chạy thực tế (build/test/verify) trước khi chốt hoàn thành',
+        steps: [
+          { id: 'g1', text: 'Phân rã phạm vi & tiêu chí kiểm chứng đầu ra', done: true },
+          { id: 'g2', text: `Thực thi lõi cho mục tiêu: ${objective}`, done: false },
+          { id: 'g3', text: 'Kiểm định chéo GP-07 & đối chiếu tiêu chí hoàn thành', done: false },
+        ],
+      });
+      onNotify('Đã khởi tạo vòng lặp Mục tiêu (/goal) — tick kiểm chứng từng bước trước khi chốt.');
+      return;
+    }
+
+    if (isStreaming) {
+      if (!onQueueMessage || !textToSend.trim()) return;
+      if (persistTimerRef.current) {
+        window.clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+      dirtyRef.current = false;
+      lastPersistedRef.current = '';
+      setLocalDraft('');
+      onDraftChangeRef.current('');
+      onQueueMessage(textToSend.trim());
+      return;
+    }
+
     if (persistTimerRef.current) {
       window.clearTimeout(persistTimerRef.current);
       persistTimerRef.current = null;
@@ -417,6 +551,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     dirtyRef.current = false;
     lastPersistedRef.current = '';
     setLocalDraft('');
+    onDraftChangeRef.current('');
     onSend(textToSend);
   };
 
@@ -429,7 +564,12 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || isComposingRef.current) return;
+    // Only skip for genuine IME candidate selection (keyCode 229); never let a stale composing state block Enter on subsequent messages
+    const isGenuineImeKey = e.keyCode === 229 || (e.nativeEvent.isComposing && e.key !== 'Enter');
+    if (isGenuineImeKey) return;
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+      isComposingRef.current = false;
+    }
 
     if (showSlashMenu) {
       if (e.key === 'Escape') {
@@ -613,6 +753,205 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               </div>
             </button>
           ))}
+        </div>
+      )}
+
+      {/* V5 Transcript Secret Guard Banner (#55) */}
+      {secretGuardAlert && secretGuardAlert.hasSecrets && (
+        <div
+          data-testid="transcript-secret-guard-banner"
+          role="alert"
+          className="mb-2.5 flex flex-wrap items-start justify-between gap-2.5 rounded-xl border border-red-500/45 bg-red-500/10 px-3.5 py-2.5 text-xs"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2 text-red-400">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0">
+              <div className="font-semibold">
+                Cảnh báo rò rỉ bí mật ({secretGuardAlert.matches.map((f) => f.kind).join(', ')})
+              </div>
+              <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                Không gửi API Key/Token thẳng vào lịch sử chat. Chuyển khóa vào Credentials Vault và tự động che đoạn bí mật trước khi gửi.
+              </p>
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="secret-guard-save-vault-btn"
+              onClick={async () => {
+                const alertSnap = secretGuardAlert;
+                if (!alertSnap) return;
+                const redacted = alertSnap.redactedText;
+                localDraftRef.current = redacted;
+                setLocalDraft(redacted);
+                schedulePersistDraft(redacted, true);
+                setSecretGuardAlert(null);
+
+                const now = Date.now();
+                for (const finding of alertSnap.matches) {
+                  const category = /gemini|google/i.test(finding.kind)
+                    ? 'gemini_api'
+                    : /bridge/i.test(finding.kind)
+                      ? 'bridge_token'
+                      : /webhook/i.test(finding.kind)
+                        ? 'webhook_secret'
+                        : 'custom';
+                  await db.vault_secrets.put({
+                    id: createId('vault'),
+                    label: `${finding.kind} (Auto-captured)`,
+                    category,
+                    value: finding.maskedSnippet,
+                    maskedPreview: finding.maskedSnippet,
+                    updatedAt: now,
+                  });
+                }
+                await logAudit({
+                  action: 'transcript_secret_guard_vaulted',
+                  target: `${alertSnap.matches.length} secret(s)`,
+                  decision: 'executed',
+                  detail: 'Chuyển khóa nhạy cảm từ ô nhập chat sang Credentials Vault',
+                });
+                onNotify('Đã lưu bí mật vào Credentials Vault và che an toàn trong ô nhập.');
+              }}
+              className="rounded-[7px] bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-white"
+            >
+              Lưu vào Vault &amp; Che bí mật
+            </button>
+            <button
+              type="button"
+              data-testid="secret-guard-redact-only-btn"
+              onClick={() => {
+                const redacted = secretGuardAlert.redactedText;
+                localDraftRef.current = redacted;
+                setLocalDraft(redacted);
+                schedulePersistDraft(redacted, true);
+                setSecretGuardAlert(null);
+                onNotify('Đã che đoạn bí mật khỏi tin nhắn.');
+              }}
+              className="rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] text-[var(--text-primary)]"
+            >
+              Xóa đoạn bí mật
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* V5.1 /btw Side-Thread Overlay (Isolated from Main Conversation) */}
+      {btwThread && (
+        <div
+          data-testid="composer-btw-overlay"
+          className="mb-2.5 rounded-xl border border-[var(--accent-primary)]/40 bg-[var(--bg-elevated)] p-3 text-xs shadow-sm"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-semibold text-[var(--accent-primary)]">
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>Hỏi nhanh bên lề (/btw · Không làm loãng luồng chat chính)</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setBtwThread(null)}
+              aria-label="Đóng khung hỏi nhanh /btw"
+              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="mt-1.5 font-medium text-[var(--text-primary)]">
+            Hỏi: {btwThread.question}
+          </div>
+          <div className="mt-1.5 whitespace-pre-wrap rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-2 leading-relaxed text-[var(--text-secondary)]">
+            {btwThread.loading && !btwThread.answer ? (
+              <span className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>Đang trả lời nhanh bên lề…</span>
+              </span>
+            ) : (
+              btwThread.answer
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* V5.1 /goal State-Managed Goal Loop Panel */}
+      {goalLoop && (
+        <div
+          data-testid="composer-goal-loop-panel"
+          className="mb-2.5 rounded-xl border border-emerald-500/40 bg-[var(--bg-elevated)] p-3 text-xs shadow-sm"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-semibold text-emerald-400">
+              <Target className="h-3.5 w-3.5" />
+              <span>Goal Loop (/goal): {goalLoop.objective}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setGoalLoop(null)}
+              aria-label="Đóng Goal Loop"
+              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+            Tiêu chí hoàn thành: <span className="text-[var(--text-secondary)]">{goalLoop.criteria}</span>
+          </p>
+          <div className="mt-2 space-y-1.5">
+            {goalLoop.steps.map((step) => (
+              <label
+                key={step.id}
+                className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5"
+              >
+                <input
+                  type="checkbox"
+                  checked={step.done}
+                  onChange={() =>
+                    setGoalLoop((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            steps: prev.steps.map((s) =>
+                              s.id === step.id ? { ...s, done: !s.done } : s,
+                            ),
+                          }
+                        : null,
+                    )
+                  }
+                  className="accent-emerald-500"
+                />
+                <span
+                  className={
+                    step.done
+                      ? 'text-[var(--text-muted)] line-through'
+                      : 'text-[var(--text-primary)]'
+                  }
+                >
+                  {step.text}
+                </span>
+              </label>
+            ))}
+          </div>
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
+              Tiến độ: {goalLoop.steps.filter((s) => s.done).length}/{goalLoop.steps.length} bước kiểm chứng
+            </span>
+            <button
+              type="button"
+              data-testid="goal-loop-dispatch-btn"
+              onClick={() => {
+                const summary = [
+                  `[GOAL LOOP] Mục tiêu: ${goalLoop.objective}`,
+                  `Tiêu chí kiểm chứng: ${goalLoop.criteria}`,
+                  ...goalLoop.steps.map((s) => `- [${s.done ? 'x' : ' '}] ${s.text}`),
+                  'Hãy đề xuất bước thực thi tiếp theo kèm lệnh kiểm chứng cụ thể.',
+                ].join('\n');
+                setGoalLoop(null);
+                onSend(summary);
+              }}
+              className="rounded-lg bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--btn-primary-fg)] hover:opacity-90"
+            >
+              Gửi kế hoạch /goal vào Chat
+            </button>
+          </div>
         </div>
       )}
 
@@ -844,9 +1183,13 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           <textarea
             ref={textareaRef}
             rows={2}
+            enterKeyHint="send"
             value={localDraft}
             onChange={(e) => {
               const val = e.target.value;
+              if (!val) {
+                isComposingRef.current = false;
+              }
               dirtyRef.current = true;
               setLocalDraft(val);
               if (!isComposingRef.current) {
@@ -864,13 +1207,18 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               schedulePersistDraft(val);
             }}
             onBlur={() => {
-              if (dirtyRef.current && !isComposingRef.current) {
+              isComposingRef.current = false;
+              if (dirtyRef.current) {
                 schedulePersistDraft(localDraftRef.current, true);
               }
             }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            placeholder="Hỏi bất cứ điều gì, gõ / để mở lệnh tắt…"
+            placeholder={
+              isStreaming
+                ? 'AI đang trả lời — gõ & nhấn Enter để đưa vào hàng đợi tin nhắn đang chờ…'
+                : 'Hỏi bất cứ điều gì, gõ / để mở lệnh tắt…'
+            }
             aria-label="Nhập tin nhắn cho AI"
             className="max-h-[200px] min-h-[44px] w-full resize-none bg-transparent text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus-visible:outline-none"
           />
@@ -1337,17 +1685,34 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             </button>
 
             {isStreaming ? (
-              <button
-                type="button"
-                onClick={onStop}
-                aria-label="Dừng phản hồi"
-                className="ml-0.5 flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 md:min-h-0 md:min-w-0 md:h-8 md:w-8"
-              >
-                <Square className="h-3.5 w-3.5 fill-current" strokeWidth={1.75} />
-              </button>
+              <div className="ml-0.5 flex items-center gap-1">
+                {onQueueMessage && localDraft.trim().length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="composer-queue-btn"
+                    onClick={triggerSend}
+                    title={`Đưa vào hàng đợi tin nhắn đang chờ (Enter)${queuedCount > 0 ? ` · Đang chờ: ${queuedCount}` : ''}`}
+                    aria-label="Đưa vào hàng đợi tin nhắn đang chờ"
+                    className="flex min-h-[40px] items-center gap-1 rounded-full border border-[var(--accent-primary)]/45 bg-[var(--accent-primary)]/15 px-2.5 text-[11.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/25 md:h-8 md:min-h-0"
+                  >
+                    <Clock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
+                    <span className="hidden sm:inline">Chờ gửi</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="composer-stop-btn"
+                  onClick={onStop}
+                  aria-label="Dừng phản hồi"
+                  className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 md:min-h-0 md:min-w-0 md:h-8 md:w-8"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" strokeWidth={1.75} />
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
+                data-testid="composer-send-btn"
                 onClick={triggerSend}
                 disabled={!canSend}
                 aria-label="Gửi tin nhắn"

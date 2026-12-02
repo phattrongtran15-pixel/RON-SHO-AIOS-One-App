@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
 import { RotateCcw, X } from 'lucide-react';
+import { getModalTransitionConfig } from '../core/motionConfig';
 
 interface ModalProps {
   open: boolean;
@@ -18,6 +20,9 @@ export const Modal: React.FC<ModalProps> = ({
   maxWidthClass = 'max-w-lg',
   children,
 }) => {
+  const prefersReducedMotion = useReducedMotion();
+  const modalMotion = getModalTransitionConfig('smooth', Boolean(prefersReducedMotion));
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -33,8 +38,11 @@ export const Modal: React.FC<ModalProps> = ({
   if (!open) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px] transition-opacity duration-150"
+    <motion.div
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: modalMotion.enabled ? 0.14 : 0 }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -42,7 +50,10 @@ export const Modal: React.FC<ModalProps> = ({
       aria-modal="true"
       aria-label={title}
     >
-      <div
+      <motion.div
+        initial={modalMotion.initial}
+        animate={modalMotion.animate}
+        transition={modalMotion.transition}
         className={`flex max-h-[88vh] w-full flex-col overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-primary)] ${maxWidthClass}`}
         style={{ boxShadow: 'var(--shadow-popover)' }}
       >
@@ -65,8 +76,8 @@ export const Modal: React.FC<ModalProps> = ({
           </button>
         </div>
         <div className="overflow-y-auto px-5 py-4">{children}</div>
-      </div>
-    </div>
+      </motion.div>
+    </motion.div>
   );
 };
 
@@ -197,7 +208,7 @@ export const ToastBar: React.FC<{
     <div
       role="status"
       aria-live="polite"
-      className="fixed bottom-5 right-5 z-50 flex items-center gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 py-2.5 text-xs text-[var(--text-primary)] transition-all duration-150"
+      className="fixed bottom-[72px] left-3 right-3 sm:bottom-5 sm:left-auto sm:right-5 sm:max-w-md z-50 flex items-center justify-between gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-xs text-[var(--text-primary)] transition-all duration-150"
       style={{ boxShadow: 'var(--shadow-popover)' }}
     >
       <span>{toast.text}</span>

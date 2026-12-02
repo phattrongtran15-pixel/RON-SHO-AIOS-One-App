@@ -35,6 +35,7 @@ import {
   RotateCcw,
   Search,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   SquarePen,
@@ -63,10 +64,14 @@ import {
   fetchCloudWorkspace,
   saveMediaAssetToCloud,
   subscribeCloudPages,
+  subscribeCloudTeamBotRooms,
   syncAutomationToCloud,
+  syncLocalAgentTaskToCloud,
   syncPageToCloud,
   syncProjectToCloud,
   syncSessionToCloud,
+  syncTeamBotRoomToCloud,
+  syncTeamBotToCloud,
 } from './core/cloudSync';
 import { CommandPalette } from './core/CommandPalette';
 import {
@@ -231,6 +236,56 @@ export default function App() {
   const [focusMode, setFocusMode] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [inboxOpen, setInboxOpen] = useState(false);
+  const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
+
+  // Detect active soft keyboard / focused text input on mobile (<768px) so the bottom nav never overlaps the chat composer
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let baselineHeight = window.visualViewport?.height ?? window.innerHeight;
+
+    const isTextEditable = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      if (tag === 'TEXTAREA') return true;
+      if (tag === 'INPUT') {
+        const type = (el as HTMLInputElement).type;
+        return !['checkbox', 'radio', 'range', 'button', 'submit', 'file', 'color'].includes(type);
+      }
+      return el.isContentEditable;
+    };
+
+    const evaluate = () => {
+      if (window.innerWidth >= 768) {
+        setMobileKeyboardOpen(false);
+        return;
+      }
+      const vvHeight = window.visualViewport?.height ?? window.innerHeight;
+      if (vvHeight > baselineHeight) baselineHeight = vvHeight;
+      const shrunkByKeyboard = baselineHeight - vvHeight > 140;
+      const focusedEditable = isTextEditable(document.activeElement);
+      setMobileKeyboardOpen(shrunkByKeyboard || focusedEditable);
+    };
+
+    const onFocusIn = (e: FocusEvent) => {
+      if (window.innerWidth < 768 && isTextEditable(e.target)) {
+        setMobileKeyboardOpen(true);
+      }
+    };
+    const onFocusOut = () => {
+      window.setTimeout(evaluate, 80);
+    };
+
+    window.addEventListener('resize', evaluate);
+    window.visualViewport?.addEventListener('resize', evaluate);
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
+    return () => {
+      window.removeEventListener('resize', evaluate);
+      window.visualViewport?.removeEventListener('resize', evaluate);
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusout', onFocusOut);
+    };
+  }, []);
 
   // 5-Group Sidebar disclosure states
   const [aiWorkspaceOpen, setAiWorkspaceOpen] = useState(true);
@@ -466,12 +521,17 @@ export default function App() {
   // Subscribe to Firebase Google Auth and merge Firestore workspace silently on sign-in
   useEffect(() => {
     let unsubCloudPages: (() => void) | null = null;
+    let unsubCloudBotRooms: (() => void) | null = null;
 
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setAuthUser(user);
       if (unsubCloudPages) {
         unsubCloudPages();
         unsubCloudPages = null;
+      }
+      if (unsubCloudBotRooms) {
+        unsubCloudBotRooms();
+        unsubCloudBotRooms = null;
       }
       if (!user) return;
 
@@ -511,6 +571,10 @@ export default function App() {
           }
           const remotePipelines = snapshot.pipelines ?? [];
           const remoteTriggers = snapshot.triggers ?? [];
+          const remoteBots = snapshot.teamBots ?? [];
+          const remoteRooms = snapshot.teamBotRooms ?? [];
+          const remoteLocalTasks = snapshot.localAgentTasks ?? [];
+
           for (const remotePipe of remotePipelines) {
             const local = await db.pipelines.get(remotePipe.id);
             if (!local || remotePipe.updatedAt > local.updatedAt) {
@@ -523,6 +587,24 @@ export default function App() {
               await db.triggers.put(remoteTrig);
             }
           }
+          for (const remoteBot of remoteBots) {
+            const local = await db.team_bots.get(remoteBot.id);
+            if (!local || remoteBot.updatedAt > local.updatedAt) {
+              await db.team_bots.put(remoteBot);
+            }
+          }
+          for (const remoteRoom of remoteRooms) {
+            const local = await db.team_bot_rooms.get(remoteRoom.id);
+            if (!local || remoteRoom.updatedAt > local.updatedAt) {
+              await db.team_bot_rooms.put(remoteRoom);
+            }
+          }
+          for (const remoteTask of remoteLocalTasks) {
+            const local = await db.local_agent_tasks.get(remoteTask.id);
+            if (!local || remoteTask.updatedAt > local.updatedAt) {
+              await db.local_agent_tasks.put(remoteTask);
+            }
+          }
 
           const remoteProjIds = new Set(snapshot.projects.map((p) => p.id));
           const remotePageIds = new Set(snapshot.pages.map((p) => p.id));
@@ -530,16 +612,31 @@ export default function App() {
           const remoteAssetIds = new Set(snapshot.mediaAssets.map((a) => a.id));
           const remotePipeIds = new Set(remotePipelines.map((p) => p.id));
           const remoteTrigIds = new Set(remoteTriggers.map((t) => t.id));
+          const remoteBotIds = new Set(remoteBots.map((b) => b.id));
+          const remoteRoomIds = new Set(remoteRooms.map((r) => r.id));
+          const remoteTaskIds = new Set(remoteLocalTasks.map((t) => t.id));
 
-          const [localProjs, localPages, localSessions, localAssets, localPipes, localTrigs] =
-            await Promise.all([
-              db.projects.toArray(),
-              db.pages.toArray(),
-              db.sessions.toArray(),
-              db.media_assets.toArray(),
-              db.pipelines.toArray(),
-              db.triggers.toArray(),
-            ]);
+          const [
+            localProjs,
+            localPages,
+            localSessions,
+            localAssets,
+            localPipes,
+            localTrigs,
+            localBots,
+            localRooms,
+            localTasks,
+          ] = await Promise.all([
+            db.projects.toArray(),
+            db.pages.toArray(),
+            db.sessions.toArray(),
+            db.media_assets.toArray(),
+            db.pipelines.toArray(),
+            db.triggers.toArray(),
+            db.team_bots.toArray(),
+            db.team_bot_rooms.toArray(),
+            db.local_agent_tasks.toArray(),
+          ]);
 
           for (const p of localProjs) {
             if (!remoteProjIds.has(p.id)) void syncProjectToCloud(user, p).catch(() => {});
@@ -565,8 +662,23 @@ export default function App() {
               void syncAutomationToCloud(user, 'trigger', trig).catch(() => {});
             }
           }
+          for (const bot of localBots) {
+            if (!remoteBotIds.has(bot.id)) {
+              void syncTeamBotToCloud(user, bot).catch(() => {});
+            }
+          }
+          for (const room of localRooms) {
+            if (!remoteRoomIds.has(room.id)) {
+              void syncTeamBotRoomToCloud(user, room).catch(() => {});
+            }
+          }
+          for (const task of localTasks) {
+            if (!remoteTaskIds.has(task.id)) {
+              void syncLocalAgentTaskToCloud(user, task).catch(() => {});
+            }
+          }
 
-          // Attach live Firestore page listener only after auth & initial profile ensure
+          // Attach live Firestore page & team_bot_rooms listeners after auth & initial profile ensure
           unsubCloudPages = subscribeCloudPages(user, (remotePages) => {
             void (async () => {
               for (const remotePage of remotePages) {
@@ -582,6 +694,17 @@ export default function App() {
               }
             })();
           });
+
+          unsubCloudBotRooms = subscribeCloudTeamBotRooms(user, (liveRooms) => {
+            void (async () => {
+              for (const remoteRoom of liveRooms) {
+                const local = await db.team_bot_rooms.get(remoteRoom.id);
+                if (!local || remoteRoom.updatedAt > local.updatedAt) {
+                  await db.team_bot_rooms.put(remoteRoom);
+                }
+              }
+            })();
+          });
         } catch (err) {
           console.error('Firestore initial sync error:', err);
         }
@@ -590,6 +713,7 @@ export default function App() {
     return () => {
       unsubscribe();
       if (unsubCloudPages) unsubCloudPages();
+      if (unsubCloudBotRooms) unsubCloudBotRooms();
     };
   }, []);
 
@@ -908,6 +1032,7 @@ export default function App() {
       }
     } else if (item.kind === 'domain') {
       if (item.id === 'domain:system:uat') openSystemControlAt('uat');
+      else if (item.id === 'domain:system:governance') openSystemControlAt('governance');
       else if (item.id === 'domain:system:manifest') openSystemControlAt('manifest');
       else if (item.targetId === 'system') openSystemControlAt('dashboard');
       else {
@@ -918,6 +1043,9 @@ export default function App() {
       if (item.targetId === 'ai-chat' || item.targetId === 'chat') {
         navigateDomain('workspace');
         setWorkspaceView('chat');
+      } else if (item.targetId === 'agents_studio') {
+        navigateDomain('workspace');
+        setWorkspaceView('agents_studio');
       } else if (item.targetId === 'bot_rooms') {
         navigateDomain('workspace');
         setWorkspaceView('bot_rooms');
@@ -1809,10 +1937,34 @@ export default function App() {
               >
                 <span className="inline-flex min-w-0 items-center gap-2">
                   <Users className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
-                  <span className="truncate">Phòng Chat Đội Bot</span>
+                  <span className="truncate">Phòng Chat Nhóm</span>
                 </span>
                 <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
                   {teamBotRooms.length}
+                </span>
+              </button>
+
+              {/* AgentOS & Series Studio (V5 Custom Agents, Knowledge Queue, Series, Quick Tasks) */}
+              <button
+                type="button"
+                data-testid="sidebar-agents-studio-btn"
+                onClick={() => {
+                  navigateDomain('workspace');
+                  setWorkspaceView('agents_studio');
+                  setMobileDrawerOpen(false);
+                }}
+                className={`flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
+                  domain === 'workspace' && workspaceView === 'agents_studio'
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <Bot className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
+                  <span className="truncate">AgentOS &amp; Series Studio</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
+                  V5
                 </span>
               </button>
 
@@ -2023,6 +2175,7 @@ export default function App() {
     if (sectionId === 'system_control') {
       const sysItems: Array<{ tab: SystemControlTab; label: string; icon: React.ReactNode }> = [
         { tab: 'dashboard', label: 'Báo cáo Vận hành', icon: <Activity className="h-3.5 w-3.5 shrink-0" /> },
+        { tab: 'governance', label: 'An toàn & MCP V5', icon: <ShieldCheck className="h-3.5 w-3.5 shrink-0" /> },
         { tab: 'checkpoints', label: '30 Checkpoints Ship', icon: <CheckCircle2 className="h-3.5 w-3.5 shrink-0" /> },
         { tab: 'uat', label: '38 Tính năng & Test UAT', icon: <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" /> },
         { tab: 'automation', label: 'Tự động hóa', icon: <Workflow className="h-3.5 w-3.5 shrink-0" /> },
@@ -2909,7 +3062,11 @@ export default function App() {
       )}
 
       {/* Main Content Area — Slim Inline Offline Strip + Sticky Topbar inside active workspace/domain */}
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      <main
+        className={`flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)] ${
+          !focusMode && !mobileKeyboardOpen ? 'pb-[calc(56px+env(safe-area-inset-bottom,0px))] md:pb-0' : ''
+        }`}
+      >
         {!isOnline && !offlineBannerDismissed && (
           <div
             data-testid="offline-status-banner"
@@ -2958,6 +3115,7 @@ export default function App() {
             serverGeminiConfigured={serverGeminiConfigured}
             bridgeConnected={bridgeConnected}
             isOnline={isOnline}
+            authUser={authUser}
             authSignedIn={Boolean(authUser)}
             authDisplayName={authUser?.displayName || authUser?.email || null}
             onRecheckServerStatus={async () => {
@@ -3058,8 +3216,8 @@ export default function App() {
         </div>
       </main>
 
-      {/* Mobile Bottom Tab Bar (390x844 Mobile-First · 4 tabs >= 44x44px · 56px height) */}
-      {!focusMode && (
+      {/* Mobile Bottom Tab Bar (390x844 Mobile-First · 4 tabs >= 44x44px · 56px height · auto-hides when keyboard is open) */}
+      {!focusMode && !mobileKeyboardOpen && (
         <nav
           data-testid="mobile-bottom-tab-bar"
           aria-label="Điều hướng nhanh di động"

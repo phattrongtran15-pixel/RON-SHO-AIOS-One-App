@@ -20,6 +20,7 @@ import {
   Flag,
   Focus,
   GitBranch,
+  Globe,
   Heading1,
   Heading2,
   Heading3,
@@ -33,7 +34,9 @@ import {
   List,
   ListTree,
   Loader2,
+  Lock,
   Maximize2,
+  MessageSquarePlus,
   MessageSquareQuote,
   Minimize2,
   MoreHorizontal,
@@ -53,6 +56,7 @@ import {
   Trash2,
   Type,
   Undo2,
+  Unlock,
   X,
 } from 'lucide-react';
 import {
@@ -81,6 +85,8 @@ import {
   shouldCreateAutoVersion,
   toggleChecklistItemSafely,
 } from '../../core/shipCheckpoints';
+import { db } from '../../core/db';
+import { extractOwnerLearningCandidate } from '../../core/experienceSkillTree';
 import { extractTextFromFile, readFileAsDataUrl } from '../../core/pdfExtract';
 import { buildWordDocxBlob } from '../../core/officeCodec';
 import type { Project, WorkspacePage } from '../../core/types';
@@ -209,6 +215,9 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [compareVersionNum, setCompareVersionNum] = useState<number | null>(null);
   const [analyticsOpen, setAnalyticsOpen] = useState(false);
+  const [commentsOpen, setCommentsOpen] = useState(false);
+  const [commentExcerptDraft, setCommentExcerptDraft] = useState('');
+  const [commentNoteDraft, setCommentNoteDraft] = useState('');
   const [findBarOpen, setFindBarOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
   const [findMatchIdx, setFindMatchIdx] = useState(0);
@@ -1675,6 +1684,25 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-[var(--text-primary)]">
               <FileText className="hidden h-3.5 w-3.5 shrink-0 opacity-60 sm:block" strokeWidth={1.75} />
               <span className="truncate">{draftTitle || 'Trang chưa đặt tên'}</span>
+              {page.readOnlyLocked && (
+                <span
+                  data-testid="doc-readonly-badge"
+                  title="Trang đang khóa Chỉ đọc — AI sẽ tạo bản sao liên kết thay vì ghi đè"
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-400"
+                >
+                  <Lock className="h-2.5 w-2.5" />
+                  <span>Chỉ đọc</span>
+                </span>
+              )}
+              {page.visibility === 'client_shared' && (
+                <span
+                  data-testid="doc-visibility-badge"
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400"
+                >
+                  <Globe className="h-2.5 w-2.5" />
+                  <span>Chia sẻ KH</span>
+                </span>
+              )}
             </span>
             {previousPage && onNavigatePreviousPage && (
               <button
@@ -1754,7 +1782,32 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             </button>
           </div>
 
-          {/* 2. Yêu thích (Star) */}
+          {/* 2. Ghi chú sửa (Inline Comment) */}
+          <button
+            type="button"
+            data-testid="doc-add-comment-btn"
+            onClick={() => {
+              const sel = window.getSelection?.()?.toString()?.trim() ?? '';
+              if (sel) setCommentExcerptDraft(sel.slice(0, 140));
+              setCommentsOpen((v) => !v);
+            }}
+            aria-label="Ghi chú sửa trên văn bản"
+            title="Bôi đen đoạn văn & thêm Ghi chú sửa → AI Fix All Comments"
+            className={`hidden h-[30px] items-center justify-center gap-1 rounded-[8px] px-2 text-xs font-medium transition-colors hover:bg-[var(--bg-hover)] md:inline-flex ${
+              commentsOpen || (page.inlineComments ?? []).filter((c) => !c.resolved).length > 0
+                ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                : 'text-[var(--text-secondary)]'
+            }`}
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" strokeWidth={1.75} />
+            {(page.inlineComments ?? []).filter((c) => !c.resolved).length > 0 && (
+              <span className="font-mono text-[10.5px] tabular-nums">
+                {(page.inlineComments ?? []).filter((c) => !c.resolved).length}
+              </span>
+            )}
+          </button>
+
+          {/* 2b. Yêu thích (Star) */}
           <button
             type="button"
             onClick={() => onUpdatePage(page.id, { pinned: !page.pinned })}
@@ -1904,6 +1957,61 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                           : 'translate-x-[2px] bg-[var(--text-muted)]'
                       }`}
                     />
+                  </span>
+                </button>
+
+                {/* V5 Read-Only Preservation Lock & Page Visibility */}
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={Boolean(page.readOnlyLocked)}
+                  data-testid="menu-readonly-lock"
+                  onClick={() => {
+                    const nextLocked = !page.readOnlyLocked;
+                    void onUpdatePage(page.id, { readOnlyLocked: nextLocked, updatedAt: Date.now() });
+                    onNotify(
+                      nextLocked
+                        ? 'Đã khóa Chỉ đọc trang gốc — AI sẽ chỉ tạo bản sao liên kết.'
+                        : 'Đã mở khóa chỉnh sửa cho trang này.',
+                    );
+                  }}
+                  className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0 md:py-1.5"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    {page.readOnlyLocked ? (
+                      <Lock className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
+                    ) : (
+                      <Unlock className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    )}
+                    <span>Bảo vệ gốc (Chỉ đọc)</span>
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    {page.readOnlyLocked ? 'Đang khóa' : 'Mở'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="menu-visibility-toggle"
+                  onClick={() => {
+                    const nextVis =
+                      page.visibility === 'client_shared' ? 'internal' : 'client_shared';
+                    void onUpdatePage(page.id, { visibility: nextVis, updatedAt: Date.now() });
+                    onNotify(
+                      nextVis === 'client_shared'
+                        ? 'Đã chuyển trang sang quyền Chia sẻ khách hàng.'
+                        : 'Đã chuyển trang về Nội bộ.',
+                    );
+                  }}
+                  className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0 md:py-1.5"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Globe className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                    <span>Quyền trang</span>
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    {page.visibility === 'client_shared' ? 'Chia sẻ KH' : 'Nội bộ'}
                   </span>
                 </button>
 
@@ -2150,6 +2258,166 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         recalcKey={`${page.id}:${mode}:${draftContent.length}:${focusMode}:${fullWidth}`}
         onProgressChange={setScrollProgressPct}
       />
+
+      {/* V5 Inline Highlight Comments & AI Fix All Comments Panel */}
+      {commentsOpen && (
+        <div
+          data-testid="doc-inline-comments-panel"
+          className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/80 px-4 py-3 text-xs md:px-6"
+        >
+          <div className="mx-auto max-w-3xl space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[var(--text-primary)]">
+                Ghi chú sửa trên văn bản ({(page.inlineComments ?? []).filter((c) => !c.resolved).length} mở)
+              </span>
+              <div className="flex items-center gap-2">
+                {(page.inlineComments ?? []).some((c) => !c.resolved) && (
+                  <button
+                    type="button"
+                    data-testid="doc-ai-fix-comments-btn"
+                    onClick={async () => {
+                      const openComments = (page.inlineComments ?? []).filter((c) => !c.resolved);
+                      if (openComments.length === 0) return;
+                      const nextVersions = createRevisionSnapshot(
+                        { ...page, title: draftTitle, content: draftContent },
+                        'Trước khi AI Sửa theo Ghi chú',
+                      );
+                      await onUpdatePage(page.id, { versions: nextVersions });
+                      const listText = openComments
+                        .map(
+                          (c, i) =>
+                            `${i + 1}. Đoạn "${c.selectedText}" → Yêu cầu sửa: ${c.comment}`,
+                        )
+                        .join('\n');
+                      onAskCopilotWithPrompt(
+                        `Hãy áp dụng chính xác tất cả các ghi chú sửa sau cho tài liệu "${draftTitle || 'hiện tại'}" và giữ nguyên cấu trúc các phần khác:\n${listText}`,
+                      );
+                      onNotify('Đã lưu mốc Undo và gửi toàn bộ Ghi chú sửa cho AI Co-Pilot.');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-white"
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    <span>AI Sửa theo Ghi chú</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setCommentsOpen(false)}
+                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+              <input
+                type="text"
+                data-testid="doc-comment-excerpt-input"
+                value={commentExcerptDraft}
+                onChange={(e) => setCommentExcerptDraft(e.target.value)}
+                placeholder="Đoạn văn bản đã bôi đen (hoặc gõ từ khóa đoạn cần sửa)..."
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs sm:col-span-5"
+              />
+              <input
+                type="text"
+                data-testid="doc-comment-note-input"
+                value={commentNoteDraft}
+                onChange={(e) => setCommentNoteDraft(e.target.value)}
+                placeholder="Ghi chú yêu cầu AI sửa đoạn này..."
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs sm:col-span-5"
+              />
+              <button
+                type="button"
+                data-testid="doc-comment-save-btn"
+                onClick={async () => {
+                  if (!commentNoteDraft.trim()) return;
+                  const nextItem = {
+                    id: `cmt_${Date.now().toString(36)}`,
+                    selectedText: commentExcerptDraft.trim() || 'Toàn đoạn liên quan',
+                    comment: commentNoteDraft.trim(),
+                    resolved: false,
+                    createdAt: Date.now(),
+                  };
+                  await onUpdatePage(page.id, {
+                    inlineComments: [...(page.inlineComments ?? []), nextItem],
+                    updatedAt: Date.now(),
+                  });
+                  const ownerLearning = extractOwnerLearningCandidate({
+                    source: 'inline_comment',
+                    ownerAction: nextItem.comment,
+                    contextTitle: `${page.title || 'Tài liệu'} · "${nextItem.selectedText.slice(0, 60)}"`,
+                  });
+                  await db.knowledge_queue.put({
+                    id: ownerLearning.id,
+                    title: ownerLearning.title,
+                    content: ownerLearning.content,
+                    sourceSessionId: page.id,
+                    status: 'pending',
+                    createdAt: Date.now(),
+                  });
+                  setCommentExcerptDraft('');
+                  setCommentNoteDraft('');
+                  onNotify('Đã thêm ghi chú sửa & ghi nhận bài học Owner-Experience vào Hàng chờ Tri thức.');
+                }}
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-active)] px-3 py-1.5 font-medium text-[var(--text-primary)] sm:col-span-2"
+              >
+                + Thêm
+              </button>
+            </div>
+
+            {(page.inlineComments ?? []).length > 0 && (
+              <div className="space-y-1.5">
+                {(page.inlineComments ?? []).map((cmt) => (
+                  <div
+                    key={cmt.id}
+                    className={`flex items-start justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 ${
+                      cmt.resolved ? 'opacity-55' : ''
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <span className="font-mono text-[11px] text-[var(--accent-primary)]">
+                        “{cmt.selectedText}”
+                      </span>
+                      <span className="mx-1.5 text-[var(--text-muted)]">→</span>
+                      <span className="text-[var(--text-primary)]">{cmt.comment}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void onUpdatePage(page.id, {
+                            inlineComments: (page.inlineComments ?? []).map((c) =>
+                              c.id === cmt.id ? { ...c, resolved: !c.resolved } : c,
+                            ),
+                          })
+                        }
+                        className="rounded px-1.5 py-0.5 text-[11px] text-emerald-500 hover:bg-[var(--bg-hover)]"
+                      >
+                        {cmt.resolved ? 'Mở lại' : 'Xong'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void onUpdatePage(page.id, {
+                            inlineComments: (page.inlineComments ?? []).filter(
+                              (c) => c.id !== cmt.id,
+                            ),
+                          })
+                        }
+                        aria-label="Xóa ghi chú"
+                        className="rounded p-0.5 text-[var(--text-muted)] hover:text-red-400"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* External Edit Conflict Banner (Non-Destructive) */}
       {externalConflict && (
