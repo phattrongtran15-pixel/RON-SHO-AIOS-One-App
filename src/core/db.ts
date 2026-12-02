@@ -22,6 +22,16 @@ import {
   createInitialWorkforceState,
   type WorkforceWorkspaceRecord,
 } from './workforce';
+import {
+  createDefaultTeamBots,
+  createStarterTeamBotRoom,
+  type TeamBotProfile,
+  type TeamBotRoom,
+} from './teamBotRooms';
+import {
+  createStarterLocalAgentTasks,
+  type LocalAgentTask,
+} from './localPcAgent';
 
 export class RonShoDB extends Dexie {
   pages!: Table<WorkspacePage, string>;
@@ -40,6 +50,9 @@ export class RonShoDB extends Dexie {
   media_assets!: Table<MediaAsset, string>;
   learning_sessions!: Table<LearningSessionRecord, string>;
   workforce_state!: Table<WorkforceWorkspaceRecord, string>;
+  team_bots!: Table<TeamBotProfile, string>;
+  team_bot_rooms!: Table<TeamBotRoom, string>;
+  local_agent_tasks!: Table<LocalAgentTask, string>;
 
   constructor() {
     super('RON_SHO_ONE_APP_DB');
@@ -106,6 +119,27 @@ export class RonShoDB extends Dexie {
       learning_sessions: 'id, status, updatedAt, startedAt',
       workforce_state: 'id',
     });
+    this.version(5).stores({
+      pages: 'id, projectId, pinned, updatedAt, createdAt',
+      sessions: 'id, projectId, pinned, updatedAt, createdAt',
+      projects: 'id, name, updatedAt, createdAt',
+      artifacts: 'id, sessionId, messageId, updatedAt',
+      sources: 'id, projectId, enabled, createdAt',
+      roles: 'id, name, isDefault, createdAt',
+      contexts: 'id, title, enabledByDefault, createdAt',
+      commands: 'id, trigger, createdAt',
+      pipelines: 'id, name, updatedAt',
+      pipeline_runs: 'id, pipelineId, createdAt',
+      triggers: 'id, name, createdAt',
+      audit_logs: 'id, decision, timestamp',
+      settings: 'id',
+      media_assets: 'id, kind, createdAt',
+      learning_sessions: 'id, status, updatedAt, startedAt',
+      workforce_state: 'id',
+      team_bots: 'id, handle, isPrimary, createdAt, updatedAt',
+      team_bot_rooms: 'id, projectId, pinned, updatedAt',
+      local_agent_tasks: 'id, projectId, status, updatedAt',
+    });
   }
 }
 
@@ -114,6 +148,15 @@ export const db = new RonShoDB();
 export const DEFAULT_SETTINGS: AppSettings = {
   id: 'primary',
   theme: 'dark',
+  surfaceTheme: 'charcoal',
+  accentPreset: 'cobalt',
+  fontSize: 'md',
+  uiDensity: 'comfortable',
+  interfaceLayout: 'knowledge',
+  sendKey: 'enter',
+  messageQueueMode: 'immediate',
+  localPermissionMode: 'ask',
+  remotePermissionMode: 'ask',
   activeProvider: 'gemini',
   defaultModel: 'auto',
   geminiApiKey: '',
@@ -268,8 +311,139 @@ async function seedAndNormalizeDatabase(): Promise<void> {
         createdAt: now - 400,
         updatedAt: now - 400,
       },
+      {
+        id: 'page_quick_scratchpad',
+        projectId: null,
+        title: 'Ghi chú nhanh & Ý tưởng tự do',
+        content:
+          '## Ý tưởng chưa phân loại\n\n- Thử nghiệm quy trình Plan → Execute → Rewind cho báo cáo tuần.\n- Gom các tài liệu rời vào Dự án tương ứng bằng thao tác kéo-thả trực tiếp trên Sidebar.',
+        tags: ['Ghi chú'],
+        pinned: false,
+        highPriority: false,
+        versions: [],
+        createdAt: now - 200,
+        updatedAt: now - 200,
+      },
     ];
     await db.pages.bulkPut(starterPages);
+  }
+
+  // 3b. Seed Starter Artifacts (if empty) so Artifact Space is immediately live & interactive
+  const artifactCount = await db.artifacts.count();
+  if (artifactCount === 0) {
+    const starterDashboardHtml = `<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #141414; color: #f2f2f2; padding: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card { background: #1e1e1e; border: 1px solid #2e2e2e; border-radius: 10px; padding: 14px; }
+  .label { font-size: 11px; color: #9a9a9a; text-transform: uppercase; letter-spacing: 0.04em; }
+  .val { font-size: 24px; font-weight: 600; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .bar-wrap { height: 6px; background: #2c2c2c; border-radius: 99px; overflow: hidden; margin-top: 10px; }
+  .bar { height: 100%; background: #3b82f6; transition: width 0.3s ease; }
+  button { background: #262626; color: #f2f2f2; border: 1px solid #3a3a3a; border-radius: 8px; padding: 8px 12px; font-size: 12px; cursor: pointer; }
+  button:hover { background: #333; }
+</style>
+</head>
+<body>
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+    <div>
+      <div style="font-size:15px;font-weight:600;">Bảng theo dõi Tiến độ Q4 / Tháng 12</div>
+      <div style="font-size:12px;color:#9a9a9a;">Artifact Mini-Dashboard tương tác trực tiếp</div>
+    </div>
+    <button onclick="bumpProgress()">+ Cập nhật tiến độ</button>
+  </div>
+  <div class="grid">
+    <div class="card"><div class="label">Hoàn thành KPI</div><div class="val" id="kpiVal">78%</div><div class="bar-wrap"><div class="bar" id="kpiBar" style="width:78%"></div></div></div>
+    <div class="card"><div class="label">Hạng mục cốt lõi</div><div class="val">14 / 18</div><div class="bar-wrap"><div class="bar" style="width:77%"></div></div></div>
+    <div class="card"><div class="label">Rủi ro mở</div><div class="val">2</div><div class="bar-wrap"><div class="bar" style="width:20%;background:#f59e0b"></div></div></div>
+  </div>
+  <script>
+    let pct = 78;
+    function bumpProgress() {
+      pct = pct >= 100 ? 78 : Math.min(100, pct + 4);
+      document.getElementById('kpiVal').textContent = pct + '%';
+      document.getElementById('kpiBar').style.width = pct + '%';
+    }
+  </script>
+</body>
+</html>`;
+
+    const starterBriefMd = `# Báo cáo Tổng hợp Kiến trúc RON-SHO AIOS\n\n## 1. Mục tiêu vận hành\nHợp nhất AI Chat, Kho Artifact tương tác, Tự động hóa và Quản trị dự án trong một ứng dụng duy nhất.\n\n## 2. Phân tách thẩm quyền (Data vs. Authority)\n- Mọi phiên bản Artifact mới yêu cầu quyền kết nối ngoài (Bridge PC / Webhook) đều bắt buộc cấp phép lại theo phiên bản.\n- Mọi thao tác ghi đè tài liệu đều lưu Checkpoint để quay lại (Rewind) chỉ với 1 chạm.\n\n## 3. Hành động tiếp theo\n- Kiểm thử Self-Aware Manifest để AI nắm rõ cấu trúc Frontend & Backend thật.`;
+
+    const starterArtifacts: ArtifactItem[] = [
+      {
+        id: 'art_kpi_dashboard_dec',
+        sessionId: 'seed_session',
+        messageId: 'seed_msg_1',
+        projectId: 'proj_ops_dec',
+        title: 'KPI Mini-Dashboard Tháng 12',
+        kind: 'html',
+        artifactCategory: 'dashboard',
+        language: 'html',
+        pinned: true,
+        versions: [
+          {
+            version: 1,
+            content: starterDashboardHtml,
+            note: 'Khởi tạo bảng KPI tương tác v1',
+            createdAt: now - 3600_000,
+          },
+        ],
+        currentVersion: 1,
+        evidence: {
+          prompt: 'Tạo bảng điều khiển KPI Tháng 12 có thể bấm cập nhật tiến độ trực tiếp',
+          queries: ['KPI dashboard tháng 12', 'tiến độ hạng mục cốt lõi'],
+          sources: [{ title: 'Kế hoạch Tháng 12 (Trang nội bộ)', uri: '#page_plan_dec' }],
+          model: 'gemini-4-hydrogen',
+          notes: 'Tổng hợp từ dữ liệu kế hoạch vận hành tháng 12 trong workspace.',
+        },
+        requiredPermissions: ['webhook:sync_kpi'],
+        consentedVersion: 1,
+        verificationState: 'VERIFIED',
+        acceptedByHuman: true,
+        sourceModel: 'gemini-4-hydrogen',
+        createdAt: now - 3600_000,
+        updatedAt: now - 3600_000,
+      },
+      {
+        id: 'art_aios_architecture_brief',
+        sessionId: 'seed_session',
+        messageId: 'seed_msg_2',
+        projectId: 'proj_ronsho_build',
+        title: 'Bản tóm tắt Kiến trúc RON-SHO AIOS',
+        kind: 'markdown',
+        artifactCategory: 'document',
+        language: 'markdown',
+        pinned: false,
+        versions: [
+          {
+            version: 1,
+            content: starterBriefMd,
+            note: 'Bản nháp kiến trúc chuẩn v1',
+            createdAt: now - 1800_000,
+          },
+        ],
+        currentVersion: 1,
+        evidence: {
+          prompt: 'Tóm tắt kiến trúc RON-SHO AIOS và nguyên tắc Data vs. Authority',
+          queries: ['RON-SHO AIOS architecture', 'version-scoped re-consent'],
+          sources: [{ title: 'Kiến trúc RON-SHO AIOS (Trang nội bộ)', uri: '#page_ronsho_arch' }],
+          model: 'gemini-4-hydrogen',
+        },
+        requiredPermissions: [],
+        consentedVersion: null,
+        verificationState: 'DONE',
+        acceptedByHuman: false,
+        sourceModel: 'gemini-4-hydrogen',
+        createdAt: now - 1800_000,
+        updatedAt: now - 1800_000,
+      },
+    ];
+    await db.artifacts.bulkPut(starterArtifacts);
   }
 
   // 4. Seed Roles (if empty)
@@ -292,6 +466,7 @@ async function seedAndNormalizeDatabase(): Promise<void> {
         systemPrompt:
           'Bạn đóng vai chuyên gia Phản biện GP-07. Nhiệm vụ của bạn là phản biện nghiêm khắc ý tưởng hoặc kế hoạch của người dùng theo 4 trụ cột: (1) Giả định ngầm chưa được kiểm chứng, (2) Lỗ hổng logic hoặc điểm nghẽn vận hành, (3) Kịch bản thất bại nghiêm trọng nhất, (4) Đề xuất phương án thay thế thực dụng hơn.',
         isDefault: false,
+        multiLayerDefault: true,
         createdAt: now - 2000,
       },
       {
@@ -413,6 +588,20 @@ async function seedAndNormalizeDatabase(): Promise<void> {
     });
   }
 
+  // 8b. Seed Team Bots, Starter Bot Room & Local PC Agent Task (V4)
+  const teamBotCount = await db.team_bots.count();
+  if (teamBotCount === 0) {
+    await db.team_bots.bulkPut(createDefaultTeamBots(now));
+  }
+  const teamRoomCount = await db.team_bot_rooms.count();
+  if (teamRoomCount === 0) {
+    await db.team_bot_rooms.put(createStarterTeamBotRoom(now));
+  }
+  const localTaskCount = await db.local_agent_tasks.count();
+  if (localTaskCount === 0) {
+    await db.local_agent_tasks.bulkPut(createStarterLocalAgentTasks(now));
+  }
+
   // 9. Auto-dedupe empty unpinned sessions on boot
   const allSessions = await db.sessions.toArray();
   const duplicateIds = findDuplicateEmptySessionIds(allSessions);
@@ -501,6 +690,9 @@ export interface FullBackupPayload {
     settings: AppSettings[];
     learning_sessions?: LearningSessionRecord[];
     workforce_state?: WorkforceWorkspaceRecord[];
+    team_bots?: TeamBotProfile[];
+    team_bot_rooms?: TeamBotRoom[];
+    local_agent_tasks?: LocalAgentTask[];
   };
 }
 
@@ -522,6 +714,9 @@ export async function exportAllData(options?: { includeSecrets?: boolean }): Pro
     settings,
     learning_sessions,
     workforce_state,
+    team_bots,
+    team_bot_rooms,
+    local_agent_tasks,
   ] = await Promise.all([
     db.pages.toArray(),
     db.sessions.toArray(),
@@ -538,10 +733,13 @@ export async function exportAllData(options?: { includeSecrets?: boolean }): Pro
     db.settings.toArray(),
     db.learning_sessions.toArray(),
     db.workforce_state.toArray(),
+    db.team_bots.toArray(),
+    db.team_bot_rooms.toArray(),
+    db.local_agent_tasks.toArray(),
   ]);
 
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     exportedAt: new Date().toISOString(),
     credentialsRedacted: !includeSecrets,
     tables: {
@@ -560,6 +758,9 @@ export async function exportAllData(options?: { includeSecrets?: boolean }): Pro
       settings: sanitizeBackupSettings(settings, includeSecrets),
       learning_sessions,
       workforce_state,
+      team_bots,
+      team_bot_rooms,
+      local_agent_tasks,
     },
   };
 }
@@ -589,6 +790,9 @@ export async function importAllData(payload: FullBackupPayload): Promise<void> {
       db.settings,
       db.learning_sessions,
       db.workforce_state,
+      db.team_bots,
+      db.team_bot_rooms,
+      db.local_agent_tasks,
     ],
     async () => {
       await Promise.all([
@@ -607,6 +811,9 @@ export async function importAllData(payload: FullBackupPayload): Promise<void> {
         db.settings.clear(),
         db.learning_sessions.clear(),
         db.workforce_state.clear(),
+        db.team_bots.clear(),
+        db.team_bot_rooms.clear(),
+        db.local_agent_tasks.clear(),
       ]);
 
       if (Array.isArray(t.pages)) await db.pages.bulkPut(t.pages);
@@ -623,6 +830,9 @@ export async function importAllData(payload: FullBackupPayload): Promise<void> {
       if (Array.isArray(t.audit_logs)) await db.audit_logs.bulkPut(t.audit_logs);
       if (Array.isArray(t.learning_sessions)) await db.learning_sessions.bulkPut(t.learning_sessions);
       if (Array.isArray(t.workforce_state)) await db.workforce_state.bulkPut(t.workforce_state);
+      if (Array.isArray(t.team_bots)) await db.team_bots.bulkPut(t.team_bots);
+      if (Array.isArray(t.team_bot_rooms)) await db.team_bot_rooms.bulkPut(t.team_bot_rooms);
+      if (Array.isArray(t.local_agent_tasks)) await db.local_agent_tasks.bulkPut(t.local_agent_tasks);
       if (Array.isArray(t.settings) && t.settings.length > 0) {
         const mergedSettings = t.settings.map((s) =>
           s.id === 'primary' ? mergeImportedSettings(s, existingLocalSettings) : s,

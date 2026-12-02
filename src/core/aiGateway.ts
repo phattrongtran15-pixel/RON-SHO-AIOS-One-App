@@ -75,6 +75,7 @@ export const WORKSPACE_DOCUMENT_TOOL_NAMES = new Set([
   'patch_document_section',
   'insert_diagram_block',
   'create_new_document_page',
+  'inspect_app_architecture',
 ]);
 
 const BROWSER_DOCUMENT_TOOLS: FunctionDeclaration[] = [
@@ -150,6 +151,17 @@ const BROWSER_DOCUMENT_TOOLS: FunctionDeclaration[] = [
         content: { type: Type.STRING, description: 'Nội dung Markdown trang mới' },
       },
       required: ['title', 'content'],
+    },
+  },
+  {
+    name: 'inspect_app_architecture',
+    description:
+      'Tự soi kiến trúc thật của ứng dụng RON-SHO AIOS One-App (Frontend modules, Express API routes, Dexie/Firestore storage và runtime) để phân tích lỗi hoặc đề xuất nâng cấp.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        focus: { type: Type.STRING, description: 'Phạm vi kiểm tra: all, frontend, backend, storage, runtime' },
+      },
     },
   },
 ];

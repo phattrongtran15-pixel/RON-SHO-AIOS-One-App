@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ArrowDown,
   BookmarkPlus,
+  Box,
   Check,
   ChevronDown,
   ChevronRight,
@@ -14,6 +15,7 @@ import {
   FileText,
   GitBranch,
   Globe,
+  Layers,
   Loader2,
   Maximize2,
   Minimize2,
@@ -25,6 +27,7 @@ import {
   Radio,
   RefreshCw,
   Replace,
+  RotateCcw,
   Settings,
   ShieldAlert,
   Sparkles,
@@ -109,7 +112,20 @@ import {
   recordExperienceEvent,
   type RecordedActionType,
 } from '../../core/teachTask';
+import {
+  buildAppArchitectureManifest,
+  formatManifestForAiContext,
+  type AppArchitectureManifest,
+} from '../../core/appManifest';
+import {
+  buildExecutionPlanSteps,
+  createExecutionCheckpoint,
+  findCheckpointForRewind,
+  pushCheckpoint,
+} from '../../core/artifactIntelligence';
+import type { ExecutionCheckpoint, PlanStepItem } from '../../core/types';
 import { ArtifactCanvas } from './ArtifactCanvas';
+import { ArtifactSpaceView } from './ArtifactSpaceView';
 import { ChatComposer } from './ChatComposer';
 import { ContextBasket } from './ContextBasket';
 import { DocumentCanvas } from './DocumentCanvas';
@@ -117,6 +133,12 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 import { MissionExecutionPanel } from './MissionExecutionPanel';
 import { NotebookDrawer } from './NotebookDrawer';
 import { SkillLibraryView } from './SkillLibraryView';
+import {
+  buildMultiLayerCognitiveInstruction,
+  parseMultiLayerResponse,
+} from '../../core/cognitiveLoop';
+import { LocalPcAgentView } from './LocalPcAgentView';
+import { TeamBotRoomView } from './TeamBotRoomView';
 import { WorkbenchCustomize } from './WorkbenchCustomize';
 
 const LiveVoiceOverlay = lazy(() =>
@@ -190,6 +212,12 @@ interface WorkspaceDomainProps {
     initialTitle?: string,
     initialContent?: string,
   ) => Promise<WorkspacePage>;
+  projects?: Project[];
+  selectedArtifactId?: string | null;
+  onSelectArtifactId?: (id: string | null) => void;
+  onOpenArtifacts?: () => void;
+  onSyncArtifact?: (art: ArtifactItem) => void;
+  onDeleteArtifact?: (artId: string) => void;
   onOpenSettings: () => void;
   onNotify: (text: string, undoAction?: () => void) => void;
 }
@@ -288,6 +316,12 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   onUpdatePage,
   onDeletePage,
   onCreatePage,
+  projects = [],
+  selectedArtifactId = null,
+  onSelectArtifactId,
+  onOpenArtifacts,
+  onSyncArtifact,
+  onDeleteArtifact,
   onOpenSettings,
   onNotify,
 }) => {
@@ -331,6 +365,107 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   const [missionsBySession, setMissionsBySession] = useState<Record<string, MissionRecord>>(() =>
     loadStoredMissions(),
   );
+
+  // Plan–Execute–Rewind (B06 + B10) state
+  const [planModeEnabled, setPlanModeEnabled] = useState(false);
+  const [pendingPlan, setPendingPlan] = useState<{
+    prompt: string;
+    steps: PlanStepItem[];
+  } | null>(null);
+  const [checkpoints, setCheckpoints] = useState<ExecutionCheckpoint[]>([]);
+  const [expandedMultiLayerMsgIds, setExpandedMultiLayerMsgIds] = useState<Record<string, boolean>>({});
+
+  const activeRoleObj = useMemo(
+    () => roles.find((r) => r.id === activeSession?.roleId) ?? roles.find((r) => r.isDefault) ?? null,
+    [roles, activeSession?.roleId],
+  );
+  const multiLayerGp07Enabled =
+    activeSession?.multiLayerGp07 ?? Boolean(activeRoleObj?.multiLayerDefault);
+
+  const handleSelectRoleWithMultiLayer = (roleId: string | null) => {
+    const picked = roles.find((r) => r.id === roleId);
+    void updateActiveSession({
+      roleId,
+      multiLayerGp07: Boolean(picked?.multiLayerDefault),
+    });
+  };
+
+  const renderMultiLayerTraceCard = (msg: ChatMessage) => {
+    const trace = msg.multiLayerTrace;
+    if (!trace || !trace.hasStructuredLayers) return null;
+    const isExpanded = Boolean(expandedMultiLayerMsgIds[msg.id]);
+    return (
+      <div className="rounded-xl border border-amber-500/25 bg-[var(--bg-elevated)]/75 text-xs">
+        <button
+          type="button"
+          data-testid="multilayer-disclosure-btn"
+          aria-expanded={isExpanded}
+          onClick={() =>
+            setExpandedMultiLayerMsgIds((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+          }
+          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+        >
+          <span className="inline-flex items-center gap-1.5 font-medium text-amber-400">
+            <Layers className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
+            <span>Xem quá trình phản biện (3 bước · GP-07)</span>
+          </span>
+          <span className="inline-flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+            {trace.confidencePct != null && (
+              <span className="font-mono tabular-nums">
+                Tin cậy: {trace.confidencePct}% ({trace.confidenceLabel})
+              </span>
+            )}
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
+            />
+          </span>
+        </button>
+        {isExpanded && (
+          <div
+            data-testid="multilayer-disclosure-body"
+            className="space-y-3 border-t border-[var(--border-hairline)] px-3.5 py-3 text-[12px]"
+          >
+            <div>
+              <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                Bước 1 · Nhập vai phân tích &amp; đề xuất
+              </div>
+              <div className="whitespace-pre-wrap text-[var(--text-secondary)]">
+                {trace.layer1Analysis}
+              </div>
+            </div>
+            <div className="border-t border-[var(--border-hairline)] pt-2.5">
+              <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-amber-400">
+                Bước 2 · Tự phản biện GP-07 (giả định ẩn &amp; rủi ro)
+              </div>
+              <div className="whitespace-pre-wrap text-[var(--text-secondary)]">
+                {trace.layer2Critique}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const handleRewindCheckpoint = async (checkpointId?: string) => {
+    const cp = findCheckpointForRewind(checkpoints, checkpointId);
+    if (!cp) return;
+    if (cp.targetKind === 'page') {
+      await onUpdatePage(cp.targetId, {
+        title: cp.titleSnapshot,
+        content: cp.contentSnapshot,
+        updatedAt: Date.now(),
+      });
+      await logAudit({
+        action: 'rewind_checkpoint',
+        target: cp.titleSnapshot || cp.targetId,
+        decision: 'executed',
+        detail: `Rewind 1 chạm về mốc: ${cp.label}`,
+      });
+      setCheckpoints((prev) => prev.filter((item) => item.id !== cp.id));
+      onNotify(`Đã quay lại (Rewind) mốc "${cp.label}".`);
+    }
+  };
 
   // Live Teach a Task active recorder session (persisted in IndexedDB)
   const activeLearningSession = useLiveQuery(
@@ -666,6 +801,59 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         };
       }
 
+      if (proposal.toolName === 'inspect_app_architecture') {
+        let liveManifest: AppArchitectureManifest | null = null;
+        if (!isRunningOnStaticHost()) {
+          try {
+            const resp = await fetch('/api/system/manifest');
+            if (resp.ok) {
+              const payload = (await resp.json()) as {
+                ok?: boolean;
+                manifest?: AppArchitectureManifest;
+              };
+              if (payload.ok && payload.manifest) {
+                liveManifest = {
+                  ...payload.manifest,
+                  runtime: {
+                    ...payload.manifest.runtime,
+                    bridgeConfigured: Boolean(settings.bridgeBaseUrl.trim()),
+                    ollamaConfigured: Boolean(settings.ollamaBaseUrl.trim()),
+                    authSignedIn,
+                    authEmail: authDisplayName ?? null,
+                  },
+                };
+              }
+            }
+          } catch {
+            // fallback to client registry
+          }
+        }
+        const manifestObj =
+          liveManifest ??
+          buildAppArchitectureManifest({
+            serverGeminiConfigured,
+            bridgeConfigured: Boolean(settings.bridgeBaseUrl.trim()),
+            ollamaConfigured: Boolean(settings.ollamaBaseUrl.trim()),
+            authSignedIn,
+            authEmail: authDisplayName ?? null,
+            deploymentMode: isRunningOnStaticHost() ? 'static-browser' : 'fullstack-server',
+          });
+        const summaryText = formatManifestForAiContext(manifestObj);
+        return {
+          step: {
+            id: proposal.id,
+            name: proposal.toolName,
+            label: 'Tự soi kiến trúc ứng dụng (Self-Aware Manifest)',
+            status: 'completed',
+            target: `${manifestObj.frontendModules.length} modules · ${manifestObj.backendRoutes.length} API routes`,
+            params: args,
+            resultSummary: `Đã đọc bản đồ kiến trúc ${manifestObj.version} (${manifestObj.backendRoutes.length} tuyến API thật)`,
+            timestamp: Date.now(),
+          },
+          response: { ok: true, manifestSummary: summaryText, manifest: manifestObj },
+        };
+      }
+
       if (!currentPage) {
         currentPage = await onCreatePage(
           scopedProjectId,
@@ -675,6 +863,20 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       }
 
       const prevSnapshot: WorkspacePage = { ...currentPage };
+      // Auto-capture Plan-Execute-Rewind checkpoint before any document mutation (B06/B10)
+      setCheckpoints((prev) =>
+        pushCheckpoint(
+          prev,
+          createExecutionCheckpoint({
+            id: createId('cp'),
+            targetKind: 'page',
+            targetId: prevSnapshot.id,
+            label: `Trước ${proposal.toolName}: ${prevSnapshot.title || 'Trang hiện tại'}`,
+            titleSnapshot: prevSnapshot.title,
+            contentSnapshot: prevSnapshot.content,
+          }),
+        ),
+      );
 
       if (proposal.toolName === 'update_document_title') {
         const nextTitle = String(args.title || '').trim();
@@ -949,7 +1151,11 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       activeSkillId: session.activeSkillId ?? null,
       workId: currentMission?.workId ?? null,
     });
-    const systemInstruction = `${baseInstruction}\n\n${v3Directive}`;
+    const useMultiLayerGp07 = session.multiLayerGp07 ?? Boolean(activeRole?.multiLayerDefault);
+    const multiLayerDirective = useMultiLayerGp07
+      ? `\n\n${buildMultiLayerCognitiveInstruction(activeRole?.name)}`
+      : '';
+    const systemInstruction = `${baseInstruction}\n\n${v3Directive}${multiLayerDirective}`;
 
     let capturedSources: GroundingSource[] = [];
     let capturedQueries: string[] = [];
@@ -1073,51 +1279,100 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       const detected = extractArtifactsFromMarkdown(cleanText);
       const savedArtifactIds: string[] = [];
 
+      const latestUserPrompt =
+        [...historyMessages].reverse().find((m) => m.role === 'user')?.content ?? '';
+
       for (const draft of detected) {
+        const inferCategory =
+          draft.kind === 'html'
+            ? /dashboard|kpi|chart|biểu đồ/i.test(`${draft.title} ${draft.content}`)
+              ? ('dashboard' as const)
+              : /<table/i.test(draft.content)
+                ? ('table' as const)
+                : ('mini_app' as const)
+            : draft.kind === 'markdown'
+              ? ('document' as const)
+              : ('code' as const);
+
         const existingArt = artifacts.find(
           (a) => a.sessionId === session.id && a.title === draft.title,
         );
         if (existingArt) {
           const nextVer =
             Math.max(...existingArt.versions.map((v) => v.version), 0) + 1;
-          await db.artifacts.update(existingArt.id, {
+          const updatedArt: ArtifactItem = {
+            ...existingArt,
+            projectId: existingArt.projectId ?? scopedProjectId ?? null,
+            artifactCategory: existingArt.artifactCategory ?? inferCategory,
             versions: [
               ...existingArt.versions,
-              { version: nextVer, content: draft.content, createdAt: Date.now() },
+              {
+                version: nextVer,
+                content: draft.content,
+                note: `AI cập nhật v${nextVer}`,
+                createdAt: Date.now(),
+              },
             ],
             currentVersion: nextVer,
+            evidence: {
+              prompt: latestUserPrompt || existingArt.evidence?.prompt,
+              queries: capturedQueries.length > 0 ? capturedQueries : existingArt.evidence?.queries,
+              sources: capturedSources.length > 0 ? capturedSources : existingArt.evidence?.sources,
+              model: session.model || settings.defaultModel,
+            },
             verificationState: 'UNKNOWN',
             acceptedByHuman: false,
             workId: currentMission?.workId ?? existingArt.workId,
             sourceModel: session.model || settings.defaultModel,
             updatedAt: Date.now(),
-          });
+          };
+          await db.artifacts.put(updatedArt);
+          onSyncArtifact?.(updatedArt);
           savedArtifactIds.push(existingArt.id);
         } else {
           const artId = createId('art');
-          await db.artifacts.put({
+          const nowTs = Date.now();
+          const newArt: ArtifactItem = {
             id: artId,
             sessionId: session.id,
             messageId: assistantMsgId,
+            projectId: scopedProjectId ?? null,
             title: draft.title,
             kind: draft.kind,
+            artifactCategory: inferCategory,
             language: draft.language,
-            versions: [{ version: 1, content: draft.content, createdAt: Date.now() }],
+            versions: [{ version: 1, content: draft.content, note: 'Khởi tạo từ AI', createdAt: nowTs }],
             currentVersion: 1,
+            evidence: {
+              prompt: latestUserPrompt,
+              queries: capturedQueries.length > 0 ? capturedQueries : undefined,
+              sources: capturedSources.length > 0 ? capturedSources : undefined,
+              model: session.model || settings.defaultModel,
+            },
+            requiredPermissions: [],
+            consentedVersion: null,
             verificationState: 'UNKNOWN',
             acceptedByHuman: false,
             workId: currentMission?.workId,
             sourceModel: session.model || settings.defaultModel,
-            updatedAt: Date.now(),
-          });
+            createdAt: nowTs,
+            updatedAt: nowTs,
+          };
+          await db.artifacts.put(newArt);
+          onSyncArtifact?.(newArt);
           savedArtifactIds.push(artId);
         }
       }
 
+      const parsedMultiLayer = useMultiLayerGp07 ? parseMultiLayerResponse(cleanText) : null;
+      const finalDisplayContent = parsedMultiLayer?.trace.hasStructuredLayers
+        ? parsedMultiLayer.displayContent
+        : cleanText;
+
       const assistantMsg: ChatMessage = {
         id: assistantMsgId,
         role: 'assistant',
-        content: cleanText,
+        content: finalDisplayContent,
         createdAt: Date.now(),
         groundingSources: capturedSources.length > 0 ? capturedSources : undefined,
         groundingQueries: capturedQueries.length > 0 ? capturedQueries : undefined,
@@ -1126,6 +1381,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         artifactIds: savedArtifactIds.length > 0 ? savedArtifactIds : undefined,
         modelUsed: session.model || settings.defaultModel,
         providerUsed: settings.activeProvider,
+        multiLayerTrace: parsedMultiLayer?.trace,
       };
 
       const latest = await db.sessions.get(session.id);
@@ -1246,10 +1502,19 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     }
   };
 
-  const handleSendPrompt = async (overrideText?: string) => {
+  const handleSendPrompt = async (overrideText?: string, bypassPlan = false) => {
     const session = await ensureSession();
     const content = (overrideText !== undefined ? overrideText : session.draft).trim();
     if (!content && attachments.length === 0) return;
+
+    // Plan Mode (B06 + B10): outline execution steps first before running
+    if (planModeEnabled && !bypassPlan) {
+      setPendingPlan({
+        prompt: content,
+        steps: buildExecutionPlanSteps(content, Boolean(activePage)),
+      });
+      return;
+    }
 
     // Pre-send guard on GitHub Pages / unconfigured provider: block cleanly before any network request (0 console 404/405)
     if (
@@ -1842,6 +2107,69 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     );
   }
 
+  if (workspaceView === 'bot_rooms') {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        <TeamBotRoomView
+          settings={settings}
+          projects={projects}
+          pages={pages}
+          activeProjectId={scopedProjectId}
+          serverGeminiConfigured={serverGeminiConfigured}
+          onNotify={(msg) => onNotify(msg)}
+        />
+      </div>
+    );
+  }
+
+  if (workspaceView === 'local_agent') {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        <LocalPcAgentView
+          settings={settings}
+          projects={projects}
+          activeProjectId={scopedProjectId}
+          onOpenBridgeSettings={onOpenSettings}
+          onNotify={(msg) => onNotify(msg)}
+        />
+      </div>
+    );
+  }
+
+  if (workspaceView === 'artifacts') {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        <ArtifactSpaceView
+          artifacts={artifacts}
+          projects={projects}
+          selectedArtifactId={selectedArtifactId}
+          onSelectArtifactId={onSelectArtifactId}
+          onSyncArtifact={onSyncArtifact}
+          onDeleteArtifact={onDeleteArtifact}
+          onSaveAsPage={async (art, content) => {
+            const body =
+              art.kind === 'markdown'
+                ? content
+                : `\`\`\`${art.language || art.kind}\n${content}\n\`\`\``;
+            const created = await onCreatePage(
+              art.projectId ?? scopedProjectId,
+              `${art.title} (v${art.currentVersion})`,
+              wrapAiGeneratedContent(body),
+            );
+            onNotify(`Đã lưu Artifact thành trang tài liệu “${created.title}”.`);
+          }}
+          onRequestAiEdit={(art, content) => {
+            void updateActiveSession({
+              draft: `Hãy chỉnh sửa bản "${art.title}" (v${art.currentVersion}) theo yêu cầu sau:\n\n[Nhập yêu cầu chỉnh sửa]\n\n---\nNội dung hiện tại:\n\`\`\`${art.language}\n${content.slice(0, 5000)}\n\`\`\``,
+            });
+            onNotify('Đã đưa Artifact vào ô nhập Chat AI để tiếp tục tinh chỉnh.');
+          }}
+          onNotify={(msg) => onNotify(msg)}
+        />
+      </div>
+    );
+  }
+
   if (workspaceView === 'skills') {
     return (
       <div className="flex h-full w-full flex-col overflow-hidden">
@@ -1894,6 +2222,471 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           experienceMode === 'ron' ||
           experienceMode === 'execute' ||
           experienceMode === 'agent')));
+
+  // AI-FIRST LAUNCH SCREEN & FULLSPACE CHAT (workspaceView === 'chat')
+  if (workspaceView === 'chat') {
+    const isEmptyChat = messages.length === 0 && !isStreaming;
+    const greetingTitle = resolvePersonalizedGreeting(authDisplayName);
+
+    return (
+      <div
+        ref={containerRef}
+        data-testid="ai-first-chat-view"
+        className="relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]"
+      >
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          {/* Serene Minimal Header */}
+          <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 sm:px-5">
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenMobileDrawer}
+                aria-label="Mở menu điều hướng"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:hidden"
+              >
+                <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
+              </button>
+              {!sidebarOpen && (
+                <button
+                  type="button"
+                  onClick={onToggleSidebar}
+                  aria-label="Mở thanh bên"
+                  className="hidden h-8 w-8 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:flex"
+                >
+                  <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
+                </button>
+              )}
+              <span className="truncate text-sm font-medium text-[var(--text-primary)]">
+                {activeSession && activeSession.messages.length > 0
+                  ? activeSession.title
+                  : 'RON-SHO AI Workspace'}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {checkpoints.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="chat-rewind-btn"
+                  onClick={() => void handleRewindCheckpoint()}
+                  title={`Quay lại mốc: ${checkpoints[0].label}`}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  <span>Rewind</span>
+                </button>
+              )}
+              {onOpenArtifacts && (
+                <button
+                  type="button"
+                  onClick={onOpenArtifacts}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Box className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Kho Artifact</span>
+                  <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                    {artifacts.length}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void onCreateOrReuseSession(scopedProjectId)}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Chat mới</span>
+              </button>
+            </div>
+          </header>
+
+          {/* Main Area: Centered Spacious Hero on Empty Chat, or Clean Thread on Active Chat */}
+          {isEmptyChat ? (
+            <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-8 sm:px-8">
+              <div className="w-full max-w-2xl space-y-6">
+                <div className="text-center">
+                  <h1
+                    data-testid="ai-first-greeting"
+                    className="font-editorial text-2xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-3xl"
+                  >
+                    {greetingTitle}
+                  </h1>
+                  <p className="mt-2 text-xs text-[var(--text-secondary)] sm:text-sm">
+                    Hỏi đáp, tạo Artifact tương tác, tự soi kiến trúc hệ thống hoặc bật đàm thoại giọng nói trực tiếp.
+                  </p>
+                </div>
+
+                {pendingPlan && (
+                  <div
+                    data-testid="plan-mode-preview-card"
+                    className="rounded-2xl border border-[var(--accent-primary)]/40 bg-[var(--bg-elevated)] p-4 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                        <Target className="h-4 w-4 text-[var(--accent-primary)]" />
+                        <span>Kế hoạch thực thi trước khi chạy (Plan Mode)</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPendingPlan(null)}
+                        className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <ol className="mt-2.5 space-y-1.5">
+                      {pendingPlan.steps.map((s, idx) => (
+                        <li key={s.id} className="text-[var(--text-secondary)]">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            {idx + 1}. {s.title}:
+                          </span>{' '}
+                          {s.detail}
+                        </li>
+                      ))}
+                    </ol>
+                    <div className="mt-3 flex items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="plan-execute-btn"
+                        onClick={() => {
+                          const p = pendingPlan.prompt;
+                          setPendingPlan(null);
+                          void handleSendPrompt(p, true);
+                        }}
+                        className="rounded-lg bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--btn-primary-fg)] hover:opacity-92"
+                      >
+                        Thực thi kế hoạch
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPendingPlan(null)}
+                        className="rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <ChatComposer
+                  sessionId={activeSession?.id ?? null}
+                  draft={activeSession?.draft ?? ''}
+                  onDraftChange={handleDraftChange}
+                  attachments={attachments}
+                  onAttachmentsChange={setAttachments}
+                  webSearchEnabled={activeSession?.webSearchEnabled ?? false}
+                  onToggleWebSearch={(val) => updateActiveSession({ webSearchEnabled: val })}
+                  activeSourcesCount={enabledSources.length}
+                  strictSourcesOnly={activeSession?.strictSourcesOnly ?? false}
+                  onOpenNotebook={() => setNotebookOpen(true)}
+                  onClearSources={handleClearProjectSources}
+                  roles={roles}
+                  activeRoleId={activeSession?.roleId ?? null}
+                  onSelectRole={handleSelectRoleWithMultiLayer}
+                  contexts={contexts}
+                  activeContextIds={activeSession?.activeContextIds ?? []}
+                  onToggleContext={(ctxId) => {
+                    const curr = activeSession?.activeContextIds ?? [];
+                    const next = curr.includes(ctxId)
+                      ? curr.filter((id) => id !== ctxId)
+                      : [...curr, ctxId];
+                    updateActiveSession({ activeContextIds: next });
+                  }}
+                  commands={commands}
+                  model={activeSession?.model ?? settings.defaultModel}
+                  onSelectModel={(model) => updateActiveSession({ model })}
+                  settings={settings}
+                  isStreaming={isStreaming}
+                  onSend={(text) => handleSendPrompt(text)}
+                  onStop={handleStopStreaming}
+                  onOpenLive={() => setLiveOpen(true)}
+                  experienceMode={experienceMode}
+                  onSelectExperienceMode={(mode) => void handleSelectExperienceMode(mode)}
+                  activeSkillId={activeSkillId}
+                  onSelectActiveSkill={(skillId) => void handleSelectActiveSkill(skillId)}
+                  onOpenSkillLibrary={onOpenSkillLibrary}
+                  hasActivePage={false}
+                  activePageTitle={null}
+                  includeActivePage={false}
+                  hasActiveArtifact={Boolean(openArtifact)}
+                  planModeEnabled={planModeEnabled}
+                  onTogglePlanMode={() => setPlanModeEnabled((v) => !v)}
+                  multiLayerGp07={multiLayerGp07Enabled}
+                  onToggleMultiLayerGp07={() =>
+                    void updateActiveSession({ multiLayerGp07: !multiLayerGp07Enabled })
+                  }
+                  runtimeSnapshot={runtimeSnapshot}
+                  onNotify={(msg) => onNotify(msg)}
+                />
+
+                {/* Quiet Quick Starter Actions (Zero-Pill Clean Grid) */}
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {[
+                    {
+                      title: 'Tạo KPI Mini-Dashboard tương tác',
+                      prompt:
+                        'Hãy tạo một HTML KPI Mini-Dashboard tương tác theo dõi tiến độ 4 mục tiêu quý này và lưu vào Kho Artifact.',
+                    },
+                    {
+                      title: 'Tự soi kiến trúc RON-SHO AIOS',
+                      prompt:
+                        'Hãy dùng công cụ inspect_app_architecture để rà soát toàn bộ Frontend, Backend API và đề xuất 3 điểm tối ưu tiếp theo.',
+                    },
+                    {
+                      title: 'Phản biện kế hoạch theo GP-07',
+                      prompt:
+                        'Áp dụng khung Phản biện GP-07 để chỉ ra lỗ hổng logic, giả định ẩn và rủi ro lớn nhất cho kế hoạch vận hành tháng này.',
+                    },
+                    {
+                      title: 'Lập lộ trình hành động 7 ngày',
+                      prompt:
+                        'Lập lộ trình thực thi 7 ngày rõ ràng kèm mốc kiểm chứng, đầu ra và tiêu chí nghiệm thu.',
+                    },
+                  ].map((item) => (
+                    <button
+                      key={item.title}
+                      type="button"
+                      onClick={() => void handleSendPrompt(item.prompt)}
+                      className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/65 px-3.5 py-2.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <div className="font-medium text-[var(--text-primary)]">{item.title}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div
+                ref={scrollRef}
+                onScroll={handleScroll}
+                className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6"
+              >
+                <div className="mx-auto max-w-3xl space-y-6">
+                  {messages.map((msg) => {
+                    const isUser = msg.role === 'user';
+                    const linkedArts = (msg.artifactIds ?? [])
+                      .map((id) => artifacts.find((a) => a.id === id))
+                      .filter(Boolean) as ArtifactItem[];
+                    return (
+                      <div
+                        key={msg.id}
+                        className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                      >
+                        {isUser ? (
+                          <div className="max-w-[85%] rounded-2xl bg-[var(--bg-elevated)] px-4 py-2.5 text-sm leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
+                            {msg.content}
+                          </div>
+                        ) : (
+                          <div className="w-full space-y-2.5">
+                            {msg.toolSteps && msg.toolSteps.length > 0 && (
+                              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/70 px-3 py-2 text-xs text-[var(--text-secondary)]">
+                                {msg.toolSteps.map((st) => (
+                                  <div key={st.id} className="flex items-center justify-between gap-2 py-0.5">
+                                    <span className="font-medium text-[var(--text-primary)]">{st.label}</span>
+                                    <span className="truncate text-[11px] text-[var(--text-muted)]">
+                                      {st.resultSummary}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {renderMultiLayerTraceCard(msg)}
+                            {msg.error ? (
+                              <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-500">
+                                {msg.error}
+                              </div>
+                            ) : (
+                              <div className="ron-markdown">
+                                <MarkdownRenderer content={msg.content} />
+                              </div>
+                            )}
+
+                            {linkedArts.length > 0 && (
+                              <div className="flex flex-wrap gap-2 pt-1">
+                                {linkedArts.map((art) => (
+                                  <button
+                                    key={art.id}
+                                    type="button"
+                                    onClick={() => setOpenArtifactId(art.id)}
+                                    className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+                                  >
+                                    <Box className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                                    <span>{art.title}</span>
+                                    <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                                      v{art.currentVersion}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {isStreaming && (
+                    <div className="space-y-2">
+                      {streamingContent ? (
+                        <div className="ron-markdown">
+                          <MarkdownRenderer content={streamingContent} />
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5 py-2 text-xs text-[var(--text-muted)]">
+                          <span className="ron-dot h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]" />
+                          <span className="ron-dot ron-dot-2 h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]" />
+                          <span className="ron-dot ron-dot-3 h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]" />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-3 sm:px-6">
+                <div className="mx-auto max-w-3xl space-y-2">
+                  {pendingPlan && (
+                    <div
+                      data-testid="plan-mode-preview-card"
+                      className="rounded-xl border border-[var(--accent-primary)]/40 bg-[var(--bg-elevated)] p-3 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          Kế hoạch thực thi (Plan Mode)
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            data-testid="plan-execute-btn"
+                            onClick={() => {
+                              const p = pendingPlan.prompt;
+                              setPendingPlan(null);
+                              void handleSendPrompt(p, true);
+                            }}
+                            className="rounded-md bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--btn-primary-fg)]"
+                          >
+                            Thực thi
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingPlan(null)}
+                            className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <ol className="mt-1.5 space-y-1 text-[11px] text-[var(--text-secondary)]">
+                        {pendingPlan.steps.map((s, i) => (
+                          <li key={s.id}>
+                            {i + 1}. {s.title} — {s.detail}
+                          </li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
+
+                  <ChatComposer
+                    sessionId={activeSession?.id ?? null}
+                    draft={activeSession?.draft ?? ''}
+                    onDraftChange={handleDraftChange}
+                    attachments={attachments}
+                    onAttachmentsChange={setAttachments}
+                    webSearchEnabled={activeSession?.webSearchEnabled ?? false}
+                    onToggleWebSearch={(val) => updateActiveSession({ webSearchEnabled: val })}
+                    activeSourcesCount={enabledSources.length}
+                    strictSourcesOnly={activeSession?.strictSourcesOnly ?? false}
+                    onOpenNotebook={() => setNotebookOpen(true)}
+                    onClearSources={handleClearProjectSources}
+                    roles={roles}
+                    activeRoleId={activeSession?.roleId ?? null}
+                    onSelectRole={handleSelectRoleWithMultiLayer}
+                    contexts={contexts}
+                    activeContextIds={activeSession?.activeContextIds ?? []}
+                    onToggleContext={(ctxId) => {
+                      const curr = activeSession?.activeContextIds ?? [];
+                      const next = curr.includes(ctxId)
+                        ? curr.filter((id) => id !== ctxId)
+                        : [...curr, ctxId];
+                      updateActiveSession({ activeContextIds: next });
+                    }}
+                    commands={commands}
+                    model={activeSession?.model ?? settings.defaultModel}
+                    onSelectModel={(model) => updateActiveSession({ model })}
+                    settings={settings}
+                    isStreaming={isStreaming}
+                    onSend={(text) => handleSendPrompt(text)}
+                    onStop={handleStopStreaming}
+                    onOpenLive={() => setLiveOpen(true)}
+                    experienceMode={experienceMode}
+                    onSelectExperienceMode={(mode) => void handleSelectExperienceMode(mode)}
+                    activeSkillId={activeSkillId}
+                    onSelectActiveSkill={(skillId) => void handleSelectActiveSkill(skillId)}
+                    onOpenSkillLibrary={onOpenSkillLibrary}
+                    hasActivePage={false}
+                    activePageTitle={null}
+                    includeActivePage={false}
+                    hasActiveArtifact={Boolean(openArtifact)}
+                    planModeEnabled={planModeEnabled}
+                    onTogglePlanMode={() => setPlanModeEnabled((v) => !v)}
+                    multiLayerGp07={multiLayerGp07Enabled}
+                    onToggleMultiLayerGp07={() =>
+                      void updateActiveSession({ multiLayerGp07: !multiLayerGp07Enabled })
+                    }
+                    runtimeSnapshot={runtimeSnapshot}
+                    onNotify={(msg) => onNotify(msg)}
+                  />
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Split Artifact Runner beside AI-First Chat when opened */}
+        {openArtifact && (
+          <ArtifactCanvas
+            artifact={openArtifact}
+            widthPercent={artifactWidthPercent}
+            onResizeStart={() => {
+              resizingArtifactRef.current = true;
+              document.body.style.cursor = 'col-resize';
+            }}
+            onSelectVersion={(artId, ver) => {
+              void db.artifacts.update(artId, { currentVersion: ver });
+            }}
+            onUpdateArtifact={(updated) => onSyncArtifact?.(updated)}
+            onRequestAiEdit={(art, content) => {
+              void updateActiveSession({
+                draft: `Chỉnh sửa Artifact "${art.title}" (v${art.currentVersion}):\n\n\`\`\`${art.language}\n${content.slice(0, 5000)}\n\`\`\``,
+              });
+            }}
+            onClose={() => setOpenArtifactId(null)}
+          />
+        )}
+
+        <NotebookDrawer
+          open={notebookOpen}
+          onClose={() => setNotebookOpen(false)}
+          activeProject={activeProject}
+          sources={projectSources}
+          strictSourcesOnly={activeSession?.strictSourcesOnly ?? false}
+          onToggleStrict={(val) => updateActiveSession({ strictSourcesOnly: val })}
+        />
+
+        {liveOpen && (
+          <Suspense fallback={null}>
+            <LiveVoiceOverlay
+              open={liveOpen}
+              settings={settings}
+              systemInstruction={liveSystemInstruction}
+              onCloseAndSave={handleLiveCloseAndSave}
+            />
+          </Suspense>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div ref={containerRef} className="relative flex h-full w-full flex-col overflow-hidden">
@@ -2650,6 +3443,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                         )}
 
                         {/* Reply Body or Honest Error */}
+                        {renderMultiLayerTraceCard(msg)}
                         {msg.error ? (
                           <div className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-400">
                             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
@@ -2981,7 +3775,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
               onClearSources={handleClearProjectSources}
               roles={roles}
               activeRoleId={activeSession?.roleId ?? null}
-              onSelectRole={(roleId) => updateActiveSession({ roleId })}
+              onSelectRole={handleSelectRoleWithMultiLayer}
               contexts={contexts}
               activeContextIds={activeSession?.activeContextIds ?? []}
               onToggleContext={(ctxId) => {
@@ -3011,6 +3805,12 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                 void updateActiveSession({ includeActivePageContext: include })
               }
               hasActiveArtifact={Boolean(openArtifact)}
+              planModeEnabled={planModeEnabled}
+              onTogglePlanMode={() => setPlanModeEnabled((v) => !v)}
+              multiLayerGp07={multiLayerGp07Enabled}
+              onToggleMultiLayerGp07={() =>
+                void updateActiveSession({ multiLayerGp07: !multiLayerGp07Enabled })
+              }
               runtimeSnapshot={runtimeSnapshot}
               onNotify={(msg) => onNotify(msg)}
             />

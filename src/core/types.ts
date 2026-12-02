@@ -1,14 +1,28 @@
+import type { MultiLayerTrace } from './cognitiveLoop';
+
 export type DomainId = 'workspace' | 'system' | 'sites';
 
 export type WorkspaceRole = 'owner' | 'manager' | 'member';
 
 export type ChatWorkspaceView =
+  | 'chat'
   | 'document'
+  | 'bot_rooms'
+  | 'local_agent'
+  | 'artifacts'
   | 'studio'
   | 'office'
   | 'automation'
   | 'customize'
   | 'skills';
+
+export type SystemControlTab =
+  | 'dashboard'
+  | 'checkpoints'
+  | 'uat'
+  | 'automation'
+  | 'customize'
+  | 'manifest';
 
 export type AiExperienceMode =
   | 'auto'
@@ -190,6 +204,7 @@ export interface ChatMessage {
   error?: string;
   modelUsed?: string;
   providerUsed?: ProviderId;
+  multiLayerTrace?: MultiLayerTrace;
 }
 
 export interface Session {
@@ -207,6 +222,7 @@ export interface Session {
   experienceMode?: AiExperienceMode;
   activeSkillId?: string | null;
   includeActivePageContext?: boolean;
+  multiLayerGp07?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -226,21 +242,63 @@ export interface ArtifactVersion {
   note?: string;
 }
 
+export type ArtifactCategory =
+  | 'document'
+  | 'table'
+  | 'slide'
+  | 'dashboard'
+  | 'mini_app'
+  | 'code';
+
+export interface ArtifactEvidence {
+  prompt?: string;
+  queries?: string[];
+  sources?: GroundingSource[];
+  model?: string;
+  notes?: string;
+}
+
 export interface ArtifactItem {
   id: string;
   sessionId: string;
   messageId: string;
+  projectId?: string | null;
   title: string;
   kind: 'html' | 'markdown' | 'code';
+  artifactCategory?: ArtifactCategory;
   language: string;
   versions: ArtifactVersion[];
   currentVersion: number;
+  pinned?: boolean;
+  evidence?: ArtifactEvidence;
+  requiredPermissions?: string[];
+  consentedVersion?: number | null;
+  parentVersion?: number | null;
   verificationState?: ExecutionVerificationState;
   acceptedByHuman?: boolean;
   reworkRequestedNote?: string;
   workId?: string;
   sourceModel?: string;
+  createdAt?: number;
   updatedAt: number;
+}
+
+export interface ExecutionCheckpoint {
+  id: string;
+  targetKind: 'page' | 'artifact';
+  targetId: string;
+  label: string;
+  titleSnapshot: string;
+  contentSnapshot: string;
+  versionNumber?: number;
+  createdAt: number;
+}
+
+export interface PlanStepItem {
+  id: string;
+  title: string;
+  detail: string;
+  status: 'planned' | 'running' | 'done' | 'rewound';
 }
 
 export interface SourceDoc {
@@ -260,6 +318,7 @@ export interface AiRole {
   description: string;
   systemPrompt: string;
   isDefault?: boolean;
+  multiLayerDefault?: boolean;
   createdAt: number;
 }
 
@@ -338,9 +397,27 @@ export interface AuditLog {
   timestamp: number;
 }
 
+export type SurfaceThemeId = 'system' | 'paper' | 'charcoal' | 'midnight' | 'sepia';
+export type AccentPresetId = 'cobalt' | 'emerald' | 'violet' | 'amber' | 'rose' | 'ink';
+export type FontSizeScale = 'sm' | 'md' | 'lg';
+export type UiDensity = 'compact' | 'comfortable';
+export type InterfaceLayoutMode = 'knowledge' | 'system_ops';
+export type SendKeyBehavior = 'enter' | 'ctrl_enter';
+export type MessageQueueBehavior = 'immediate' | 'queue';
+export type PermissionPolicyMode = 'ask' | 'safe' | 'bounded_auto';
+
 export interface AppSettings {
   id: 'primary';
   theme: 'dark' | 'light';
+  surfaceTheme?: SurfaceThemeId;
+  accentPreset?: AccentPresetId;
+  fontSize?: FontSizeScale;
+  uiDensity?: UiDensity;
+  interfaceLayout?: InterfaceLayoutMode;
+  sendKey?: SendKeyBehavior;
+  messageQueueMode?: MessageQueueBehavior;
+  localPermissionMode?: PermissionPolicyMode;
+  remotePermissionMode?: PermissionPolicyMode;
   activeProvider: ProviderId;
   defaultModel: GeminiModelId;
   geminiApiKey: string;

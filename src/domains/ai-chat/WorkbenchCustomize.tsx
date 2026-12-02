@@ -240,6 +240,20 @@ export const WorkbenchCustomize: React.FC<WorkbenchCustomizeProps> = ({
                     aria-label={`Hướng dẫn hệ thống cho ${r.name}`}
                     className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] focus:outline-none"
                   />
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+                    <input
+                      type="checkbox"
+                      data-testid={`role-multilayer-toggle-${r.id}`}
+                      checked={Boolean(r.multiLayerDefault)}
+                      onChange={(e) =>
+                        void db.roles.update(r.id, { multiLayerDefault: e.target.checked })
+                      }
+                      className="h-3.5 w-3.5 rounded border-[var(--border-hairline)] accent-[var(--accent-primary)]"
+                    />
+                    <span>
+                      Bật mặc định <strong>Tư duy đa lớp GP-07</strong> (tự phản biện 3 bước trước khi chốt kết luận)
+                    </span>
+                  </label>
                 </div>
               ))}
             </div>

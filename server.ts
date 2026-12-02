@@ -30,6 +30,10 @@ import {
   mergeStreamModelParts,
   type BackendCheckpointsPayload,
 } from './src/core/shipCheckpoints.ts';
+import {
+  buildAppArchitectureManifest,
+  type ManifestApiRoute,
+} from './src/core/appManifest.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -669,6 +673,20 @@ const workspaceDocumentToolDeclarations: FunctionDeclaration[] = [
       required: ['title', 'content'],
     },
   },
+  {
+    name: 'inspect_app_architecture',
+    description:
+      'Tự soi kiến trúc thật của ứng dụng RON-SHO AIOS One-App (danh sách màn hình Frontend, Express API routes đang hoạt động, bảng lưu trữ Dexie/Firestore và trạng thái runtime) để phân tích lỗi, rà soát lỗ hổng hoặc đề xuất nâng cấp.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        focus: {
+          type: Type.STRING,
+          description: 'Phạm vi cần kiểm tra (ví dụ: all, backend, frontend, storage, runtime)',
+        },
+      },
+    },
+  },
 ];
 
 async function startServer() {
@@ -701,6 +719,54 @@ async function startServer() {
       deploymentMode: 'fullstack_runtime',
       serverTime: new Date().toISOString(),
     });
+  });
+
+  // 1b. Self-Aware App Architecture Manifest (live Express route introspection + architecture map)
+  app.get('/api/system/manifest', (_req, res) => {
+    const key = process.env.GEMINI_API_KEY?.trim();
+    const serverGeminiConfigured = Boolean(key && key !== 'MY_GEMINI_API_KEY');
+
+    const discoveredRoutes: ManifestApiRoute[] = [];
+    const routerStack = (app as unknown as { _router?: { stack?: Array<Record<string, unknown>> } })
+      ._router?.stack;
+    if (Array.isArray(routerStack)) {
+      for (const layer of routerStack) {
+        const route = layer.route as
+          | { path?: string | string[]; methods?: Record<string, boolean> }
+          | undefined;
+        if (!route?.path) continue;
+        const paths = Array.isArray(route.path) ? route.path : [route.path];
+        const methods = Object.keys(route.methods ?? {})
+          .filter((m) => route.methods?.[m] && m !== '_all')
+          .map((m) => m.toUpperCase());
+        for (const p of paths) {
+          if (typeof p !== 'string' || !p.startsWith('/api/') || p === '/api/*') continue;
+          const category: ManifestApiRoute['category'] = p.startsWith('/api/ai')
+            ? 'ai'
+            : p.startsWith('/api/automation') || p.startsWith('/api/hooks')
+              ? 'automation'
+              : p.startsWith('/api/bridge') || p.startsWith('/api/ollama')
+                ? 'bridge'
+                : 'system';
+          for (const method of methods) {
+            discoveredRoutes.push({ method, path: p, category, status: 'active' });
+          }
+        }
+      }
+      discoveredRoutes.push({ method: 'WS', path: '/api/live', category: 'ai', status: 'ws' });
+    }
+
+    const manifest = buildAppArchitectureManifest(
+      {
+        serverGeminiConfigured,
+        deploymentMode: 'fullstack-server',
+        nodeVersion: process.version,
+        uptimeSec: Math.round(process.uptime()),
+      },
+      discoveredRoutes.length > 0 ? discoveredRoutes : undefined,
+    );
+
+    res.json({ ok: true, manifest });
   });
 
   // 1a. Live Backend Ship Readiness Checkpoints diagnostics
@@ -1708,6 +1774,11 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-cache');
     res.sendFile(existing);
+  });
+
+  // Catch-all 404 JSON for unmatched /api/* routes (prevents SPA HTML 200 on removed/invalid endpoints)
+  app.all(['/api', '/api/*'], (_req, res) => {
+    res.status(404).json({ ok: false, error: 'API endpoint không tồn tại.' });
   });
 
   // Frontend serving (Vite dev middleware or static dist)

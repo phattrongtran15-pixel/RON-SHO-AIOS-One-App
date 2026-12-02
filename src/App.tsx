@@ -2,9 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
   AudioLines,
   Blocks,
   Bot,
+  Box,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -12,26 +17,31 @@ import {
   FileText,
   Flag,
   Folder,
+  GitBranch,
   GraduationCap,
+  GripVertical,
   Inbox,
+  Keyboard,
   LogIn,
   LogOut,
   Menu,
-  Moon,
+  MessageSquare,
+  Palette,
   PanelLeft,
   Pencil,
   Pin,
   PinOff,
   Plus,
+  RotateCcw,
   Search,
   Settings,
-  Share2,
   SlidersHorizontal,
   Sparkles,
   SquarePen,
   Star,
-  Sun,
+  Terminal,
   Trash2,
+  UserCircle2,
   Users,
   Wand2,
   WifiOff,
@@ -75,12 +85,14 @@ import {
   type PinnedSidebarItem,
 } from './core/logic';
 import type {
+  ArtifactItem,
   ChatWorkspaceView,
   DomainId,
   MediaAsset,
   Pipeline,
   Project,
   Session,
+  SystemControlTab,
   TriggerItem,
   WorkspacePage,
   WorkspaceRole,
@@ -90,6 +102,30 @@ import {
   popPreviousValidPage,
   pushPageHistory,
 } from './core/workspaceV3';
+import {
+  clampSidebarWidth,
+  DEFAULT_SIDEBAR_SECTION_ORDER,
+  DEFAULT_SIDEBAR_TOOL_ORDER,
+  isDefaultSidebarLayout,
+  moveSidebarSectionByOffset,
+  normalizeOrderedIds,
+  parseStoredIdList,
+  parseStoredSidebarOrder,
+  parseStoredSidebarWidth,
+  reorderListById,
+  reorderSidebarSections,
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  SIDEBAR_ORDER_STORAGE_KEY,
+  SIDEBAR_PINS_ORDER_STORAGE_KEY,
+  SIDEBAR_PROJECTS_ORDER_STORAGE_KEY,
+  SIDEBAR_SECTION_LABELS,
+  SIDEBAR_TOOLS_ORDER_STORAGE_KEY,
+  SIDEBAR_WIDTH_STORAGE_KEY,
+  type SidebarSectionId,
+  type SidebarToolId,
+} from './core/sidebarLayout';
 import { useOnlineStatus } from './core/usePWAInstall';
 import { WorkspaceDomain } from './domains/ai-chat';
 import { SettingsModal, type SettingsModalTab } from './domains/ai-chat/SettingsModal';
@@ -140,22 +176,71 @@ function loadPinnedItems(): PinnedSidebarItem[] {
 export default function App() {
   const [ready, setReady] = useState(false);
   const [domain, setDomain] = useState<DomainId>(() => parseDomainFromHash());
-  const [workspaceView, setWorkspaceView] = useState<ChatWorkspaceView>('document');
-  const [systemInitialTab, setSystemInitialTab] = useState<'checkpoints' | 'uat' | 'runtime'>('checkpoints');
+  // AI-First Launch Screen: boot directly into clean AI Chat Workspace
+  const [workspaceView, setWorkspaceView] = useState<ChatWorkspaceView>('chat');
+  const [systemInitialTab, setSystemInitialTab] = useState<SystemControlTab>('dashboard');
   const [workspaceRole, setWorkspaceRole] = useState<WorkspaceRole>(() => loadWorkspaceRole());
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      return parseStoredSidebarWidth(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY));
+    } catch {
+      return SIDEBAR_DEFAULT_WIDTH;
+    }
+  });
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const [sidebarOrder, setSidebarOrder] = useState<SidebarSectionId[]>(() => {
+    try {
+      return parseStoredSidebarOrder(localStorage.getItem(SIDEBAR_ORDER_STORAGE_KEY));
+    } catch {
+      return [...DEFAULT_SIDEBAR_SECTION_ORDER];
+    }
+  });
+  // Intra-group custom orders (2-tier Drag & Drop)
+  const [toolsOrder, setToolsOrder] = useState<SidebarToolId[]>(() => {
+    try {
+      return parseStoredIdList(
+        localStorage.getItem(SIDEBAR_TOOLS_ORDER_STORAGE_KEY),
+        DEFAULT_SIDEBAR_TOOL_ORDER,
+      );
+    } catch {
+      return [...DEFAULT_SIDEBAR_TOOL_ORDER];
+    }
+  });
+  const [projectsOrder, setProjectsOrder] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(SIDEBAR_PROJECTS_ORDER_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [draggedSectionId, setDraggedSectionId] = useState<SidebarSectionId | null>(null);
+  const [dragOverSectionId, setDragOverSectionId] = useState<SidebarSectionId | null>(null);
+  const [draggedToolId, setDraggedToolId] = useState<SidebarToolId | null>(null);
+  const [draggedProjectId, setDraggedProjectId] = useState<string | null>(null);
+  const [draggedPageId, setDraggedPageId] = useState<string | null>(null);
+  const [dropProjectTargetId, setDropProjectTargetId] = useState<string | null>(null);
+  const [draggedPinId, setDraggedPinId] = useState<string | null>(null);
+  const [mobileReorderMode, setMobileReorderMode] = useState(false);
+
   const [focusMode, setFocusMode] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [inboxOpen, setInboxOpen] = useState(false);
 
-  // 3-Layer Notion AI Sidebar disclosure state (Layer 2 groups stay compact by default)
-  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
-  const [aiSkillsOpen, setAiSkillsOpen] = useState(false);
+  // 5-Group Sidebar disclosure states
+  const [aiWorkspaceOpen, setAiWorkspaceOpen] = useState(true);
+  const [toolsSkillsOpen, setToolsSkillsOpen] = useState(false);
+  const [systemControlOpen, setSystemControlOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [offlineBannerDismissed, setOfflineBannerDismissed] = useState(false);
 
   const [projectsSectionOpen, setProjectsSectionOpen] = useState(true);
+  const [generalDocsOpen, setGeneralDocsOpen] = useState(true);
   const [favoritesOpen, setFavoritesOpen] = useState(true);
   const [pinsOpen, setPinsOpen] = useState(() => loadPinnedItems().length > 0);
   const [pinPickerOpen, setPinPickerOpen] = useState(false);
@@ -168,7 +253,7 @@ export default function App() {
     proj_ronsho_build: true,
   });
 
-  // Cross-tier workspace signals (Unified AI Workspace dock/fullscreen/mobile sheet, Live Voice, Ctrl+K Ask AI)
+  // Cross-tier workspace signals
   const [copilotModeRequest, setCopilotModeRequest] = useState<{
     mode: 'split' | 'expanded' | 'toggle-sheet';
     nonce: number;
@@ -194,7 +279,7 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteInitialTag, setPaletteInitialTag] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsModalTab>('providers');
+  const [settingsTab, setSettingsTab] = useState<SettingsModalTab>('general');
   const [serverGeminiConfigured, setServerGeminiConfigured] = useState(false);
   const [bridgeConnected, setBridgeConnected] = useState<boolean | null>(null);
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -203,6 +288,7 @@ export default function App() {
   const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
   const [renamingPage, setRenamingPage] = useState<WorkspacePage | null>(null);
   const [renamingProject, setRenamingProject] = useState<Project | null>(null);
+  const [renamingSession, setRenamingSession] = useState<Session | null>(null);
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -221,12 +307,95 @@ export default function App() {
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const lastEditorModeRef = useRef<'view' | 'split' | 'edit'>('view');
   const sidebarAutoCollapsedBySplitRef = useRef(false);
+  const resizeStartXRef = useRef(0);
+  const resizeStartWidthRef = useRef(SIDEBAR_DEFAULT_WIDTH);
 
   const isOnline = useOnlineStatus();
 
   useEffect(() => {
     if (isOnline) setOfflineBannerDismissed(false);
   }, [isOnline]);
+
+  useEffect(() => {
+    if (!mobileDrawerOpen) setMobileReorderMode(false);
+  }, [mobileDrawerOpen]);
+
+  // Persist Sidebar width & section order cleanly
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidth));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_ORDER_STORAGE_KEY, JSON.stringify(sidebarOrder));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [sidebarOrder]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_TOOLS_ORDER_STORAGE_KEY, JSON.stringify(toolsOrder));
+    } catch {
+      // ignore
+    }
+  }, [toolsOrder]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_PROJECTS_ORDER_STORAGE_KEY, JSON.stringify(projectsOrder));
+    } catch {
+      // ignore
+    }
+  }, [projectsOrder]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        SIDEBAR_PINS_ORDER_STORAGE_KEY,
+        JSON.stringify(pinnedItems.map((i) => i.id)),
+      );
+    } catch {
+      // ignore
+    }
+  }, [pinnedItems]);
+
+  // Desktop Resizable Sidebar pointer/mouse drag lifecycle (no text selection while dragging)
+  useEffect(() => {
+    if (!isResizingSidebar) return;
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    const onMove = (ev: PointerEvent | MouseEvent) => {
+      const delta = ev.clientX - resizeStartXRef.current;
+      setSidebarWidth(clampSidebarWidth(resizeStartWidthRef.current + delta));
+    };
+    const onStop = () => {
+      setIsResizingSidebar(false);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('pointerup', onStop);
+    window.addEventListener('mouseup', onStop);
+    window.addEventListener('pointercancel', onStop);
+
+    return () => {
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('pointerup', onStop);
+      window.removeEventListener('mouseup', onStop);
+      window.removeEventListener('pointercancel', onStop);
+    };
+  }, [isResizingSidebar]);
 
   // Persist universal Pins & Workspace Team Role immediately
   useEffect(() => {
@@ -432,6 +601,10 @@ export default function App() {
   const sessions =
     useLiveQuery(() => db.sessions.orderBy('updatedAt').reverse().toArray(), [], []) ?? [];
   const artifacts = useLiveQuery(() => db.artifacts.toArray(), [], []) ?? [];
+  const teamBotRooms =
+    useLiveQuery(() => db.team_bot_rooms.toArray(), [], []) ?? [];
+  const localAgentTasks =
+    useLiveQuery(() => db.local_agent_tasks.toArray(), [], []) ?? [];
   const mediaAssets =
     useLiveQuery(() => db.media_assets.orderBy('createdAt').reverse().toArray(), [], []) ?? [];
   const sources =
@@ -472,19 +645,65 @@ export default function App() {
     }
   }, [ready, sessions, activeSessionId]);
 
-  // Sync Dark / Light theme on <html> (Notion AI Minimalist Editorial Palette)
+  // Sync V3 Theme Engine (5 Surface Themes + 6 Accent Presets + Font Size + Density)
   useEffect(() => {
     const root = document.documentElement;
-    if (settings.theme === 'dark') {
-      root.classList.add('dark');
-      document.querySelector('meta[name="theme-color"]')?.setAttribute('content', '#191919');
-    } else {
-      root.classList.remove('dark');
-      document.querySelector('meta[name="theme-color"]')?.setAttribute('content', '#f7f7f5');
-    }
-  }, [settings.theme]);
+    const requestedSurface =
+      settings.surfaceTheme ?? (settings.theme === 'light' ? 'paper' : 'charcoal');
+    const applySurface = () => {
+      const prefersDark =
+        typeof window !== 'undefined' &&
+        window.matchMedia &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const resolvedSurface =
+        requestedSurface === 'system'
+          ? prefersDark
+            ? 'charcoal'
+            : 'paper'
+          : requestedSurface;
+      const isDark = resolvedSurface === 'charcoal' || resolvedSurface === 'midnight';
+      root.dataset.surface = resolvedSurface;
+      root.dataset.accent = settings.accentPreset ?? 'cobalt';
+      root.dataset.fontSize = settings.fontSize ?? 'md';
+      root.dataset.density = settings.uiDensity ?? 'comfortable';
+      if (isDark) {
+        root.classList.add('dark');
+        document
+          .querySelector('meta[name="theme-color"]')
+          ?.setAttribute('content', resolvedSurface === 'midnight' ? '#0b0f19' : '#191919');
+      } else {
+        root.classList.remove('dark');
+        document
+          .querySelector('meta[name="theme-color"]')
+          ?.setAttribute('content', resolvedSurface === 'sepia' ? '#f8f4ea' : '#f7f7f5');
+      }
+    };
+    applySurface();
 
-  // Sync 3-Domain switcher with URL hash (#workspace, #system, #sites)
+    if (requestedSurface === 'system' && window.matchMedia) {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      mq.addEventListener?.('change', applySurface);
+      return () => mq.removeEventListener?.('change', applySurface);
+    }
+    return undefined;
+  }, [
+    settings.surfaceTheme,
+    settings.theme,
+    settings.accentPreset,
+    settings.fontSize,
+    settings.uiDensity,
+  ]);
+
+  // Respect Interface Layout (Knowledge Work keeps System Control compact; System Ops expands it)
+  useEffect(() => {
+    if (settings.interfaceLayout === 'system_ops') {
+      setSystemControlOpen(true);
+    } else if (settings.interfaceLayout === 'knowledge') {
+      setSystemControlOpen(false);
+    }
+  }, [settings.interfaceLayout]);
+
+  // Sync 3-Domain switcher with URL hash (#workspace, #system)
   useEffect(() => {
     const onHashChange = () => setDomain(parseDomainFromHash());
     window.addEventListener('hashchange', onHashChange);
@@ -499,12 +718,16 @@ export default function App() {
     }
   };
 
-  // Global Ctrl+K / Cmd+K shortcut + Escape to exit Focus Mode
+  // Global Ctrl+K (Search), Ctrl+/ (Shortcuts & Settings), and Escape (Exit Focus Mode)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === '/') {
+        e.preventDefault();
+        setSettingsTab('shortcuts');
+        setSettingsOpen(true);
       } else if (
         e.key === 'Escape' &&
         focusMode &&
@@ -539,6 +762,28 @@ export default function App() {
     setSidebarOpen((v) => !v);
   };
 
+  const handleStartSidebarResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    resizeStartXRef.current = e.clientX;
+    resizeStartWidthRef.current = sidebarWidth;
+    setIsResizingSidebar(true);
+  };
+
+  const handleResetSidebarWidth = () => {
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    showNotify(`Đã đưa độ rộng thanh bên về mặc định (${SIDEBAR_DEFAULT_WIDTH}px).`);
+  };
+
+  const handleResetSidebarLayout = () => {
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    setSidebarOrder([...DEFAULT_SIDEBAR_SECTION_ORDER]);
+    setToolsOrder([...DEFAULT_SIDEBAR_TOOL_ORDER]);
+    setProjectsOrder([]);
+    setMobileReorderMode(false);
+    showNotify('Đã đặt lại độ rộng và thứ tự thanh bên về mặc định.');
+  };
+
   const handleEditorModeChange = (mode: 'view' | 'split' | 'edit') => {
     const prevMode = lastEditorModeRef.current;
     lastEditorModeRef.current = mode;
@@ -557,31 +802,17 @@ export default function App() {
     }
   };
 
-  const openSettingsAt = (tab: SettingsModalTab = 'providers') => {
+  const openSettingsAt = (tab: SettingsModalTab = 'general') => {
     setSettingsTab(tab);
     setSettingsOpen(true);
     setAccountMenuOpen(false);
     setMobileDrawerOpen(false);
   };
 
-  const handleOpenLayer3View = (
-    target: 'automation' | 'customize' | 'system-checkpoints' | 'system-uat' | 'system-runtime',
-  ) => {
-    setSettingsOpen(false);
-    setMobileDrawerOpen(false);
-    if (target === 'automation') {
-      navigateDomain('workspace');
-      setWorkspaceView('automation');
-      return;
-    }
-    if (target === 'customize') {
-      navigateDomain('workspace');
-      setWorkspaceView('customize');
-      return;
-    }
-    const tab = target.replace('system-', '') as 'checkpoints' | 'uat' | 'runtime';
+  const openSystemControlAt = (tab: SystemControlTab) => {
     setSystemInitialTab(tab);
     navigateDomain('system');
+    setMobileDrawerOpen(false);
   };
 
   const handleSignInGoogle = async () => {
@@ -645,6 +876,20 @@ export default function App() {
   };
 
   const handleOpenPinnedItem = (item: PinnedSidebarItem) => {
+    if (item.id.startsWith('session:')) {
+      setActiveSessionId(item.targetId);
+      navigateDomain('workspace');
+      setWorkspaceView('chat');
+      setMobileDrawerOpen(false);
+      return;
+    }
+    if (item.id.startsWith('artifact:')) {
+      setSelectedArtifactId(item.targetId);
+      navigateDomain('workspace');
+      setWorkspaceView('artifacts');
+      setMobileDrawerOpen(false);
+      return;
+    }
     if (item.kind === 'page') {
       const found = pages.find((p) => p.id === item.targetId);
       if (found) {
@@ -660,30 +905,31 @@ export default function App() {
       } else {
         navigateDomain('workspace');
         setWorkspaceView('document');
-        setCopilotModeRequest({ mode: 'split', nonce: Date.now() });
       }
     } else if (item.kind === 'domain') {
-      if (item.targetId === 'sites') {
+      if (item.id === 'domain:system:uat') openSystemControlAt('uat');
+      else if (item.id === 'domain:system:manifest') openSystemControlAt('manifest');
+      else if (item.targetId === 'system') openSystemControlAt('dashboard');
+      else {
         navigateDomain('workspace');
-        setWorkspaceView('document');
-      } else {
-        if (item.id === 'domain:system:uat') setSystemInitialTab('uat');
-        else if (item.id === 'domain:system:runtime') setSystemInitialTab('runtime');
-        else if (item.targetId === 'system') setSystemInitialTab('checkpoints');
-        navigateDomain(item.targetId as DomainId);
-        if (item.targetId === 'workspace') {
-          setWorkspaceView('document');
-          setCopilotModeRequest({ mode: 'split', nonce: Date.now() });
-        }
+        setWorkspaceView('chat');
       }
     } else if (item.kind === 'view') {
-      if (item.targetId === 'ai-chat') {
+      if (item.targetId === 'ai-chat' || item.targetId === 'chat') {
         navigateDomain('workspace');
-        setWorkspaceView('document');
-        setCopilotModeRequest({ mode: 'expanded', nonce: Date.now() });
+        setWorkspaceView('chat');
+      } else if (item.targetId === 'bot_rooms') {
+        navigateDomain('workspace');
+        setWorkspaceView('bot_rooms');
+      } else if (item.targetId === 'local_agent') {
+        navigateDomain('workspace');
+        setWorkspaceView('local_agent');
+      } else if (item.targetId === 'artifacts') {
+        navigateDomain('workspace');
+        setWorkspaceView('artifacts');
       } else if (item.targetId === 'live') {
         navigateDomain('workspace');
-        setWorkspaceView('document');
+        setWorkspaceView('chat');
         setLiveTriggerNonce((n) => n + 1);
       } else if (item.targetId === 'workforce') {
         navigateDomain('workspace');
@@ -926,17 +1172,50 @@ export default function App() {
   const favoritePages = useMemo(() => pages.filter((p) => p.pinned), [pages]);
   const rootPages = useMemo(() => pages.filter((p) => !p.projectId), [pages]);
 
+  const orderedProjects = useMemo(() => {
+    const ids = projects.map((p) => p.id);
+    const normalized = normalizeOrderedIds(projectsOrder, ids);
+    const byId = new Map(projects.map((p) => [p.id, p]));
+    return normalized.map((id) => byId.get(id)).filter(Boolean) as Project[];
+  }, [projects, projectsOrder]);
+
+  const recentChatSessions = useMemo(() => {
+    return [...sessions]
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)
+      .slice(0, 12);
+  }, [sessions]);
+
   const hasTruncatedPages = useMemo(() => {
-    const anyProjOverflow = projects.some(
+    const anyProjOverflow = orderedProjects.some(
       (proj) => pages.filter((p) => p.projectId === proj.id).length > COMPACT_PAGES_PER_PROJECT,
     );
-    return anyProjOverflow || rootPages.length > COMPACT_PAGES_PER_PROJECT || projects.length > 3;
-  }, [projects, pages, rootPages]);
+    return anyProjOverflow || rootPages.length > COMPACT_PAGES_PER_PROJECT || orderedProjects.length > 4;
+  }, [orderedProjects, pages, rootPages]);
 
   const visibleProjects = useMemo(
-    () => (showAllTreePages ? projects : projects.slice(0, 3)),
-    [projects, showAllTreePages],
+    () => (showAllTreePages ? orderedProjects : orderedProjects.slice(0, 4)),
+    [orderedProjects, showAllTreePages],
   );
+
+  const handleMovePageToProject = async (pageId: string, targetProjectId: string | null) => {
+    const page = pages.find((p) => p.id === pageId);
+    if (!page || page.projectId === targetProjectId) return;
+    await handleUpdatePage(pageId, { projectId: targetProjectId, updatedAt: Date.now() });
+    const targetName = targetProjectId
+      ? projects.find((p) => p.id === targetProjectId)?.name || 'Dự án'
+      : 'Tài liệu chung';
+    showNotify(`Đã chuyển “${page.title || 'Trang chưa đặt tên'}” vào ${targetName}.`);
+  };
+
+  const handleDeleteSession = async (session: Session) => {
+    await db.sessions.delete(session.id);
+    setPinnedItems((prev) => prev.filter((item) => item.id !== `session:${session.id}`));
+    if (activeSessionId === session.id) {
+      const next = sessions.find((s) => s.id !== session.id);
+      setActiveSessionId(next?.id ?? null);
+    }
+    showNotify(`Đã xóa hội thoại “${session.title}”.`);
+  };
 
   const connectionReady = useMemo(() => {
     if (settings.activeProvider === 'gemini') {
@@ -1018,7 +1297,7 @@ export default function App() {
     return <Pin className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />;
   };
 
-  // Nested page row (strict 30px desktop / 44px mobile)
+  // Nested page row (draggable into any Project or Tài liệu chung)
   const renderPageRow = (page: WorkspacePage, indentClass = 'pl-2') => {
     const isActive =
       domain === 'workspace' &&
@@ -1030,11 +1309,27 @@ export default function App() {
     return (
       <div
         key={page.id}
+        data-testid={`sidebar-page-${page.id}`}
+        draggable
+        onDragStart={(e) => {
+          e.stopPropagation();
+          setDraggedPageId(page.id);
+          e.dataTransfer.effectAllowed = 'move';
+          try {
+            e.dataTransfer.setData('application/x-ronsho-page', page.id);
+          } catch {
+            // ignore
+          }
+        }}
+        onDragEnd={() => {
+          setDraggedPageId(null);
+          setDropProjectTargetId(null);
+        }}
         className={`group flex min-h-[44px] items-center justify-between gap-1 rounded-[8px] pr-1 transition-colors md:h-[30px] md:min-h-0 ${indentClass} ${
           isActive
             ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
             : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-        }`}
+        } ${draggedPageId === page.id ? 'opacity-45' : ''}`}
       >
         <button
           type="button"
@@ -1047,7 +1342,7 @@ export default function App() {
             <Flag
               data-testid="sidebar-high-priority-flag"
               aria-label="Ưu tiên cao"
-              className="ml-auto h-3 w-3 shrink-0 fill-amber-500/20 text-amber-400"
+              className="ml-auto h-3 w-3 shrink-0 fill-amber-500/20 text-amber-400 md:group-hover:hidden md:group-focus-within:hidden"
               strokeWidth={1.75}
             />
           )}
@@ -1157,6 +1452,7 @@ export default function App() {
     const pinned = isItemPinned(pinnedItems, params.pinCandidate.id);
     return (
       <div
+        key={params.pinCandidate.id}
         className={`group flex min-h-[44px] items-center justify-between gap-1 rounded-[8px] pl-7 pr-1 transition-colors md:h-[30px] md:min-h-0 ${
           params.active
             ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
@@ -1192,23 +1488,876 @@ export default function App() {
     );
   };
 
-  // Notion AI 3-Layer Sidebar Architecture (Locked 270px on Desktop)
-  // Layer 1 (Frontline · 80%): Search · Unified AI Workspace · Dự án & Tài liệu · Yêu thích / Pin · Footer
-  // Layer 2 (Contextual · 15%): Compact Tools menu + AI & Kỹ năng group
-  // Layer 3 (Admin & System · 5%): Team Roles, Automation, Customize & System Control inside Settings & Account Hub
-  const sidebarContent = (
+  const isCustomSidebarLayout = !isDefaultSidebarLayout(sidebarWidth, sidebarOrder);
+
+  // V3 5-GROUP STANDARD SIDEBAR (2 Standard: Pin, Yêu thích · 3 Major: AI Workspace, System Control, Projects / Spaces)
+  // Supports 2-Tier Drag & Drop (Inter-group across 5 groups + Intra-group tools/projects/pins/page-to-project)
+  const toolCatalog: Record<
+    SidebarToolId,
+    {
+      label: string;
+      icon: React.ReactNode;
+      pinCandidate: Omit<PinnedSidebarItem, 'pinnedAt'>;
+      active: boolean;
+      onClick: () => void;
+    }
+  > = {
+    studio: {
+      label: 'Studio Media',
+      icon: <Wand2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
+      pinCandidate: { id: 'view:studio', kind: 'view', label: 'Studio Media', targetId: 'studio' },
+      active: domain === 'workspace' && workspaceView === 'studio',
+      onClick: () => {
+        navigateDomain('workspace');
+        setWorkspaceView('studio');
+        setMobileDrawerOpen(false);
+      },
+    },
+    live_voice: {
+      label: 'Live Voice / Meetings',
+      icon: <AudioLines className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
+      pinCandidate: { id: 'view:live', kind: 'view', label: 'Live Voice / Meetings', targetId: 'live' },
+      active: false,
+      onClick: () => {
+        navigateDomain('workspace');
+        setWorkspaceView('chat');
+        setLiveTriggerNonce((n) => n + 1);
+        setMobileDrawerOpen(false);
+      },
+    },
+    office: {
+      label: 'Google Workspace & Office',
+      icon: <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
+      pinCandidate: {
+        id: 'view:office',
+        kind: 'view',
+        label: 'Google Workspace & Office',
+        targetId: 'office',
+      },
+      active: domain === 'workspace' && workspaceView === 'office',
+      onClick: () => {
+        navigateDomain('workspace');
+        setWorkspaceView('office');
+        setMobileDrawerOpen(false);
+      },
+    },
+    skills: {
+      label: 'Thư viện Kỹ năng',
+      icon: <Blocks className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
+      pinCandidate: { id: 'view:skills', kind: 'view', label: 'Thư viện Kỹ năng', targetId: 'skills' },
+      active: domain === 'workspace' && workspaceView === 'skills',
+      onClick: () => {
+        navigateDomain('workspace');
+        setWorkspaceView('skills');
+        setMobileDrawerOpen(false);
+      },
+    },
+    workforce: {
+      label: 'Đội ngũ AI',
+      icon: <Bot className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
+      pinCandidate: { id: 'view:workforce', kind: 'view', label: 'Đội ngũ AI', targetId: 'workforce' },
+      active: false,
+      onClick: () => {
+        navigateDomain('workspace');
+        setWorkspaceView('customize');
+        setOpenWorkforceNonce((n) => n + 1);
+        setMobileDrawerOpen(false);
+      },
+    },
+    teach_ai: {
+      label: 'Dạy AI',
+      icon: <GraduationCap className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
+      pinCandidate: { id: 'view:teach', kind: 'view', label: 'Dạy AI', targetId: 'teach' },
+      active: false,
+      onClick: () => {
+        navigateDomain('workspace');
+        setWorkspaceView('skills');
+        setOpenTeachNonce((n) => n + 1);
+        setMobileDrawerOpen(false);
+      },
+    },
+  };
+
+  const renderSidebarSectionContent = (
+    sectionId: SidebarSectionId,
+    isMobileDrawer: boolean,
+  ) => {
+    // GROUP 1: PIN (Standard — with intra-group reorder)
+    if (sectionId === 'pin') {
+      return (
+        <div ref={pinPickerRef} className="relative space-y-0.5">
+          <div className="flex min-h-[40px] items-center justify-between px-2 md:h-[26px] md:min-h-0">
+            <button
+              type="button"
+              onClick={() => setPinsOpen((v) => !v)}
+              aria-expanded={pinsOpen}
+              className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+            >
+              <Pin className="h-3 w-3" strokeWidth={1.75} />
+              <span>Pin{pinnedItems.length > 0 ? ` (${pinnedItems.length})` : ''}</span>
+            </button>
+            {(!isMobileDrawer || !mobileReorderMode) && (
+              <button
+                type="button"
+                onClick={() => setPinPickerOpen((v) => !v)}
+                aria-label="Ghim mục vào Pin"
+                aria-expanded={pinPickerOpen}
+                title="Ghim trang, chat, artifact hoặc công cụ"
+                className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </button>
+            )}
+          </div>
+
+          {pinPickerOpen && (
+            <div
+              role="menu"
+              aria-label="Chọn mục để ghim vào Pin"
+              className="z-30 mt-1 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
+              style={{ boxShadow: 'var(--shadow-popover)' }}
+            >
+              <div className="px-2 py-1 text-[10px] font-medium text-[var(--text-muted)]">
+                Chọn mục để ghim hoặc bỏ ghim
+              </div>
+              <div className="max-h-52 space-y-0.5 overflow-y-auto">
+                {quickPinCandidates.map((cand) => {
+                  const pinned = isItemPinned(pinnedItems, cand.id);
+                  return (
+                    <button
+                      key={cand.id}
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={pinned}
+                      onClick={() => handleTogglePin(cand)}
+                      className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-[8px] px-2 py-1 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0 md:py-1.5"
+                    >
+                      <span className="truncate">{cand.label}</span>
+                      <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                        {pinned ? 'Đã ghim' : '+ Ghim'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {pinsOpen && (
+            <div className="space-y-0.5">
+              {pinnedItems.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setPinPickerOpen(true)}
+                  className="flex min-h-[36px] w-full items-center gap-1.5 rounded-[8px] px-2 text-left text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)] md:h-[28px] md:min-h-0"
+                >
+                  <Plus className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                  <span className="truncate">Ghim chat, tài liệu hoặc công cụ…</span>
+                </button>
+              ) : (
+                pinnedItems.map((item) => (
+                  <div
+                    key={item.id}
+                    draggable={!isMobileDrawer}
+                    onDragStart={(e) => {
+                      e.stopPropagation();
+                      setDraggedPinId(item.id);
+                      e.dataTransfer.setData('application/x-ronsho-pin', item.id);
+                    }}
+                    onDragOver={(e) => {
+                      if (!draggedPinId || draggedPinId === item.id) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    onDrop={(e) => {
+                      if (!draggedPinId || draggedPinId === item.id) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setPinnedItems((prev) => {
+                        const ids = prev.map((p) => p.id);
+                        const reordered = reorderListById(ids, draggedPinId, item.id);
+                        const byId = new Map(prev.map((p) => [p.id, p]));
+                        return reordered.map((id) => byId.get(id)!).filter(Boolean);
+                      });
+                      setDraggedPinId(null);
+                    }}
+                    onDragEnd={() => setDraggedPinId(null)}
+                    className={`group flex min-h-[40px] items-center justify-between gap-1 rounded-[8px] pl-2 pr-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[30px] md:min-h-0 ${
+                      draggedPinId === item.id ? 'opacity-45' : ''
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleOpenPinnedItem(item)}
+                      className="flex h-full min-w-0 flex-1 items-center gap-2 text-left text-[13px]"
+                    >
+                      {renderPinIconForItem(item)}
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleTogglePin(item)}
+                      aria-label={`Bỏ ghim ${item.label}`}
+                      className="hidden h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] md:flex md:group-hover:opacity-100"
+                    >
+                      <X className="h-3 w-3" strokeWidth={1.75} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // GROUP 2: YÊU THÍCH (Standard)
+    if (sectionId === 'favorites') {
+      return (
+        <div className="space-y-0.5">
+          <button
+            type="button"
+            onClick={() => setFavoritesOpen((v) => !v)}
+            aria-expanded={favoritesOpen}
+            className="flex min-h-[40px] w-full items-center justify-between rounded-[8px] px-2 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] md:h-[26px] md:min-h-0"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Star className="h-3 w-3" strokeWidth={1.75} />
+              <span>Yêu thích{favoritePages.length > 0 ? ` (${favoritePages.length})` : ''}</span>
+            </span>
+            {favoritesOpen ? (
+              <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
+            ) : (
+              <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
+            )}
+          </button>
+
+          {favoritesOpen && (
+            <div className="space-y-0.5">
+              {favoritePages.length === 0 ? (
+                <div className="px-2 py-1 text-[11px] text-[var(--text-muted)]">
+                  Chưa có mục đánh dấu sao
+                </div>
+              ) : (
+                favoritePages.map((p) => renderPageRow(p, 'pl-2'))
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // GROUP 3: AI WORKSPACE (Major 1 — + Trò chuyện mới, Kho Artifact, Direct Chat History, Collapsible Công cụ & Kỹ năng)
+    if (sectionId === 'ai_workspace') {
+      return (
+        <div className="space-y-1">
+          <button
+            type="button"
+            onClick={() => setAiWorkspaceOpen((v) => !v)}
+            aria-expanded={aiWorkspaceOpen}
+            className="flex min-h-[38px] w-full items-center justify-between rounded-[8px] px-2 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] md:h-[26px] md:min-h-0"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Sparkles className="h-3 w-3 text-[var(--accent-primary)]" strokeWidth={1.85} />
+              <span>AI Workspace</span>
+            </span>
+            {aiWorkspaceOpen ? (
+              <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
+            ) : (
+              <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
+            )}
+          </button>
+
+          {aiWorkspaceOpen && (
+            <div className="space-y-0.5">
+              {/* + Trò chuyện mới */}
+              <button
+                type="button"
+                data-testid="sidebar-new-chat-btn"
+                onClick={async () => {
+                  await handleCreateOrReuseSession(activeProjectId);
+                  navigateDomain('workspace');
+                  setWorkspaceView('chat');
+                  setMobileDrawerOpen(false);
+                }}
+                className={`flex min-h-[40px] w-full items-center gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
+                  domain === 'workspace' &&
+                  workspaceView === 'chat' &&
+                  recentChatSessions.length === 0
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                }`}
+              >
+                <Plus className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" strokeWidth={2} />
+                <span className="truncate">Trò chuyện mới</span>
+              </button>
+
+              {/* Phòng Chat Đội Bot (Team Bot Rooms — Grok Bot Standard) */}
+              <button
+                type="button"
+                data-testid="sidebar-bot-rooms-btn"
+                onClick={() => {
+                  navigateDomain('workspace');
+                  setWorkspaceView('bot_rooms');
+                  setMobileDrawerOpen(false);
+                }}
+                className={`flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
+                  domain === 'workspace' && workspaceView === 'bot_rooms'
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <Users className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
+                  <span className="truncate">Phòng Chat Đội Bot</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                  {teamBotRooms.length}
+                </span>
+              </button>
+
+              {/* Local PC Agent (Antigravity 2.0 / Codex via RON-SHO Bridge PC) */}
+              <button
+                type="button"
+                data-testid="sidebar-local-agent-btn"
+                onClick={() => {
+                  navigateDomain('workspace');
+                  setWorkspaceView('local_agent');
+                  setMobileDrawerOpen(false);
+                }}
+                className={`flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
+                  domain === 'workspace' && workspaceView === 'local_agent'
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <Terminal className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
+                  <span className="truncate">Local PC Agent</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                  {localAgentTasks.length}
+                </span>
+              </button>
+
+              {/* Kho Artifact (Sản phẩm) */}
+              <button
+                type="button"
+                data-testid="sidebar-artifact-space-btn"
+                onClick={() => {
+                  navigateDomain('workspace');
+                  setWorkspaceView('artifacts');
+                  setMobileDrawerOpen(false);
+                }}
+                className={`flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
+                  domain === 'workspace' && workspaceView === 'artifacts'
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <Box className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
+                  <span className="truncate">Kho Artifact (Sản phẩm)</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                  {artifacts.length}
+                </span>
+              </button>
+
+              {/* Hội thoại gần đây (Direct Chat History on Sidebar) */}
+              <div className="pt-1">
+                <div className="px-2 pb-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
+                  Hội thoại gần đây
+                </div>
+                {recentChatSessions.length === 0 ? (
+                  <div className="px-2 py-1 text-[11px] text-[var(--text-muted)]">
+                    Chưa có phiên trò chuyện
+                  </div>
+                ) : (
+                  <div data-testid="sidebar-chat-history" className="space-y-0.5">
+                    {recentChatSessions.map((sess) => {
+                      const activeSess =
+                        domain === 'workspace' &&
+                        workspaceView === 'chat' &&
+                        activeSession?.id === sess.id;
+                      const pinnedChat = isItemPinned(pinnedItems, `session:${sess.id}`);
+                      return (
+                        <div
+                          key={sess.id}
+                          data-testid={`sidebar-chat-item-${sess.id}`}
+                          className={`group flex min-h-[38px] items-center justify-between gap-1 rounded-[8px] pl-2 pr-1 transition-colors md:h-[29px] md:min-h-0 ${
+                            activeSess
+                              ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveSessionId(sess.id);
+                              navigateDomain('workspace');
+                              setWorkspaceView('chat');
+                              setMobileDrawerOpen(false);
+                            }}
+                            className="flex h-full min-w-0 flex-1 items-center gap-2 text-left text-[12.5px]"
+                          >
+                            <MessageSquare className="h-3 w-3 shrink-0 opacity-65" strokeWidth={1.75} />
+                            <span className="truncate">{sess.title || 'Hội thoại mới'}</span>
+                          </button>
+                          <div className="hidden shrink-0 items-center gap-0.5 md:group-hover:flex md:group-focus-within:flex">
+                            <button
+                              type="button"
+                              onClick={() => setRenamingSession(sess)}
+                              aria-label={`Đổi tên hội thoại ${sess.title}`}
+                              title="Đổi tên"
+                              className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                            >
+                              <Pencil className="h-2.5 w-2.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleTogglePin({
+                                  id: `session:${sess.id}`,
+                                  kind: 'view',
+                                  label: sess.title || 'Hội thoại AI',
+                                  targetId: sess.id,
+                                })
+                              }
+                              aria-label={pinnedChat ? 'Bỏ ghim hội thoại' : 'Ghim hội thoại'}
+                              title={pinnedChat ? 'Bỏ ghim' : 'Ghim vào Pin'}
+                              className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                            >
+                              {pinnedChat ? (
+                                <PinOff className="h-2.5 w-2.5" />
+                              ) : (
+                                <Pin className="h-2.5 w-2.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteSession(sess)}
+                              aria-label={`Xóa hội thoại ${sess.title}`}
+                              title="Xóa hội thoại"
+                              className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-red-400"
+                            >
+                              <Trash2 className="h-2.5 w-2.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Collapsible Sub-group: Công cụ & Kỹ năng (Intra-group Reorderable) */}
+              <div className="pt-1">
+                <button
+                  type="button"
+                  data-testid="sidebar-tools-skills-trigger"
+                  onClick={() => setToolsSkillsOpen((v) => !v)}
+                  aria-expanded={toolsSkillsOpen}
+                  className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[28px] md:min-h-0"
+                >
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <Wrench className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                    <span className="truncate">Công cụ &amp; Kỹ năng</span>
+                  </span>
+                  {toolsSkillsOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
+                  )}
+                </button>
+
+                {toolsSkillsOpen && (
+                  <div data-testid="sidebar-tools-list" className="mt-0.5 space-y-0.5">
+                    {toolsOrder.map((toolId) => {
+                      const entry = toolCatalog[toolId];
+                      if (!entry) return null;
+                      return (
+                        <div
+                          key={toolId}
+                          data-testid={`sidebar-tool-${toolId}`}
+                          draggable={!isMobileDrawer}
+                          onDragStart={(e) => {
+                            e.stopPropagation();
+                            setDraggedToolId(toolId);
+                            e.dataTransfer.effectAllowed = 'move';
+                            try {
+                              e.dataTransfer.setData('application/x-ronsho-tool', toolId);
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                          onDragOver={(e) => {
+                            if (!draggedToolId || draggedToolId === toolId) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
+                          onDrop={(e) => {
+                            if (!draggedToolId || draggedToolId === toolId) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setToolsOrder((prev) => reorderListById(prev, draggedToolId, toolId));
+                            setDraggedToolId(null);
+                          }}
+                          onDragEnd={() => setDraggedToolId(null)}
+                          className={draggedToolId === toolId ? 'opacity-45' : ''}
+                        >
+                          {renderNestedNavItem(entry)}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // GROUP 4: SYSTEM CONTROL (Major 2 — Central Admin & Reporting Hub, strictly separate from Settings)
+    if (sectionId === 'system_control') {
+      const sysItems: Array<{ tab: SystemControlTab; label: string; icon: React.ReactNode }> = [
+        { tab: 'dashboard', label: 'Báo cáo Vận hành', icon: <Activity className="h-3.5 w-3.5 shrink-0" /> },
+        { tab: 'checkpoints', label: '30 Checkpoints Ship', icon: <CheckCircle2 className="h-3.5 w-3.5 shrink-0" /> },
+        { tab: 'uat', label: '38 Tính năng & Test UAT', icon: <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" /> },
+        { tab: 'automation', label: 'Tự động hóa', icon: <Workflow className="h-3.5 w-3.5 shrink-0" /> },
+        { tab: 'customize', label: 'Tùy chỉnh AI', icon: <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" /> },
+        { tab: 'manifest', label: 'Bản đồ Kiến trúc App', icon: <GitBranch className="h-3.5 w-3.5 shrink-0" /> },
+      ];
+      return (
+        <div className="space-y-0.5">
+          <button
+            type="button"
+            data-testid="sidebar-system-control-trigger"
+            onClick={() => setSystemControlOpen((v) => !v)}
+            aria-expanded={systemControlOpen}
+            className={`flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[12px] font-medium transition-colors md:h-[28px] md:min-h-0 ${
+              domain === 'system'
+                ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <span className="inline-flex min-w-0 items-center gap-2">
+              <Cpu className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
+              <span className="truncate">System Control</span>
+            </span>
+            {systemControlOpen ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
+            )}
+          </button>
+
+          {systemControlOpen && (
+            <div className="mt-0.5 space-y-0.5">
+              {sysItems.map((item) =>
+                renderNestedNavItem({
+                  pinCandidate: {
+                    id: `domain:system:${item.tab}`,
+                    kind: 'domain',
+                    label: item.label,
+                    targetId: 'system',
+                  },
+                  icon: item.icon,
+                  label: item.label,
+                  active: domain === 'system' && systemInitialTab === item.tab,
+                  onClick: () => openSystemControlAt(item.tab),
+                }),
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // GROUP 5: PROJECTS / SPACES (Major 3 — Projects + Mandatory fixed "Tài liệu chung" sub-group, zero orphans!)
+    return (
+      <div className="space-y-0.5">
+        <div className="flex min-h-[40px] items-center justify-between px-2 md:h-[26px] md:min-h-0">
+          <button
+            type="button"
+            onClick={() => setProjectsSectionOpen((v) => !v)}
+            aria-expanded={projectsSectionOpen}
+            className="flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          >
+            {projectsSectionOpen ? (
+              <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
+            ) : (
+              <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
+            )}
+            <span>Projects / Spaces</span>
+          </button>
+          {workspaceRole !== 'member' && (!isMobileDrawer || !mobileReorderMode) && (
+            <button
+              type="button"
+              onClick={() => setNewProjectModalOpen(true)}
+              aria-label="Thêm dự án mới"
+              title="Thêm dự án mới"
+              className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+          )}
+        </div>
+
+        {projectsSectionOpen && (
+          <div className="space-y-0.5">
+            {visibleProjects.map((proj) => {
+              const isExpanded = expandedProjects[proj.id] !== false;
+              const childPages = pages.filter((p) => p.projectId === proj.id);
+              const projArtCount = artifacts.filter((a) => a.projectId === proj.id).length;
+              const visibleChildren = showAllTreePages
+                ? childPages
+                : childPages.slice(0, COMPACT_PAGES_PER_PROJECT);
+              const isDropHover = dropProjectTargetId === proj.id;
+
+              return (
+                <div
+                  key={proj.id}
+                  data-testid={`sidebar-project-${proj.id}`}
+                  draggable={!isMobileDrawer}
+                  onDragStart={(e) => {
+                    if (draggedPageId) return;
+                    e.stopPropagation();
+                    setDraggedProjectId(proj.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    try {
+                      e.dataTransfer.setData('application/x-ronsho-project', proj.id);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  onDragOver={(e) => {
+                    if (draggedPageId) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDropProjectTargetId(proj.id);
+                      return;
+                    }
+                    if (draggedProjectId && draggedProjectId !== proj.id) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDropProjectTargetId(proj.id);
+                    }
+                  }}
+                  onDragLeave={() => {
+                    setDropProjectTargetId((prev) => (prev === proj.id ? null : prev));
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const pageToMove =
+                      draggedPageId || e.dataTransfer.getData('application/x-ronsho-page');
+                    if (pageToMove) {
+                      void handleMovePageToProject(pageToMove, proj.id);
+                      setDraggedPageId(null);
+                      setDropProjectTargetId(null);
+                      return;
+                    }
+                    const projToMove =
+                      draggedProjectId || e.dataTransfer.getData('application/x-ronsho-project');
+                    if (projToMove && projToMove !== proj.id) {
+                      const currentIds = orderedProjects.map((p) => p.id);
+                      setProjectsOrder(reorderListById(currentIds, projToMove, proj.id));
+                    }
+                    setDraggedProjectId(null);
+                    setDropProjectTargetId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggedProjectId(null);
+                    setDropProjectTargetId(null);
+                  }}
+                  className={`rounded-[8px] transition-colors ${
+                    isDropHover ? 'bg-[var(--accent-forest-soft)] ring-1 ring-[var(--accent-primary)]/60' : ''
+                  } ${draggedProjectId === proj.id ? 'opacity-45' : ''}`}
+                >
+                  <div className="group flex min-h-[40px] items-center justify-between gap-1 rounded-[8px] pl-2 pr-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[30px] md:min-h-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExpandedProjects((prev) => ({
+                          ...prev,
+                          [proj.id]: !isExpanded,
+                        }));
+                        setActiveProjectId(proj.id);
+                      }}
+                      className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left text-[12.5px] font-medium"
+                    >
+                      {isExpanded ? (
+                        <ChevronDown className="h-3 w-3 shrink-0 opacity-60" strokeWidth={1.75} />
+                      ) : (
+                        <ChevronRight className="h-3 w-3 shrink-0 opacity-60" strokeWidth={1.75} />
+                      )}
+                      <Folder className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                      <span className="truncate">{proj.name}</span>
+                      {(childPages.length > 0 || projArtCount > 0) && (
+                        <span className="ml-auto shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                          {childPages.length}
+                          {projArtCount > 0 ? `·${projArtCount}A` : ''}
+                        </span>
+                      )}
+                    </button>
+                    <div className="hidden shrink-0 items-center gap-0.5 md:flex md:opacity-0 md:transition-opacity md:group-hover:opacity-100 md:group-focus-within:opacity-100">
+                      <button
+                        type="button"
+                        onClick={() => handleCreatePage(proj.id)}
+                        aria-label={`Tạo trang mới trong ${proj.name}`}
+                        title={`Tạo trang mới trong ${proj.name}`}
+                        className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                      >
+                        <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      </button>
+                      {workspaceRole !== 'member' && (
+                        <>
+                          <button
+                            type="button"
+                            data-testid={`rename-project-${proj.id}`}
+                            onClick={() => setRenamingProject(proj)}
+                            aria-label={`Đổi tên dự án ${proj.name}`}
+                            title="Đổi tên dự án"
+                            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                          >
+                            <Pencil className="h-3 w-3" strokeWidth={1.75} />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`delete-project-${proj.id}`}
+                            onClick={() => void handleDeleteProject(proj)}
+                            aria-label={`Xóa dự án ${proj.name}`}
+                            title="Xóa dự án (chuyển trang về Tài liệu chung)"
+                            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-red-400"
+                          >
+                            <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="space-y-0.5">
+                      {visibleChildren.length === 0 ? (
+                        <div className="py-1 pl-8 text-[11px] text-[var(--text-muted)]">
+                          Chưa có trang nào · Kéo trang vào đây
+                        </div>
+                      ) : (
+                        visibleChildren.map((pg) => renderPageRow(pg, 'pl-6'))
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* MANDATORY FIXED SUB-GROUP: Tài liệu chung (Not in Project) — Zero Orphan Pages */}
+            <div
+              data-testid="sidebar-general-docs-group"
+              onDragOver={(e) => {
+                if (!draggedPageId) return;
+                e.preventDefault();
+                e.stopPropagation();
+                setDropProjectTargetId('__general__');
+              }}
+              onDragLeave={() => {
+                setDropProjectTargetId((prev) => (prev === '__general__' ? null : prev));
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const pageToMove =
+                  draggedPageId || e.dataTransfer.getData('application/x-ronsho-page');
+                if (pageToMove) {
+                  void handleMovePageToProject(pageToMove, null);
+                }
+                setDraggedPageId(null);
+                setDropProjectTargetId(null);
+              }}
+              className={`rounded-[8px] pt-0.5 transition-colors ${
+                dropProjectTargetId === '__general__'
+                  ? 'bg-[var(--accent-forest-soft)] ring-1 ring-[var(--accent-primary)]/60'
+                  : ''
+              }`}
+            >
+              <div className="group flex min-h-[38px] items-center justify-between gap-1 rounded-[8px] pl-2 pr-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[29px] md:min-h-0">
+                <button
+                  type="button"
+                  onClick={() => setGeneralDocsOpen((v) => !v)}
+                  className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left text-[12.5px] font-medium"
+                >
+                  {generalDocsOpen ? (
+                    <ChevronDown className="h-3 w-3 shrink-0 opacity-60" strokeWidth={1.75} />
+                  ) : (
+                    <ChevronRight className="h-3 w-3 shrink-0 opacity-60" strokeWidth={1.75} />
+                  )}
+                  <FileText className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                  <span className="truncate">Tài liệu chung</span>
+                  <span className="ml-auto shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                    {rootPages.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCreatePage(null)}
+                  aria-label="Tạo trang mới trong Tài liệu chung"
+                  title="Tạo trang mới trong Tài liệu chung"
+                  className="hidden h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] md:flex md:opacity-0 md:group-hover:opacity-100"
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
+              {generalDocsOpen && (
+                <div className="space-y-0.5">
+                  {rootPages.length === 0 ? (
+                    <div className="py-1 pl-8 text-[11px] text-[var(--text-muted)]">
+                      Chưa có tài liệu độc lập
+                    </div>
+                  ) : (
+                    (showAllTreePages ? rootPages : rootPages.slice(0, COMPACT_PAGES_PER_PROJECT)).map(
+                      (pg) => renderPageRow(pg, 'pl-6'),
+                    )
+                  )}
+                </div>
+              )}
+            </div>
+
+            {hasTruncatedPages && (
+              <button
+                type="button"
+                onClick={() => setShowAllTreePages((v) => !v)}
+                className="mt-0.5 flex min-h-[38px] w-full items-center justify-between rounded-[8px] px-2 text-[11.5px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[28px] md:min-h-0"
+              >
+                <span>
+                  {showAllTreePages ? 'Thu gọn cây dự án' : `Xem tất cả (${pages.length} trang)`}
+                </span>
+                <ChevronRight
+                  className={`h-3.5 w-3.5 transition-transform ${showAllTreePages ? 'rotate-90' : ''}`}
+                  strokeWidth={1.75}
+                />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderSidebarContent = (isMobileDrawer: boolean) => (
     <div className="flex h-full flex-col bg-[var(--bg-chrome)] text-[var(--text-primary)]">
-      {/* Top Bar: Brand + Collapse + Inbox + New Page */}
+      {/* Top Bar: Brand (returns to AI-First Chat) + Collapse + Inbox + New Page */}
       <div className="relative flex min-h-[48px] shrink-0 items-center justify-between gap-2 px-2.5 md:h-[44px] md:min-h-0">
         <button
           type="button"
           onClick={() => {
             navigateDomain('workspace');
-            setWorkspaceView('document');
-            setCopilotModeRequest({ mode: 'split', nonce: Date.now() });
+            setWorkspaceView('chat');
             setMobileDrawerOpen(false);
           }}
-          className="inline-flex min-h-[44px] items-center gap-2 rounded-[8px] px-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] md:h-[28px] md:min-h-0"
+          className="inline-flex min-h-[40px] items-center gap-2 rounded-[8px] px-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] md:h-[28px] md:min-h-0"
         >
           <span className="flex h-5 w-5 items-center justify-center rounded-[6px] bg-[var(--btn-primary-bg)] text-[10px] font-bold tracking-tight text-[var(--btn-primary-fg)]">
             RS
@@ -1322,8 +2471,8 @@ export default function App() {
         </div>
       </div>
 
-      {/* LAYER 1: Quick Search (Ctrl+K) */}
-      <div className="px-2.5 pb-1.5" data-tour-target="palette">
+      {/* LAYER 1: Quick Search (Ctrl+K) + Mobile Reorder Toggle */}
+      <div className="flex items-center gap-1.5 px-2.5 pb-1.5" data-tour-target="palette">
         <button
           type="button"
           onClick={() => {
@@ -1331,7 +2480,7 @@ export default function App() {
             setMobileDrawerOpen(false);
           }}
           aria-label="Tìm kiếm hoặc hỏi AI (Ctrl+K)"
-          className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-[12px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] md:h-[32px] md:min-h-0"
+          className="flex min-h-[44px] min-w-0 flex-1 items-center justify-between gap-2 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-[12px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] md:h-[32px] md:min-h-0"
         >
           <span className="inline-flex min-w-0 items-center gap-2">
             <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" strokeWidth={1.75} />
@@ -1341,674 +2490,312 @@ export default function App() {
             Ctrl+K
           </kbd>
         </button>
-      </div>
 
-      {/* Scrollable Layer 1 Frontline + Compact Layer 2 Menus */}
-      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-2 pb-3">
-        {/* LAYER 1: Unified AI Workspace + LAYER 2 Compact Contextual Menus */}
-        <nav aria-label="Điều hướng chính" className="space-y-0.5">
-          {/* Unified AI Workspace Entry (Single AI Touchpoint: Dock <-> Fullscreen) */}
+        {isMobileDrawer && (
           <button
             type="button"
-            data-testid="sidebar-ai-workspace-btn"
-            onClick={() => {
-              const shouldExpand = !isAiChatExpanded;
-              navigateDomain('workspace');
-              setWorkspaceView('document');
-              setCopilotModeRequest({
-                mode: shouldExpand ? 'expanded' : 'split',
-                nonce: Date.now(),
-              });
-              setMobileDrawerOpen(false);
-            }}
-            className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[32px] md:min-h-0 ${
-              isAiChatExpanded
-                ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+            data-testid="mobile-sidebar-reorder-toggle"
+            onClick={() => setMobileReorderMode((v) => !v)}
+            aria-pressed={mobileReorderMode}
+            aria-label={mobileReorderMode ? 'Xong sắp xếp mục thanh bên' : 'Sắp xếp thứ tự thanh bên'}
+            className={`flex min-h-[44px] shrink-0 items-center gap-1 rounded-[8px] border px-2.5 text-[11px] font-medium transition-colors ${
+              mobileReorderMode
+                ? 'border-[var(--accent-primary)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+                : 'border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
           >
-            <span className="inline-flex min-w-0 items-center gap-2">
-              <Sparkles
-                className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]"
-                strokeWidth={1.75}
-              />
-              <span className="truncate">AI Workspace</span>
-            </span>
-            <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-              {isAiChatExpanded ? 'Toàn màn hình' : 'Dock'}
-            </span>
+            <GripVertical className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <span>{mobileReorderMode ? 'Xong' : 'Sắp xếp'}</span>
           </button>
-
-          {/* LAYER 2A: Compact Tools Menu (Studio Media, Live Voice, Google Workspace & Office) */}
-          <div>
-            <button
-              type="button"
-              data-testid="sidebar-tools-trigger"
-              onClick={() => setToolsMenuOpen((v) => !v)}
-              aria-expanded={toolsMenuOpen}
-              className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
-                domain === 'workspace' &&
-                (workspaceView === 'studio' || workspaceView === 'office')
-                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <span className="inline-flex min-w-0 items-center gap-2">
-                <Wrench className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
-                <span className="truncate">Công cụ (Tools)</span>
-              </span>
-              {toolsMenuOpen ? (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
-              )}
-            </button>
-
-            {toolsMenuOpen && (
-              <div className="mt-0.5 space-y-0.5">
-                {renderNestedNavItem({
-                  pinCandidate: {
-                    id: 'view:studio',
-                    kind: 'view',
-                    label: 'Studio Media',
-                    targetId: 'studio',
-                  },
-                  icon: <Wand2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
-                  label: 'Studio Media',
-                  active: domain === 'workspace' && workspaceView === 'studio',
-                  onClick: () => {
-                    navigateDomain('workspace');
-                    setWorkspaceView('studio');
-                    setMobileDrawerOpen(false);
-                  },
-                })}
-                {renderNestedNavItem({
-                  pinCandidate: {
-                    id: 'view:live',
-                    kind: 'view',
-                    label: 'Live Voice / Meetings',
-                    targetId: 'live',
-                  },
-                  icon: <AudioLines className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
-                  label: 'Live Voice / Meetings',
-                  active: false,
-                  onClick: () => {
-                    navigateDomain('workspace');
-                    setWorkspaceView('document');
-                    setLiveTriggerNonce((n) => n + 1);
-                    setMobileDrawerOpen(false);
-                  },
-                })}
-                {renderNestedNavItem({
-                  pinCandidate: {
-                    id: 'view:office',
-                    kind: 'view',
-                    label: 'Google Workspace & Office',
-                    targetId: 'office',
-                  },
-                  icon: <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
-                  label: 'Google Workspace & Office',
-                  active: domain === 'workspace' && workspaceView === 'office',
-                  onClick: () => {
-                    navigateDomain('workspace');
-                    setWorkspaceView('office');
-                    setMobileDrawerOpen(false);
-                  },
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* LAYER 2B: Compact AI & Kỹ năng Menu (Thư viện Kỹ năng, Workforce, Teach) */}
-          <div>
-            <button
-              type="button"
-              data-testid="sidebar-aiskills-trigger"
-              onClick={() => setAiSkillsOpen((v) => !v)}
-              aria-expanded={aiSkillsOpen}
-              className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
-                domain === 'workspace' && workspaceView === 'skills'
-                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <span className="inline-flex min-w-0 items-center gap-2">
-                <Blocks className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
-                <span className="truncate">AI & Kỹ năng</span>
-              </span>
-              {aiSkillsOpen ? (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
-              )}
-            </button>
-
-            {aiSkillsOpen && (
-              <div className="mt-0.5 space-y-0.5">
-                {renderNestedNavItem({
-                  pinCandidate: {
-                    id: 'view:skills',
-                    kind: 'view',
-                    label: 'Thư viện Kỹ năng',
-                    targetId: 'skills',
-                  },
-                  icon: <Blocks className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
-                  label: 'Thư viện Kỹ năng (01–07)',
-                  active: domain === 'workspace' && workspaceView === 'skills',
-                  onClick: () => {
-                    navigateDomain('workspace');
-                    setWorkspaceView('skills');
-                    setMobileDrawerOpen(false);
-                  },
-                })}
-                {renderNestedNavItem({
-                  pinCandidate: {
-                    id: 'view:workforce',
-                    kind: 'view',
-                    label: 'Đội ngũ AI (Workforce)',
-                    targetId: 'workforce',
-                  },
-                  icon: <Bot className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
-                  label: 'Đội ngũ AI (Workforce)',
-                  active: false,
-                  onClick: () => {
-                    navigateDomain('workspace');
-                    setWorkspaceView('customize');
-                    setOpenWorkforceNonce((n) => n + 1);
-                    setMobileDrawerOpen(false);
-                  },
-                })}
-                {renderNestedNavItem({
-                  pinCandidate: {
-                    id: 'view:teach',
-                    kind: 'view',
-                    label: 'Dạy AI tác vụ (Teach)',
-                    targetId: 'teach',
-                  },
-                  icon: <GraduationCap className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />,
-                  label: 'Dạy AI tác vụ (Teach)',
-                  active: false,
-                  onClick: () => {
-                    navigateDomain('workspace');
-                    setWorkspaceView('skills');
-                    setOpenTeachNonce((n) => n + 1);
-                    setMobileDrawerOpen(false);
-                  },
-                })}
-              </div>
-            )}
-          </div>
-        </nav>
-
-        {/* LAYER 1: Dự án & Tài liệu Tree */}
-        <div className="space-y-0.5 border-t border-[var(--border-hairline)] pt-2">
-          <div className="flex min-h-[44px] items-center justify-between px-2 md:h-[26px] md:min-h-0">
-            <button
-              type="button"
-              onClick={() => setProjectsSectionOpen((v) => !v)}
-              aria-expanded={projectsSectionOpen}
-              className="flex min-h-[44px] items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] md:min-h-0"
-            >
-              {projectsSectionOpen ? (
-                <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
-              ) : (
-                <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
-              )}
-              <span>Dự án & Tài liệu</span>
-            </button>
-            {workspaceRole !== 'member' && (
-              <button
-                type="button"
-                onClick={() => setNewProjectModalOpen(true)}
-                aria-label="Thêm dự án mới"
-                title="Thêm dự án mới"
-                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-6 md:w-6 md:min-h-0 md:min-w-0"
-              >
-                <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-              </button>
-            )}
-          </div>
-
-          {projectsSectionOpen && (
-            <div className="space-y-0.5">
-              {visibleProjects.map((proj) => {
-                const isExpanded = expandedProjects[proj.id] !== false;
-                const childPages = pages.filter((p) => p.projectId === proj.id);
-                const visibleChildren = showAllTreePages
-                  ? childPages
-                  : childPages.slice(0, COMPACT_PAGES_PER_PROJECT);
-
-                return (
-                  <div key={proj.id}>
-                    <div className="group flex min-h-[44px] items-center justify-between gap-1 rounded-[8px] pl-2 pr-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[30px] md:min-h-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setExpandedProjects((prev) => ({
-                            ...prev,
-                            [proj.id]: !isExpanded,
-                          }));
-                          setActiveProjectId(proj.id);
-                        }}
-                        className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left text-[12.5px] font-medium"
-                      >
-                        {isExpanded ? (
-                          <ChevronDown className="h-3 w-3 shrink-0 opacity-60" strokeWidth={1.75} />
-                        ) : (
-                          <ChevronRight className="h-3 w-3 shrink-0 opacity-60" strokeWidth={1.75} />
-                        )}
-                        <Folder className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
-                        <span className="truncate">{proj.name}</span>
-                      </button>
-                      <div className="hidden shrink-0 items-center gap-0.5 md:flex md:opacity-0 md:transition-opacity md:group-hover:opacity-100 md:group-focus-within:opacity-100">
-                        <button
-                          type="button"
-                          onClick={() => handleCreatePage(proj.id)}
-                          aria-label={`Tạo trang mới trong ${proj.name}`}
-                          title={`Tạo trang mới trong ${proj.name}`}
-                          className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
-                        >
-                          <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        </button>
-                        {workspaceRole !== 'member' && (
-                          <>
-                            <button
-                              type="button"
-                              data-testid={`rename-project-${proj.id}`}
-                              onClick={() => setRenamingProject(proj)}
-                              aria-label={`Đổi tên dự án ${proj.name}`}
-                              title="Đổi tên dự án"
-                              className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
-                            >
-                              <Pencil className="h-3 w-3" strokeWidth={1.75} />
-                            </button>
-                            <button
-                              type="button"
-                              data-testid={`delete-project-${proj.id}`}
-                              onClick={() => void handleDeleteProject(proj)}
-                              aria-label={`Xóa dự án ${proj.name}`}
-                              title="Xóa dự án (giữ lại các trang)"
-                              className="flex h-6 w-6 items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-red-400"
-                            >
-                              <Trash2 className="h-3 w-3" strokeWidth={1.75} />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-
-                    {isExpanded && (
-                      <div className="space-y-0.5">
-                        {visibleChildren.length === 0 ? (
-                          <div className="py-1 pl-8 text-[11px] text-[var(--text-muted)]">
-                            Chưa có trang nào
-                          </div>
-                        ) : (
-                          visibleChildren.map((pg) => renderPageRow(pg, 'pl-6'))
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-
-              {rootPages.length > 0 && (
-                <div className="pt-0.5">
-                  {(showAllTreePages
-                    ? rootPages
-                    : rootPages.slice(0, COMPACT_PAGES_PER_PROJECT)
-                  ).map((pg) => renderPageRow(pg, 'pl-2'))}
-                </div>
-              )}
-
-              {(hasTruncatedPages || pages.length >= 3) && (
-                <button
-                  type="button"
-                  onClick={() => setShowAllTreePages((v) => !v)}
-                  className="mt-0.5 flex min-h-[44px] w-full items-center justify-between rounded-[8px] px-2 text-[11.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[28px] md:min-h-0"
-                >
-                  <span>
-                    {showAllTreePages ? 'Thu gọn cây trang' : `Xem tất cả (${pages.length})`}
-                  </span>
-                  <ChevronRight
-                    className={`h-3.5 w-3.5 transition-transform ${
-                      showAllTreePages ? 'rotate-90' : ''
-                    }`}
-                    strokeWidth={1.75}
-                  />
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* LAYER 1: YÊU THÍCH (Starred pages) */}
-        <div className="space-y-0.5 border-t border-[var(--border-hairline)] pt-2">
-          <button
-            type="button"
-            onClick={() => setFavoritesOpen((v) => !v)}
-            aria-expanded={favoritesOpen}
-            className="flex min-h-[44px] w-full items-center justify-between rounded-[8px] px-2 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] md:h-[26px] md:min-h-0"
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <Star className="h-3 w-3" strokeWidth={1.75} />
-              <span>Yêu thích</span>
-            </span>
-            {favoritesOpen ? (
-              <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
-            ) : (
-              <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
-            )}
-          </button>
-
-          {favoritesOpen && (
-            <div className="space-y-0.5">
-              {favoritePages.length === 0 ? (
-                <div className="px-2 py-1 text-[11px] text-[var(--text-muted)]">
-                  Chưa có trang yêu thích
-                </div>
-              ) : (
-                favoritePages.map((p) => renderPageRow(p, 'pl-2'))
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* LAYER 1: PIN — Universal Pin Section (Pin any Layer 2/3 tool or page to Layer 1) */}
-        <div ref={pinPickerRef} className="relative space-y-0.5 border-t border-[var(--border-hairline)] pt-2">
-          <div className="flex min-h-[44px] items-center justify-between px-2 md:h-[26px] md:min-h-0">
-            <button
-              type="button"
-              onClick={() => setPinsOpen((v) => !v)}
-              aria-expanded={pinsOpen}
-              className="inline-flex min-h-[44px] items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] md:min-h-0"
-            >
-              <Pin className="h-3 w-3" strokeWidth={1.75} />
-              <span>Pin{pinnedItems.length > 0 ? ` (${pinnedItems.length})` : ''}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setPinPickerOpen((v) => !v)}
-              aria-label="Ghim mục bất kỳ vào Pin"
-              aria-expanded={pinPickerOpen}
-              title="Ghim bất kỳ mục nào"
-              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-6 md:w-6 md:min-h-0 md:min-w-0"
-            >
-              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-            </button>
-          </div>
-
-          {pinPickerOpen && (
-            <div
-              role="menu"
-              aria-label="Chọn mục để ghim vào Pin"
-              className="z-30 mt-1 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
-              style={{ boxShadow: 'var(--shadow-popover)' }}
-            >
-              <div className="px-2 py-1 text-[10px] font-medium text-[var(--text-muted)]">
-                Chọn mục để ghim hoặc bỏ ghim
-              </div>
-              <div className="max-h-52 space-y-0.5 overflow-y-auto">
-                {quickPinCandidates.map((cand) => {
-                  const pinned = isItemPinned(pinnedItems, cand.id);
-                  return (
-                    <button
-                      key={cand.id}
-                      type="button"
-                      role="menuitemcheckbox"
-                      aria-checked={pinned}
-                      onClick={() => handleTogglePin(cand)}
-                      className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-[8px] px-2 py-1 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0 md:py-1.5"
-                    >
-                      <span className="truncate">{cand.label}</span>
-                      <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
-                        {pinned ? 'Đã ghim' : '+ Ghim'}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {pinsOpen && (
-            <div className="space-y-0.5">
-              {pinnedItems.length === 0 ? (
-                <button
-                  type="button"
-                  onClick={() => setPinPickerOpen(true)}
-                  className="flex min-h-[44px] w-full items-center gap-1.5 rounded-[8px] px-2 text-left text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)] md:h-[28px] md:min-h-0"
-                >
-                  <Plus className="h-3 w-3 shrink-0" strokeWidth={1.75} />
-                  <span className="truncate">Ghim trang hoặc công cụ…</span>
-                </button>
-              ) : (
-                pinnedItems.map((item) => {
-                  const pinnedPage =
-                    item.kind === 'page' ? pages.find((p) => p.id === item.targetId) : undefined;
-                  return (
-                    <div
-                      key={item.id}
-                      className="group flex min-h-[44px] items-center justify-between gap-1 rounded-[8px] pl-2 pr-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[30px] md:min-h-0"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleOpenPinnedItem(item)}
-                        className="flex h-full min-w-0 flex-1 items-center gap-2 text-left text-[13px]"
-                      >
-                        {renderPinIconForItem(item)}
-                        <span className="truncate">{item.label}</span>
-                        {pinnedPage?.highPriority && (
-                          <Flag
-                            data-testid="sidebar-high-priority-flag"
-                            aria-label="Ưu tiên cao"
-                            className="ml-auto h-3 w-3 shrink-0 fill-amber-500/20 text-amber-400"
-                            strokeWidth={1.75}
-                          />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleTogglePin(item)}
-                        aria-label={`Bỏ ghim ${item.label}`}
-                        title="Bỏ ghim"
-                        className="hidden h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] md:flex md:group-hover:opacity-100 md:focus:opacity-100"
-                      >
-                        <X className="h-3 w-3" strokeWidth={1.75} />
-                      </button>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          )}
-        </div>
+        )}
       </div>
 
-      {/* LAYER 1 / LAYER 3 FOOTER: Clean Account Strip (with Role Popover) + Cài đặt & Quản trị + Share + Theme */}
+      {/* Scrollable 5-Group Sidebar (2-Tier Drag & Drop) */}
+      <nav
+        aria-label="Điều hướng chính 5 nhóm"
+        className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-2 pb-3"
+      >
+        {sidebarOrder.map((sectionId, idx) => {
+          const needsDivider = idx > 0;
+          const isDragging = draggedSectionId === sectionId;
+          const isDropTarget =
+            dragOverSectionId === sectionId &&
+            draggedSectionId !== null &&
+            draggedSectionId !== sectionId;
+
+          return (
+            <div
+              key={sectionId}
+              data-testid={`sidebar-section-${sectionId}`}
+              data-section-id={sectionId}
+              draggable={!isMobileDrawer}
+              onDragStart={(e) => {
+                if (isMobileDrawer) return;
+                // Ignore if an intra-group drag already started
+                if (draggedPageId || draggedProjectId || draggedToolId || draggedPinId) return;
+                const tagName = (e.target as HTMLElement | null)?.tagName;
+                if (tagName === 'INPUT' || tagName === 'TEXTAREA') {
+                  e.preventDefault();
+                  return;
+                }
+                setDraggedSectionId(sectionId);
+                e.dataTransfer.effectAllowed = 'move';
+                try {
+                  e.dataTransfer.setData('application/x-ronsho-section', sectionId);
+                } catch {
+                  // ignore
+                }
+              }}
+              onDragOver={(e) => {
+                if (
+                  isMobileDrawer ||
+                  !draggedSectionId ||
+                  draggedSectionId === sectionId ||
+                  draggedPageId ||
+                  draggedProjectId ||
+                  draggedToolId ||
+                  draggedPinId
+                ) {
+                  return;
+                }
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                if (dragOverSectionId !== sectionId) {
+                  setDragOverSectionId(sectionId);
+                }
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setDragOverSectionId((prev) => (prev === sectionId ? null : prev));
+                }
+              }}
+              onDrop={(e) => {
+                if (isMobileDrawer) return;
+                if (draggedPageId || draggedProjectId || draggedToolId || draggedPinId) return;
+                e.preventDefault();
+                const droppedId =
+                  draggedSectionId ??
+                  (e.dataTransfer.getData('application/x-ronsho-section') as SidebarSectionId | '');
+                if (droppedId && droppedId !== sectionId) {
+                  setSidebarOrder((prev) =>
+                    reorderSidebarSections(prev, droppedId as SidebarSectionId, sectionId),
+                  );
+                }
+                setDraggedSectionId(null);
+                setDragOverSectionId(null);
+              }}
+              onDragEnd={() => {
+                setDraggedSectionId(null);
+                setDragOverSectionId(null);
+              }}
+              className={`group/sec relative rounded-[8px] transition-colors ${
+                needsDivider ? 'border-t border-[var(--border-hairline)] pt-2' : ''
+              } ${isDragging ? 'opacity-45' : ''} ${
+                isDropTarget
+                  ? 'bg-[var(--bg-hover)]/70 ring-1 ring-[var(--accent-primary)]/60'
+                  : ''
+              }`}
+            >
+              {!isMobileDrawer && (
+                <span
+                  aria-hidden="true"
+                  title={`Kéo để đổi vị trí “${SIDEBAR_SECTION_LABELS[sectionId]}”`}
+                  className={`pointer-events-none absolute -left-1.5 z-10 hidden h-5 w-3.5 cursor-grab items-center justify-center rounded text-[var(--text-muted)] opacity-0 transition-opacity group-hover/sec:opacity-75 md:flex ${
+                    needsDivider ? 'top-2.5' : 'top-1'
+                  }`}
+                >
+                  <GripVertical className="h-3 w-3" strokeWidth={1.75} />
+                </span>
+              )}
+
+              {isMobileDrawer && mobileReorderMode ? (
+                <div className="flex min-h-[44px] items-center justify-between gap-2 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1">
+                  <span className="inline-flex min-w-0 items-center gap-2 text-[12.5px] font-medium text-[var(--text-primary)]">
+                    <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" strokeWidth={1.75} />
+                    <span className="truncate">{SIDEBAR_SECTION_LABELS[sectionId]}</span>
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      data-testid={`mobile-move-up-${sectionId}`}
+                      disabled={idx === 0}
+                      onClick={() =>
+                        setSidebarOrder((prev) => moveSidebarSectionByOffset(prev, sectionId, -1))
+                      }
+                      aria-label={`Di chuyển ${SIDEBAR_SECTION_LABELS[sectionId]} lên`}
+                      className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-35"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`mobile-move-down-${sectionId}`}
+                      disabled={idx === sidebarOrder.length - 1}
+                      onClick={() =>
+                        setSidebarOrder((prev) => moveSidebarSectionByOffset(prev, sectionId, 1))
+                      }
+                      aria-label={`Di chuyển ${SIDEBAR_SECTION_LABELS[sectionId]} xuống`}
+                      className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-35"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                renderSidebarSectionContent(sectionId, isMobileDrawer)
+              )}
+            </div>
+          );
+        })}
+
+        {isMobileDrawer && mobileReorderMode && isCustomSidebarLayout && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={handleResetSidebarLayout}
+              className="flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>Đặt lại mặc định</span>
+            </button>
+          </div>
+        )}
+      </nav>
+
+      {/* V3 CLEAN AVATAR PROFILE MENU FOOTER (ChatGPT / Gemini style — Zero Owner/Manager/Member pill) */}
       <div
         ref={accountMenuRef}
         data-tour-target="cloud"
-        className="safe-pb relative shrink-0 space-y-1.5 border-t border-[var(--border-hairline)] px-2 py-2"
+        className="safe-pb relative shrink-0 border-t border-[var(--border-hairline)] px-2 py-2"
       >
-        {/* Account & Team Role Popover (Layer 3 quick switch — keeps Sidebar frontline clean) */}
         {accountMenuOpen && (
           <div
-            data-testid="account-role-popover"
-            className="absolute bottom-full left-2 right-2 z-40 mb-1.5 space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-2.5"
+            data-testid="avatar-profile-popover"
+            role="menu"
+            aria-label="Menu hồ sơ & cài đặt"
+            className="absolute bottom-full left-2 right-2 z-40 mb-1.5 space-y-0.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5"
             style={{ boxShadow: 'var(--shadow-popover)' }}
           >
-            <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]">
-                <Users className="h-3.5 w-3.5 text-[var(--text-muted)]" strokeWidth={1.75} />
-                Vai trò nhóm
-              </span>
-              <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                {ROLE_LABELS[workspaceRole].short}
-              </span>
-            </div>
-            <div
-              data-testid="account-role-switcher"
-              role="group"
-              aria-label="Chọn vai trò nhóm làm việc"
-              className="grid grid-cols-3 gap-0.5 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-chrome)] p-0.5"
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => openSettingsAt('account')}
+              className="flex min-h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0"
             >
-              {(['owner', 'manager', 'member'] as WorkspaceRole[]).map((r) => (
-                <button
-                  key={r}
-                  type="button"
-                  onClick={() => {
-                    setWorkspaceRole(r);
-                    showNotify(`Đang xem không gian với vai trò ${ROLE_LABELS[r].label}.`);
-                  }}
-                  title={ROLE_LABELS[r].desc}
-                  className={`min-h-[36px] rounded-[5px] py-1 text-center text-[11px] font-medium transition-colors md:min-h-0 ${
-                    workspaceRole === r
-                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {ROLE_LABELS[r].short}
-                </button>
-              ))}
-            </div>
-            <div className="flex flex-col gap-1 border-t border-[var(--border-hairline)] pt-1.5">
+              <UserCircle2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>Hồ sơ &amp; Tài khoản</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => openSettingsAt('appearance')}
+              className="flex min-h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0"
+            >
+              <Palette className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>Tùy chỉnh cá nhân</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="popover-open-settings-btn"
+              onClick={() => openSettingsAt('general')}
+              className="flex min-h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0"
+            >
+              <Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>Cài đặt</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => openSettingsAt('shortcuts')}
+              className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] md:min-h-0"
+            >
+              <span className="inline-flex items-center gap-2.5">
+                <Keyboard className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span>Phím tắt</span>
+              </span>
+              <kbd className="font-mono text-[10px] text-[var(--text-muted)]">Ctrl+/</kbd>
+            </button>
+
+            <div className="my-1 border-t border-[var(--border-hairline)]" />
+
+            {authUser ? (
               <button
                 type="button"
-                onClick={() => openSettingsAt('admin')}
-                className="flex min-h-[44px] w-full items-center gap-2 rounded-[7px] px-2 py-1 text-left text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0 md:py-1.5"
+                role="menuitem"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  void handleSignOutGoogle();
+                }}
+                className="flex min-h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-red-400 hover:bg-red-500/10 md:min-h-0"
               >
-                <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>Mở Quản trị & System Control</span>
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Đăng xuất</span>
               </button>
-              {authUser && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAccountMenuOpen(false);
-                    void handleSignOutGoogle();
-                  }}
-                  className="flex min-h-[44px] w-full items-center gap-2 rounded-[7px] px-2 py-1 text-left text-xs font-medium text-red-400 hover:bg-red-500/10 md:min-h-0 md:py-1.5"
-                >
-                  <LogOut className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  <span>Đăng xuất Google</span>
-                </button>
-              )}
-            </div>
+            ) : (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  void handleSignInGoogle();
+                }}
+                className="flex min-h-[38px] w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-hover)] md:min-h-0"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                <span>Đăng nhập Google (Đồng bộ Cloud)</span>
+              </button>
+            )}
           </div>
         )}
 
-        {/* Account / Cloud Status Row */}
-        <div
-          data-testid="sidebar-account-strip"
-          className="flex items-center justify-between gap-1.5"
+        {/* Single Compact Avatar Profile Button */}
+        <button
+          type="button"
+          data-testid="sidebar-avatar-profile-btn"
+          onClick={() => setAccountMenuOpen((v) => !v)}
+          aria-expanded={accountMenuOpen}
+          className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-[10px] px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] md:min-h-0"
         >
-          {authUser ? (
-            <button
-              type="button"
-              onClick={() => setAccountMenuOpen((v) => !v)}
-              aria-expanded={accountMenuOpen}
-              className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-[8px] px-2 py-1 text-left transition-colors hover:bg-[var(--bg-hover)] md:min-h-0"
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                {authUser.photoURL ? (
-                  <img
-                    src={authUser.photoURL}
-                    alt={authUser.displayName || 'Người dùng'}
-                    className="h-6 w-6 shrink-0 rounded-full border border-[var(--border-hairline)] object-cover"
-                    referrerPolicy="no-referrer"
-                  />
-                ) : (
-                  <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--bg-active)] text-[10px] font-semibold text-[var(--text-primary)]">
-                    {(authUser.displayName || authUser.email || 'U').slice(0, 1).toUpperCase()}
-                  </span>
-                )}
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
-                      {authUser.displayName || authUser.email}
-                    </span>
-                    <span
-                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
-                      title="Đã đồng bộ Firestore"
-                    />
-                  </div>
-                  <div className="truncate text-[10px] text-[var(--text-muted)]">
-                    {ROLE_LABELS[workspaceRole].short} · Cloud Sync
-                  </div>
-                </div>
-              </div>
-              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" strokeWidth={1.75} />
-            </button>
-          ) : (
-            <div className="flex w-full items-center gap-1">
-              <button
-                type="button"
-                onClick={() => void handleSignInGoogle()}
-                className="flex min-h-[44px] flex-1 items-center gap-1.5 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] md:h-8 md:min-h-0"
-              >
-                <LogIn className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.75} />
-                <span className="truncate">Đăng nhập Google</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setAccountMenuOpen((v) => !v)}
-                aria-label="Đổi vai trò nhóm"
-                aria-expanded={accountMenuOpen}
-                title={`Vai trò hiện tại: ${ROLE_LABELS[workspaceRole].label}`}
-                className="flex min-h-[44px] shrink-0 items-center gap-1 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 font-mono text-[10px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] md:h-8 md:min-h-0"
-              >
-                <span>{ROLE_LABELS[workspaceRole].short}</span>
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Bottom Controls: Cài đặt & Quản trị (Layer 3 Hub) · Share · Theme */}
-        <div className="flex items-center justify-between gap-1">
-          <button
-            type="button"
-            data-testid="sidebar-admin-settings-btn"
-            onClick={() => openSettingsAt('admin')}
-            className="flex min-h-[44px] flex-1 items-center gap-2 rounded-[8px] px-2 text-[12.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap md:h-[30px] md:min-h-0"
-          >
-            <Settings className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-            <span className="truncate">Cài đặt & Quản trị</span>
-            <span
-              aria-label={connectionReady ? 'Kết nối sẵn sàng' : 'Chưa cấu hình kết nối'}
-              title={connectionReady ? 'Kết nối sẵn sàng' : 'Mở Cài đặt để nhập Gemini API Key'}
-              className={`ml-auto h-1.5 w-1.5 shrink-0 rounded-full ${
-                connectionReady ? 'bg-emerald-500' : 'bg-amber-500'
-              }`}
-            />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleCopyShareUrl()}
-            aria-label="Sao chép liên kết chia sẻ ứng dụng"
-            title="Chia sẻ liên kết ứng dụng"
-            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[30px] md:w-[30px] md:min-h-0 md:min-w-0"
-          >
-            <Share2 className="h-4 w-4" strokeWidth={1.75} />
-          </button>
-
-          <button
-            type="button"
-            onClick={toggleTheme}
-            aria-label={
-              settings.theme === 'dark' ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'
-            }
-            title={settings.theme === 'dark' ? 'Giao diện Sáng' : 'Giao diện Tối'}
-            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[30px] md:w-[30px] md:min-h-0 md:min-w-0"
-          >
-            {settings.theme === 'dark' ? (
-              <Sun className="h-4 w-4" strokeWidth={1.75} />
+          <div className="flex min-w-0 items-center gap-2.5">
+            {authUser?.photoURL ? (
+              <img
+                src={authUser.photoURL}
+                alt={authUser.displayName || 'Người dùng'}
+                className="h-7 w-7 shrink-0 rounded-full border border-[var(--border-hairline)] object-cover"
+                referrerPolicy="no-referrer"
+              />
             ) : (
-              <Moon className="h-4 w-4" strokeWidth={1.75} />
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[11px] font-semibold text-[var(--btn-primary-fg)]">
+                {(authUser?.displayName || authUser?.email || 'RS').slice(0, 2).toUpperCase()}
+              </span>
             )}
-          </button>
-        </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {authUser ? authUser.displayName || authUser.email : 'Tài khoản cục bộ'}
+                </span>
+                <span
+                  aria-label={connectionReady ? 'Kết nối sẵn sàng' : 'Chưa cấu hình khóa AI'}
+                  title={
+                    authUser
+                      ? 'Đã đồng bộ Cloud Firestore'
+                      : connectionReady
+                        ? 'AI sẵn sàng · Lưu cục bộ'
+                        : 'Mở Cài đặt để cấu hình'
+                  }
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    authUser || connectionReady ? 'bg-emerald-500' : 'bg-amber-500'
+                  }`}
+                />
+              </div>
+              <div className="truncate text-[10.5px] text-[var(--text-muted)]">
+                {authUser ? authUser.email : 'Bấm để mở Cài đặt & Hồ sơ'}
+              </div>
+            </div>
+          </div>
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" strokeWidth={1.75} />
+        </button>
       </div>
     </div>
   );
@@ -2053,15 +2840,57 @@ export default function App() {
   );
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-chrome)] text-[var(--text-primary)]">
-      {/* Desktop Locked 270px Collapsible Sidebar (hidden in Focus Mode) */}
+    <div
+      className={`flex h-screen w-screen overflow-hidden bg-[var(--bg-chrome)] text-[var(--text-primary)] ${
+        isResizingSidebar ? 'select-none cursor-col-resize' : ''
+      }`}
+    >
+      {/* Desktop Collapsible & Resizable Sidebar (210–380px on Desktop >= 1024px, default 260px) */}
       {!focusMode && sidebarOpen && (
         <aside
           data-tour-target="sidebar"
+          data-testid="desktop-sidebar"
           aria-label="Thanh điều hướng chính"
-          className="hidden h-full w-[270px] shrink-0 border-r border-[var(--border-hairline)] md:block"
+          style={{ ['--sidebar-width' as string]: `${sidebarWidth}px` }}
+          className="relative hidden h-full shrink-0 border-r border-[var(--border-hairline)] md:block md:w-[260px] lg:w-[var(--sidebar-width)]"
         >
-          {sidebarContent}
+          {renderSidebarContent(false)}
+
+          {/* 4px Notion-style Resize Handle (Desktop >= 1024px, double-click resets to 260px) */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Kéo để thay đổi độ rộng thanh bên"
+            aria-valuemin={SIDEBAR_MIN_WIDTH}
+            aria-valuemax={SIDEBAR_MAX_WIDTH}
+            aria-valuenow={sidebarWidth}
+            tabIndex={0}
+            data-testid="sidebar-resize-handle"
+            title="Kéo để điều chỉnh độ rộng · Nhấp đúp để đặt lại 260px"
+            onPointerDown={handleStartSidebarResize}
+            onDoubleClick={handleResetSidebarWidth}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                setSidebarWidth((w) => clampSidebarWidth(w - 10));
+              } else if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                setSidebarWidth((w) => clampSidebarWidth(w + 10));
+              } else if (e.key === 'Home' || e.key === 'Enter' || e.key === '0') {
+                e.preventDefault();
+                handleResetSidebarWidth();
+              }
+            }}
+            className="group/resize absolute inset-y-0 -right-[2px] z-30 hidden w-[4px] cursor-col-resize select-none focus:outline-none lg:block"
+          >
+            <div
+              className={`mx-auto h-full w-[2px] transition-colors ${
+                isResizingSidebar
+                  ? 'bg-[var(--accent-primary)]'
+                  : 'bg-transparent group-hover/resize:bg-[var(--accent-primary)]/70 group-focus-visible/resize:bg-[var(--accent-primary)]'
+              }`}
+            />
+          </div>
         </aside>
       )}
 
@@ -2074,13 +2903,36 @@ export default function App() {
           }}
         >
           <div className="relative h-full w-[270px] max-w-[85vw] border-r border-[var(--border-hairline)] bg-[var(--bg-chrome)]">
-            {sidebarContent}
+            {renderSidebarContent(true)}
           </div>
         </div>
       )}
 
-      {/* Main Content Area — Sticky Topbar lives cleanly inside active workspace/domain */}
-      <main className="min-w-0 flex-1 overflow-hidden bg-[var(--bg-canvas)]">
+      {/* Main Content Area — Slim Inline Offline Strip + Sticky Topbar inside active workspace/domain */}
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+        {!isOnline && !offlineBannerDismissed && (
+          <div
+            data-testid="offline-status-banner"
+            role="status"
+            className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-400"
+          >
+            <span className="inline-flex min-w-0 items-center gap-2">
+              <WifiOff className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+              <span className="truncate">Chế độ ngoại tuyến — Dữ liệu cục bộ vẫn sẵn sàng</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setOfflineBannerDismissed(true)}
+              aria-label="Đóng thông báo ngoại tuyến"
+              title="Đóng thông báo"
+              className="flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-[6px] text-amber-300/80 transition-colors hover:bg-amber-500/15 hover:text-amber-200 md:h-6 md:w-6 md:min-h-0 md:min-w-0"
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+          </div>
+        )}
+
+        <div className="min-h-0 flex-1 overflow-hidden">
         {domain !== 'system' && (
           <WorkspaceDomain
             workspaceView={workspaceView}
@@ -2162,7 +3014,20 @@ export default function App() {
             onUpdatePage={handleUpdatePage}
             onDeletePage={handleDeletePage}
             onCreatePage={handleCreatePage}
-            onOpenSettings={() => openSettingsAt('providers')}
+            projects={orderedProjects}
+            selectedArtifactId={selectedArtifactId}
+            onSelectArtifactId={setSelectedArtifactId}
+            onOpenArtifacts={() => {
+              navigateDomain('workspace');
+              setWorkspaceView('artifacts');
+            }}
+            onSyncArtifact={(_art: ArtifactItem) => {
+              // persisted locally in Dexie; future cloud artifact sync hook ready
+            }}
+            onDeleteArtifact={(_artId: string) => {
+              // handled in Dexie
+            }}
+            onOpenSettings={() => openSettingsAt('models')}
             onNotify={showNotify}
           />
         )}
@@ -2178,13 +3043,19 @@ export default function App() {
                 authSignedIn={Boolean(authUser)}
                 authDisplayName={authUser?.displayName || authUser?.email || null}
                 initialTab={systemInitialTab}
-                onOpenSettings={() => openSettingsAt('providers')}
-                onReturnToWorkspace={() => navigateDomain('workspace')}
+                onSyncAutomation={handleSyncAutomation}
+                onDeleteAutomation={handleDeleteAutomation}
+                onOpenSettings={() => openSettingsAt('models')}
+                onReturnToWorkspace={() => {
+                  navigateDomain('workspace');
+                  setWorkspaceView('chat');
+                }}
                 onNotify={(msg) => showNotify(msg)}
               />
             </div>
           </div>
         )}
+        </div>
       </main>
 
       {/* Mobile Bottom Tab Bar (390x844 Mobile-First · 4 tabs >= 44x44px · 56px height) */}
@@ -2232,13 +3103,16 @@ export default function App() {
             onClick={() => {
               setMobileDrawerOpen(false);
               navigateDomain('workspace');
-              setWorkspaceView('document');
-              setCopilotModeRequest({ mode: 'toggle-sheet', nonce: Date.now() });
+              setWorkspaceView('chat');
             }}
-            className="flex min-h-[44px] min-w-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--accent-primary)]"
+            className={`flex min-h-[44px] min-w-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+              domain === 'workspace' && workspaceView === 'chat'
+                ? 'text-[var(--accent-primary)]'
+                : 'text-[var(--text-secondary)] hover:text-[var(--accent-primary)]'
+            }`}
           >
             <Sparkles className="h-4 w-4 text-[var(--accent-primary)]" strokeWidth={1.75} />
-            <span>Hỏi AI</span>
+            <span>AI Chat</span>
           </button>
 
           <button
@@ -2252,28 +3126,6 @@ export default function App() {
             <span>Menu</span>
           </button>
         </nav>
-      )}
-
-      {/* Offline Connectivity Indicator — Top-right, dismissible, never blocks Sidebar footer or Mobile content */}
-      {!isOnline && !offlineBannerDismissed && (
-        <div
-          data-testid="offline-status-banner"
-          role="status"
-          className="pointer-events-auto fixed right-3 top-3 z-40 inline-flex max-w-[calc(100vw-24px)] items-center gap-2 rounded-[10px] border border-amber-500/35 bg-[var(--bg-elevated)]/95 px-3 py-1.5 text-xs text-amber-400 backdrop-blur-sm"
-          style={{ boxShadow: 'var(--shadow-popover)' }}
-        >
-          <WifiOff className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-          <span className="truncate">Chế độ ngoại tuyến — Dữ liệu cục bộ vẫn sẵn sàng</span>
-          <button
-            type="button"
-            onClick={() => setOfflineBannerDismissed(true)}
-            aria-label="Đóng thông báo ngoại tuyến"
-            title="Đóng thông báo"
-            className="ml-1 flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[6px] text-amber-300/80 transition-colors hover:bg-amber-500/15 hover:text-amber-200 md:h-5 md:w-5 md:min-h-0 md:min-w-0"
-          >
-            <X className="h-3.5 w-3.5" strokeWidth={1.75} />
-          </button>
-        </div>
       )}
 
       {/* 2-Column Ctrl+K Command Palette */}
@@ -2391,7 +3243,7 @@ export default function App() {
         }}
       />
 
-      {/* Settings & Layer 3 Admin Modal */}
+      {/* Settings Pro (2-Column Modern Settings, cleanly separated from System Control) */}
       <SettingsModal
         open={settingsOpen}
         initialTab={settingsTab}
@@ -2404,7 +3256,9 @@ export default function App() {
           setWorkspaceRole(role);
           showNotify(`Đang xem không gian với vai trò ${ROLE_LABELS[role].label}.`);
         }}
-        onOpenLayer3View={handleOpenLayer3View}
+        sidebarWidth={sidebarWidth}
+        sidebarOrder={sidebarOrder}
+        onResetSidebarLayout={handleResetSidebarLayout}
         onSignInGoogle={handleSignInGoogle}
         onSignOutGoogle={handleSignOutGoogle}
         auditLogs={auditLogs}
@@ -2457,6 +3311,33 @@ export default function App() {
         onSubmit={(nextName, nextDesc) => {
           if (renamingProject) {
             void handleRenameProject(renamingProject, nextName, nextDesc);
+          }
+        }}
+      />
+
+      {/* Custom Modal: Rename Chat Session */}
+      <InputModal
+        open={Boolean(renamingSession)}
+        title="Đổi tên hội thoại AI"
+        label="Tiêu đề hội thoại"
+        initialValue={renamingSession?.title ?? ''}
+        confirmLabel="Lưu tên mới"
+        onClose={() => setRenamingSession(null)}
+        onSubmit={async (nextTitle) => {
+          if (renamingSession && nextTitle.trim()) {
+            const trimmed = nextTitle.trim();
+            await db.sessions.update(renamingSession.id, {
+              title: trimmed,
+              updatedAt: Date.now(),
+            });
+            setPinnedItems((prev) =>
+              prev.map((item) =>
+                item.id === `session:${renamingSession.id}`
+                  ? { ...item, label: trimmed }
+                  : item,
+              ),
+            );
+            showNotify(`Đã đổi tên hội thoại thành “${trimmed}”.`);
           }
         }}
       />

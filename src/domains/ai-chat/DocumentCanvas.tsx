@@ -1700,7 +1700,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
 
         {/* Right: Serene Notion-Style Topbar (View/Split/Edit switch · Star · Co-Pilot · ...) */}
         <div className="flex shrink-0 items-center gap-1">
-          {/* 1. 3-Way Segmented Switch: Xem · Chia đôi · Soạn (Ctrl+E) */}
+          {/* 1. Streamlined 2-Mode Switch: Trang đọc / Sửa nhanh · Chia đôi (Split) */}
           <div
             role="group"
             aria-label="Chế độ hiển thị tài liệu"
@@ -1708,32 +1708,42 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
           >
             <button
               type="button"
+              data-testid="mode-quick-edit-btn"
               onClick={() => {
                 void flushPendingSave();
-                setMode('view');
+                setMode(mode === 'edit' ? 'view' : 'edit');
               }}
-              aria-pressed={mode === 'view'}
-              aria-label="Chế độ Xem"
-              title="Chế độ Xem (Ctrl+E)"
-              className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-[6px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:h-[26px] md:min-h-0 md:min-w-0 ${
-                mode === 'view'
+              aria-pressed={mode === 'edit'}
+              aria-label={mode === 'edit' ? 'Về trang đọc' : 'Sửa nhanh'}
+              title={mode === 'edit' ? 'Đang sửa — bấm để về Trang đọc (Ctrl+E)' : 'Trang đọc / Sửa nhanh (Ctrl+E)'}
+              className={`inline-flex min-h-[40px] items-center justify-center gap-1 rounded-[6px] px-2.5 text-xs font-medium transition-colors whitespace-nowrap md:h-[26px] md:min-h-0 ${
+                mode !== 'split'
                   ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
-              <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span className="hidden sm:inline">Xem</span>
+              {mode === 'edit' ? (
+                <>
+                  <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span className="hidden sm:inline">Đọc trang</span>
+                </>
+              ) : (
+                <>
+                  <Edit3 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span className="hidden sm:inline">Sửa nhanh</span>
+                </>
+              )}
             </button>
             <button
               type="button"
               data-testid="mode-split-btn"
               onClick={() => {
                 void flushPendingSave();
-                setMode('split');
+                setMode(mode === 'split' ? 'view' : 'split');
               }}
               aria-pressed={mode === 'split'}
-              title="Chia đôi: Soạn + Xem trực tiếp (Ctrl+E)"
-              className={`hidden h-[26px] items-center gap-1 rounded-[6px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:inline-flex ${
+              title="Chia đôi: Soạn Markdown + Xem trực tiếp song song"
+              className={`hidden h-[26px] items-center gap-1 rounded-[6px] px-2.5 text-xs font-medium transition-colors whitespace-nowrap md:inline-flex ${
                 mode === 'split'
                   ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
@@ -1741,24 +1751,6 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             >
               <Columns2 className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>Chia đôi</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                void flushPendingSave();
-                setMode('edit');
-              }}
-              aria-pressed={mode === 'edit'}
-              aria-label="Chế độ Soạn thảo"
-              title="Chế độ Soạn thảo (Ctrl+E)"
-              className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-[6px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:h-[26px] md:min-h-0 md:min-w-0 ${
-                mode === 'edit'
-                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <Edit3 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span className="hidden sm:inline">Soạn</span>
             </button>
           </div>
 
@@ -2538,14 +2530,14 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                 <span
                   key={tag}
                   data-testid="applied-tag-btn"
-                  className="inline-flex min-h-[24px] items-center overflow-hidden rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] whitespace-nowrap"
+                  className="inline-flex min-h-[38px] items-center overflow-hidden rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] whitespace-nowrap md:min-h-[24px] md:text-[11px]"
                 >
                   <button
                     type="button"
                     data-testid="applied-tag-filter-btn"
                     onClick={() => onFilterByTag?.(tag)}
                     title={`Lọc tài liệu theo thẻ #${tag}`}
-                    className="inline-flex h-full items-center pl-2 pr-1 py-0.5 hover:text-[var(--text-primary)]"
+                    className="inline-flex min-h-[38px] items-center pl-3 pr-1.5 py-1.5 hover:text-[var(--text-primary)] md:min-h-[24px] md:pl-2 md:pr-1 md:py-0.5"
                   >
                     <span>#{tag}</span>
                   </button>
@@ -2554,9 +2546,9 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     data-testid="applied-tag-remove-btn"
                     aria-label={`Gỡ thẻ ${tag}`}
                     onClick={() => void handleRemoveTag(tag)}
-                    className="inline-flex h-full items-center px-1 py-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    className="inline-flex min-h-[38px] min-w-[36px] items-center justify-center px-2 py-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-[24px] md:min-w-0 md:px-1 md:py-0.5 md:hover:bg-transparent"
                   >
-                    <X className="h-3 w-3" strokeWidth={1.75} />
+                    <X className="h-3.5 w-3.5 md:h-3 md:w-3" strokeWidth={1.75} />
                   </button>
                 </span>
               ))}
@@ -2581,16 +2573,16 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                       onBlur={() => void handleSubmitCustomTag()}
                       placeholder="Nhập thẻ mới…"
                       aria-label="Nhập tên thẻ mới"
-                      className="h-[24px] w-32 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                      className="min-h-[38px] w-36 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none md:h-[24px] md:min-h-0 md:w-32 md:px-2 md:text-[11px]"
                     />
                   ) : (
                     <button
                       type="button"
                       data-testid="add-custom-tag-btn"
                       onClick={() => setCustomTagOpen(true)}
-                      className="inline-flex h-[24px] items-center gap-1 rounded-md px-2 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                      className="inline-flex min-h-[38px] items-center gap-1 rounded-md px-3 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap md:h-[24px] md:min-h-0 md:px-2 md:text-[11px]"
                     >
-                      <Plus className="h-3 w-3" strokeWidth={1.75} />
+                      <Plus className="h-3.5 w-3.5 md:h-3 md:w-3" strokeWidth={1.75} />
                       <span>Thêm thẻ</span>
                     </button>
                   )}
@@ -2598,16 +2590,16 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                   {suggestedTagEntries.map((entry) => (
                     <span
                       key={entry.tag}
-                      className="inline-flex h-[24px] items-center overflow-hidden rounded-md border border-dashed border-[var(--border-strong)] text-[11px] text-[var(--text-muted)] whitespace-nowrap"
+                      className="inline-flex min-h-[38px] items-center overflow-hidden rounded-md border border-dashed border-[var(--border-strong)] text-xs text-[var(--text-muted)] whitespace-nowrap md:h-[24px] md:min-h-0 md:text-[11px]"
                     >
                       <button
                         type="button"
                         data-testid="suggested-tag-btn"
                         onClick={() => void handleAddTag(entry.tag)}
                         title={`${entry.reason} — Nhấn để gắn thẻ #${entry.tag}`}
-                        className="inline-flex h-full items-center gap-1 pl-2 pr-1 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        className="inline-flex min-h-[38px] items-center gap-1 pl-3 pr-1.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-full md:min-h-0 md:pl-2 md:pr-1"
                       >
-                        <Plus className="h-2.5 w-2.5" strokeWidth={2} />
+                        <Plus className="h-3 w-3 md:h-2.5 md:w-2.5" strokeWidth={2} />
                         <span>{entry.tag}</span>
                       </button>
                       <button
@@ -2615,9 +2607,9 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                         data-testid="dismiss-suggested-tag-btn"
                         aria-label={`Bỏ qua gợi ý thẻ ${entry.tag}`}
                         onClick={() => handleDismissSuggestedTag(entry.tag)}
-                        className="inline-flex h-full items-center px-1 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        className="inline-flex min-h-[38px] min-w-[36px] items-center justify-center px-2 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-full md:min-h-0 md:min-w-0 md:px-1"
                       >
-                        <X className="h-2.5 w-2.5" strokeWidth={1.75} />
+                        <X className="h-3.5 w-3.5 md:h-2.5 md:w-2.5" strokeWidth={1.75} />
                       </button>
                     </span>
                   ))}
@@ -2627,7 +2619,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                       type="button"
                       data-testid="apply-all-suggested-tags-btn"
                       onClick={() => void handleAcceptAllSuggestedTags()}
-                      className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline whitespace-nowrap"
+                      className="inline-flex min-h-[38px] items-center rounded-md px-2.5 text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-hover)] hover:underline whitespace-nowrap md:min-h-0 md:px-1 md:text-[11px] md:hover:bg-transparent"
                     >
                       Áp dụng hết
                     </button>
@@ -2635,7 +2627,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                   <button
                     type="button"
                     onClick={() => setTagsPanelOpen(false)}
-                    className="ml-auto text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    className="ml-auto inline-flex min-h-[38px] items-center rounded-md px-2.5 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:min-h-0 md:px-1 md:text-[11px] md:hover:bg-transparent"
                   >
                     Xong
                   </button>
@@ -2661,7 +2653,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                   <button
                     type="button"
                     onClick={() => void handleAcceptAllAiSegments()}
-                    className="rounded-[6px] px-2 py-0.5 text-xs font-medium text-[var(--ai-highlight-label)] hover:bg-[var(--bg-hover)]"
+                    className="inline-flex min-h-[38px] items-center rounded-[6px] px-3 py-1 text-xs font-medium text-[var(--ai-highlight-label)] hover:bg-[var(--bg-hover)] md:min-h-0 md:px-2 md:py-0.5"
                   >
                     Dọn thẻ AI
                   </button>
@@ -3093,7 +3085,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                               <span>Đề xuất bởi AI</span>
                             </span>
                             {!focusMode && (
-                              <div className="flex items-center gap-1">
+                              <div className="flex items-center gap-1.5 md:gap-1">
                                 <button
                                   type="button"
                                   data-testid="accept-ai-block-btn"
@@ -3103,9 +3095,9 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                                       void handleAcceptAiSegment(seg.aiIndex);
                                     }
                                   }}
-                                  className="inline-flex h-[26px] items-center gap-1 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 px-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] whitespace-nowrap"
+                                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] whitespace-nowrap md:h-[26px] md:min-h-0 md:gap-1 md:px-2 md:text-[11px]"
                                 >
-                                  <Check className="h-3 w-3" strokeWidth={2} />
+                                  <Check className="h-3.5 w-3.5 md:h-3 md:w-3" strokeWidth={2} />
                                   <span>Chấp nhận</span>
                                 </button>
                                 <button
@@ -3117,9 +3109,9 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                                       void handleRemoveAiSegment(seg.aiIndex);
                                     }
                                   }}
-                                  className="inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-red-500/10 hover:text-red-400 whitespace-nowrap"
+                                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[7px] px-3 text-xs text-[var(--text-muted)] transition-colors hover:bg-red-500/10 hover:text-red-400 whitespace-nowrap md:h-[26px] md:min-h-0 md:gap-1 md:px-2 md:text-[11px]"
                                 >
-                                  <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                                  <Trash2 className="h-3.5 w-3.5 md:h-3 md:w-3" strokeWidth={1.75} />
                                   <span>Xóa</span>
                                 </button>
                               </div>

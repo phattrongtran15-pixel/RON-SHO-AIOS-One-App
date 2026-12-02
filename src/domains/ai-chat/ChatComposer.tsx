@@ -76,6 +76,10 @@ interface ChatComposerProps {
   includeActivePage?: boolean;
   onToggleIncludeActivePage?: (include: boolean) => void;
   hasActiveArtifact?: boolean;
+  planModeEnabled?: boolean;
+  onTogglePlanMode?: () => void;
+  multiLayerGp07?: boolean;
+  onToggleMultiLayerGp07?: () => void;
   runtimeSnapshot?: RuntimeProbeSnapshot;
   onNotify: (msg: string) => void;
 }
@@ -116,6 +120,10 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   includeActivePage = true,
   onToggleIncludeActivePage,
   hasActiveArtifact = false,
+  planModeEnabled = false,
+  onTogglePlanMode,
+  multiLayerGp07 = false,
+  onToggleMultiLayerGp07,
   runtimeSnapshot,
   onNotify,
 }) => {
@@ -446,7 +454,13 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       }
     }
 
-    if (e.key === 'Enter' && !e.shiftKey) {
+    const useCtrlEnter = settings.sendKey === 'ctrl_enter';
+    if (useCtrlEnter) {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        triggerSend();
+      }
+    } else if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       triggerSend();
     }
@@ -1220,15 +1234,51 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             </div>
           </div>
 
-          {/* Right: Compact Auto / Model Picker neatly beside Circular Send / Stop */}
+          {/* Right: Multi-Layer GP-07 · Plan Mode · Model Picker · Direct Live Voice · Send / Stop */}
           <div className="flex items-center gap-1">
+            {onToggleMultiLayerGp07 && (
+              <button
+                type="button"
+                data-testid="composer-multilayer-btn"
+                onClick={onToggleMultiLayerGp07}
+                aria-pressed={multiLayerGp07}
+                title="Tư duy đa lớp GP-07: (1) Nhập vai phân tích → (2) Tự phản biện lỗ hổng & giả định ẩn → (3) Chốt kết luận kèm độ tin cậy"
+                className={`inline-flex min-h-[38px] items-center gap-1 rounded-[8px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:h-8 md:min-h-0 ${
+                  multiLayerGp07
+                    ? 'bg-amber-500/15 text-amber-400'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
+                <span className="hidden sm:inline">GP-07</span>
+              </button>
+            )}
+
+            {onTogglePlanMode && (
+              <button
+                type="button"
+                data-testid="composer-plan-mode-btn"
+                onClick={onTogglePlanMode}
+                aria-pressed={planModeEnabled}
+                title="Chế độ Lập kế hoạch trước khi thực thi (Plan–Execute–Rewind)"
+                className={`inline-flex min-h-[38px] items-center gap-1 rounded-[8px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:h-8 md:min-h-0 ${
+                  planModeEnabled
+                    ? 'bg-[var(--accent-forest-soft)] text-[var(--accent-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Target className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
+                <span className="hidden sm:inline">Plan</span>
+              </button>
+            )}
+
             <div ref={modelMenuRef} className="relative">
               <button
                 type="button"
                 onClick={() => setModelOpen((v) => !v)}
                 aria-expanded={modelOpen}
                 aria-label="Chọn mô hình AI"
-                className="inline-flex min-h-[44px] items-center gap-1 rounded-[8px] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap md:min-h-0 md:h-8 md:px-2"
+                className="inline-flex min-h-[40px] items-center gap-1 rounded-[8px] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap md:min-h-0 md:h-8 md:px-2"
               >
                 <span className="max-w-[120px] truncate">{currentModelLabel}</span>
                 <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" strokeWidth={1.75} />
@@ -1274,12 +1324,24 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               )}
             </div>
 
+            {/* Direct Live Voice / Đàm thoại button right inside Input Box */}
+            <button
+              type="button"
+              data-testid="composer-live-voice-btn"
+              onClick={onOpenLive}
+              title="Đàm thoại trực tiếp (Live Voice)"
+              aria-label="Đàm thoại trực tiếp (Live Voice)"
+              className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-8 md:w-8 md:min-h-0 md:min-w-0"
+            >
+              <AudioLines className="h-4 w-4" strokeWidth={1.85} />
+            </button>
+
             {isStreaming ? (
               <button
                 type="button"
                 onClick={onStop}
                 aria-label="Dừng phản hồi"
-                className="ml-0.5 flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 md:min-h-0 md:min-w-0 md:h-8 md:w-8"
+                className="ml-0.5 flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 md:min-h-0 md:min-w-0 md:h-8 md:w-8"
               >
                 <Square className="h-3.5 w-3.5 fill-current" strokeWidth={1.75} />
               </button>
@@ -1289,7 +1351,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 onClick={triggerSend}
                 disabled={!canSend}
                 aria-label="Gửi tin nhắn"
-                className="ml-0.5 flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-30 md:min-h-0 md:min-w-0 md:h-8 md:w-8"
+                className="ml-0.5 flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-30 md:min-h-0 md:min-w-0 md:h-8 md:w-8"
               >
                 <ArrowUp className="h-4 w-4" strokeWidth={2} />
               </button>
