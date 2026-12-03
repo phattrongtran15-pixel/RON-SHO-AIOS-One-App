@@ -2191,7 +2191,7 @@ export default function App() {
                   <FolderSearch className="h-3.5 w-3.5 shrink-0 text-emerald-400" strokeWidth={1.8} />
                   <span className="truncate">AI Explorer</span>
                 </span>
-                <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">3 nguồn</span>
+                <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">406 thẻ</span>
               </button>
 
               {/* 5. Orca Fleet & Code Runner */}

@@ -123,8 +123,8 @@ export function resolveActiveRoute(params: {
       sidebarKey: 'ai_explorer',
       sectionLabel: 'AI Workspace',
       moduleLabel: 'AI Explorer',
-      subLabel: 'Local PC · Drive · GitHub',
-      breadcrumb: ['AI Workspace', 'AI Explorer', 'Local · Drive · GitHub'],
+      subLabel: '406 Thẻ AI (B05) · 3 Nguồn',
+      breadcrumb: ['AI Workspace', 'AI Explorer', '406 Thẻ AI (B05) · 3 Nguồn'],
       dotGreeting: 'Trước khi AI quét bất kỳ thư mục nào, em sẽ luôn bật Cổng Duyệt Phạm Vi cho anh!',
       dotGuideSummary:
         'AI Explorer hợp nhất cây tài nguyên Local PC (Bridge 8001), Google Drive và GitHub có Approval Gate bắt buộc trước khi đọc/lập chỉ mục.',

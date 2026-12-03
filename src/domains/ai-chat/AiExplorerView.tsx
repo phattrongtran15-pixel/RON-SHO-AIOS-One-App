@@ -25,6 +25,7 @@ import {
 import { createId, db, logAudit } from '../../core/db';
 import type { AppSettings } from '../../core/types';
 import { FeatureExplainerButton } from '../../components/FeatureExplainerModal';
+import { AiEraMatrixView } from './AiEraMatrixView';
 
 interface AiExplorerViewProps {
   settings: AppSettings;
@@ -163,6 +164,7 @@ export const AiExplorerView: React.FC<AiExplorerViewProps> = ({
   onOpenSettings,
   onNotify,
 }) => {
+  const [explorerMode, setExplorerMode] = useState<'ai_era' | 'files'>('ai_era');
   const [activeSource, setActiveSource] = useState<ExplorerSourceType>('local_pc');
   const [customPath, setCustomPath] = useState<string>(SOURCE_META.local_pc.rootPath);
   const [approvalModalReq, setApprovalModalReq] = useState<ExplorerScanApprovalRequest | null>(null);
@@ -259,6 +261,52 @@ export const AiExplorerView: React.FC<AiExplorerViewProps> = ({
       data-testid="ai-explorer-view"
       className="flex h-full min-h-0 flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]"
     >
+      {/* Top Explorer Workspace Mode Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/25 px-4 py-2">
+        <div
+          role="tablist"
+          aria-label="Phân hệ AI Explorer"
+          className="flex max-w-full items-center gap-1 overflow-x-auto"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={explorerMode === 'ai_era'}
+            data-testid="explorer-mode-ai-era"
+            onClick={() => setExplorerMode('ai_era')}
+            className={`min-h-[34px] border px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              explorerMode === 'ai_era'
+                ? 'border-[var(--text-primary)] bg-[var(--text-primary)] text-[var(--bg-canvas)]'
+                : 'border-[var(--border-hairline)] bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            Kho thẻ AI ERA · 406 (B05)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={explorerMode === 'files'}
+            data-testid="explorer-mode-files"
+            title="Cây tệp 3 nguồn (Local PC · Google Drive · GitHub)"
+            onClick={() => setExplorerMode('files')}
+            className={`min-h-[34px] border px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              explorerMode === 'files'
+                ? 'border-[var(--text-primary)] bg-[var(--text-primary)] text-[var(--bg-canvas)]'
+                : 'border-[var(--border-hairline)] bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            Cây tệp 3 nguồn
+          </button>
+        </div>
+        <FeatureExplainerButton featureId="ai_explorer" compact />
+      </div>
+
+      {explorerMode === 'ai_era' ? (
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <AiEraMatrixView onSendToChat={onAttachContextToChat} onNotify={onNotify} />
+        </div>
+      ) : (
+        <>
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -605,6 +653,8 @@ export const AiExplorerView: React.FC<AiExplorerViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );
