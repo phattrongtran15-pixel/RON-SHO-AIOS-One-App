@@ -304,7 +304,7 @@ export const ProCodingWorkbenchPanel: React.FC<ProCodingWorkbenchPanelProps> = (
           </div>
 
           {snapshot.diffs.map((diffItem) => {
-            const lines = computeLineDiff(diffItem.beforeContent, diffItem.afterContent);
+            const lines = computeLineDiff(diffItem.beforeContent, diffItem.afterContent).entries;
             return (
               <div
                 key={diffItem.id}

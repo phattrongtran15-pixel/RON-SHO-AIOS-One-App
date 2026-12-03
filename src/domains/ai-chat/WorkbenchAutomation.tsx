@@ -29,6 +29,7 @@ import {
   type ServerAutomationRunItem,
 } from '../../core/aiGateway';
 import { createId, db, logAudit } from '../../core/db';
+import { computeEvidenceHash } from '../../core/genAutomationLedger';
 import { formatViDateTime, resolvePipelineTemplate } from '../../core/logic';
 import {
   isTransientAutomationError,
@@ -318,6 +319,7 @@ export const WorkbenchAutomation: React.FC<WorkbenchAutomationProps> = ({
       }
     }
 
+    const finishedAt = Date.now();
     await db.pipeline_runs.put({
       id: createId('prun'),
       pipelineId: currentPipeline.id,
@@ -325,7 +327,37 @@ export const WorkbenchAutomation: React.FC<WorkbenchAutomationProps> = ({
       input: pipelineInput.trim(),
       outputs: stepOutputs,
       status: failed ? 'failed' : 'completed',
-      createdAt: Date.now(),
+      createdAt: finishedAt,
+    });
+
+    const totalDurationMs = stepOutputs.reduce((acc, s) => acc + (s.durationMs || 0), 0);
+    const genRunId = createId('gen_pipe');
+    const genStatus = aborted ? 'HOLD' : failed ? 'FAIL' : 'VERIFIED';
+    const oraclePassed = !failed && !aborted && stepOutputs.length > 0;
+    const genTitle = `Pipeline "${currentPipeline.name}" (${stepOutputs.length} bước)`;
+    const evidenceHash = await computeEvidenceHash({
+      run_id: genRunId,
+      source: 'pipeline',
+      status: genStatus,
+      oracle_passed: oraclePassed,
+      title: genTitle,
+    });
+    await db.gen_automation_runs.put({
+      run_id: genRunId,
+      source: 'pipeline',
+      title: genTitle,
+      pillar: 'COMPLEX_OPS',
+      difficulty_tier: stepOutputs.length >= 3 ? 'D3' : 'D2',
+      status: genStatus,
+      duration_ms: Math.max(10, totalDurationMs),
+      oracle_passed: oraclePassed,
+      evidence_hash: evidenceHash,
+      note: failed
+        ? 'Pipeline dừng tại bước lỗi — chưa đạt oracle.'
+        : aborted
+          ? 'Người dùng chủ động tạm dừng Pipeline.'
+          : 'Hoàn tất toàn bộ bước Pipeline có đầu ra thực.',
+      createdAt: finishedAt,
     });
 
     pipelineAbortRef.current = null;

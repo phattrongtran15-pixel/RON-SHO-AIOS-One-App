@@ -150,6 +150,11 @@ import {
   AGENT_PROMPTS_GALLERY,
   MEETING_TRANSFORMER_TEMPLATES,
 } from '../../core/customAgentsSeries';
+import {
+  buildMasterInstructionsBlock,
+  estimateMasterInstructionTokens,
+  type MasterInstructionsConfig,
+} from '../../core/masterInstructions';
 import { parseNaturalScheduleCommand } from '../../core/securityGovernanceV5';
 
 const WorkbenchCustomize = lazy(() =>
@@ -169,6 +174,9 @@ const WorkbenchAutomation = lazy(() =>
 );
 const WorkspaceOfficeHub = lazy(() =>
   import('./WorkspaceOfficeHub').then((m) => ({ default: m.WorkspaceOfficeHub })),
+);
+const ManagedBrowserView = lazy(() =>
+  import('./ManagedBrowserView').then((m) => ({ default: m.ManagedBrowserView })),
 );
 
 interface WorkspaceDomainProps {
@@ -237,6 +245,10 @@ interface WorkspaceDomainProps {
   onSyncArtifact?: (art: ArtifactItem) => void;
   onDeleteArtifact?: (artId: string) => void;
   onOpenSettings: () => void;
+  masterInstructions?: MasterInstructionsConfig;
+  onToggleMasterInstructions?: () => void;
+  onOpenPersonalization?: () => void;
+  onDispatchPromptToChat?: (prompt: string) => void;
   onNotify: (text: string, undoAction?: () => void) => void;
 }
 
@@ -342,6 +354,10 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   onSyncArtifact,
   onDeleteArtifact,
   onOpenSettings,
+  masterInstructions,
+  onToggleMasterInstructions,
+  onOpenPersonalization,
+  onDispatchPromptToChat,
   onNotify,
 }) => {
   // Co-Pilot layout states (400px default resizable, collapsible, expandable fullscreen)
@@ -1202,7 +1218,11 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     const multiLayerDirective = useMultiLayerGp07
       ? `\n\n${buildMultiLayerCognitiveInstruction(activeRole?.name)}`
       : '';
-    const systemInstruction = `${baseInstruction}\n\n${v3Directive}${multiLayerDirective}`;
+    const masterBlock = masterInstructions
+      ? buildMasterInstructionsBlock(masterInstructions)
+      : '';
+    const masterDirective = masterBlock ? `\n\n${masterBlock}` : '';
+    const systemInstruction = `${baseInstruction}${masterDirective}\n\n${v3Directive}${multiLayerDirective}`;
 
     let capturedSources: GroundingSource[] = [];
     let capturedQueries: string[] = [];
@@ -2515,8 +2535,37 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           activeProjectId={scopedProjectId}
           authUser={authUser}
           onOpenBridgeSettings={onOpenSettings}
+          onDispatchAutoFixPrompt={(prompt) => {
+            if (onDispatchPromptToChat) {
+              onDispatchPromptToChat(prompt);
+            } else {
+              void updateActiveSession({ draft: prompt });
+              onNotify('Đã đưa prompt Auto-Fix vào ô nhập Chat AI.');
+            }
+          }}
           onNotify={(msg) => onNotify(msg)}
         />
+      </div>
+    );
+  }
+
+  if (workspaceView === 'managed_browser') {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        <Suspense
+          fallback={
+            <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>Đang mở Trình duyệt nội bộ…</span>
+            </div>
+          }
+        >
+          <ManagedBrowserView
+            settings={settings}
+            onOpenSettings={onOpenSettings}
+            onNotify={(msg) => onNotify(msg)}
+          />
+        </Suspense>
       </div>
     );
   }
@@ -2586,6 +2635,9 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
   const messages = activeSession?.messages ?? [];
 
+  const liveMasterBlock = masterInstructions
+    ? buildMasterInstructionsBlock(masterInstructions)
+    : '';
   const liveSystemInstruction = `${buildSystemInstruction({
     role: activeRole,
     contexts: activeContexts,
@@ -2593,7 +2645,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     strictSourcesOnly: activeSession?.strictSourcesOnly ?? false,
     webSearchEnabled: false,
     activePage: includeActivePage ? activePage : null,
-  })}\n\n${buildWorkspaceV3Directive({
+  })}${liveMasterBlock ? `\n\n${liveMasterBlock}` : ''}\n\n${buildWorkspaceV3Directive({
     mode: experienceMode,
     activeSkillId,
     workId: activeMission?.workId ?? null,
@@ -2694,9 +2746,10 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             <div className="flex min-w-0 items-center gap-2">
               <button
                 type="button"
+                data-testid="mobile-drawer-open-btn"
                 onClick={onOpenMobileDrawer}
                 aria-label="Mở menu điều hướng"
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:hidden"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:hidden"
               >
                 <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
               </button>
@@ -4035,6 +4088,14 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
               setAttachments((prev) => prev.filter((a) => a.id !== attId))
             }
             activeMission={activeMission}
+            masterInstructionsEnabled={Boolean(masterInstructions?.enabled)}
+            masterInstructionsTokens={
+              masterInstructions
+                ? estimateMasterInstructionTokens(buildMasterInstructionsBlock(masterInstructions))
+                : 0
+            }
+            onToggleMasterInstructions={onToggleMasterInstructions}
+            onOpenPersonalization={onOpenPersonalization}
           />
 
           {/* Mission Execution Panel (Active Chat · Relevant Docs · Selected Skills · Execution Logs · Artifact States) */}

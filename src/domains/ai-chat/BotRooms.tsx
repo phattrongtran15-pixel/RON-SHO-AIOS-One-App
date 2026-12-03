@@ -37,6 +37,10 @@ import {
   type TeamBotRoomMessage,
 } from '../../core/teamBotRooms';
 import { evaluateFocusFilter } from '../../core/customAgentsSeries';
+import {
+  buildMasterInstructionsBlock,
+  loadMasterInstructions,
+} from '../../core/masterInstructions';
 import type { AppSettings, Project, WorkspacePage } from '../../core/types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
@@ -406,7 +410,8 @@ export const BotRooms: React.FC<BotRoomsProps> = ({
           .filter((p): p is WorkspacePage => Boolean(p))
           .map((p) => ({ title: p.title, excerpt: p.content.slice(0, 600) }));
 
-        const systemInstruction = buildBotTurnSystemPrompt({
+        const masterBlock = buildMasterInstructionsBlock(loadMasterInstructions());
+        const botTurnPrompt = buildBotTurnSystemPrompt({
           bot,
           room: activeRoom,
           roleInTurn,
@@ -414,6 +419,9 @@ export const BotRooms: React.FC<BotRoomsProps> = ({
           handoffMeta,
           sharedDocExcerpts,
         });
+        const systemInstruction = masterBlock
+          ? `${masterBlock}\n\n${botTurnPrompt}`
+          : botTurnPrompt;
 
         const botMsgId = createId('rmsg');
         const placeholder: TeamBotRoomMessage = {

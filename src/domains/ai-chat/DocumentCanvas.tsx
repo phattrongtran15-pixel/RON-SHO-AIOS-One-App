@@ -2344,18 +2344,13 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     updatedAt: Date.now(),
                   });
                   const ownerLearning = extractOwnerLearningCandidate({
-                    source: 'inline_comment',
-                    ownerAction: nextItem.comment,
-                    contextTitle: `${page.title || 'Tài liệu'} · "${nextItem.selectedText.slice(0, 60)}"`,
+                    id: `learn_${Date.now().toString(36)}`,
+                    triggerKind: 'inline_comment',
+                    contextTitle: page.title || 'Tài liệu',
+                    ownerInstruction: nextItem.comment,
+                    excerpt: nextItem.selectedText,
                   });
-                  await db.knowledge_queue.put({
-                    id: ownerLearning.id,
-                    title: ownerLearning.title,
-                    content: ownerLearning.content,
-                    sourceSessionId: page.id,
-                    status: 'pending',
-                    createdAt: Date.now(),
-                  });
+                  await db.knowledge_queue.put(ownerLearning);
                   setCommentExcerptDraft('');
                   setCommentNoteDraft('');
                   onNotify('Đã thêm ghi chú sửa & ghi nhận bài học Owner-Experience vào Hàng chờ Tri thức.');

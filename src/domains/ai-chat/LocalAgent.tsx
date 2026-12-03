@@ -547,9 +547,9 @@ export const LocalAgent: React.FC<LocalAgentProps> = ({
 
     // 0B. V5.1 GDPL Machine Check (GP-02 / GP-04 / GP-07 / GP-09)
     const gdplCheck = runGdplMachineCheck(command, gdplPatterns);
-    if (gdplCheck.blocked) {
-      const topHit = gdplCheck.matches[0];
-      const gdplReason = `[GDPL ${topHit.guardId} · ${topHit.code}] ${topHit.never_rule_vi} (${topHit.reason_vi})`;
+    if (gdplCheck.blocked && gdplCheck.findings.length > 0) {
+      const topHit = gdplCheck.findings[0];
+      const gdplReason = `[GDPL ${topHit.pattern_id}] ${topHit.title_vi}: ${topHit.never_rule_vi}`;
       setLastPreToolAlert({
         command,
         intent: 'destructive',
@@ -569,16 +569,26 @@ export const LocalAgent: React.FC<LocalAgentProps> = ({
         ],
         updatedAt: Date.now(),
       });
-      const blockHash = await computeEvidenceHash(`${command}:${gdplReason}`);
-      await db.gen_automation_runs.put({
-        id: createId('gen'),
-        genNumber: Date.now() % 1000,
-        title: `GDPL chặn lệnh vi phạm ${topHit.guardId}`,
+      const runId = createId('gen');
+      const runTitle = `GDPL chặn lệnh vi phạm ${topHit.pattern_id}`;
+      const blockHash = await computeEvidenceHash({
+        run_id: runId,
+        source: 'local_pc_agent',
         status: 'BLOCKED',
-        machineScore: 100,
-        evidenceSummary: `Đã chặn lệnh "${command}" trước khi chạm Bridge PC.`,
-        evidenceHash: blockHash,
-        guardIds: gdplCheck.matches.map((m) => m.guardId),
+        oracle_passed: false,
+        title: runTitle,
+      });
+      await db.gen_automation_runs.put({
+        run_id: runId,
+        source: 'local_pc_agent',
+        title: runTitle,
+        pillar: 'CORE_INFRA',
+        difficulty_tier: 'D4',
+        status: 'BLOCKED',
+        duration_ms: 12,
+        oracle_passed: false,
+        evidence_hash: blockHash,
+        note: `Đã chặn lệnh "${command}" trước khi chạm Bridge PC (${gdplCheck.findings.map((f) => f.pattern_id).join(', ')}).`,
         createdAt: Date.now(),
       });
       await logAudit({
@@ -587,7 +597,7 @@ export const LocalAgent: React.FC<LocalAgentProps> = ({
         decision: 'denied',
         detail: gdplReason,
       });
-      onNotify(`GDPL (${topHit.guardId}) đã chặn lệnh: ${topHit.never_rule_vi}`);
+      onNotify(`GDPL (${topHit.pattern_id}) đã chặn lệnh: ${topHit.never_rule_vi}`);
       return;
     }
 
@@ -779,16 +789,26 @@ export const LocalAgent: React.FC<LocalAgentProps> = ({
         ],
         updatedAt: Date.now(),
       });
-      const verifiedHash = await computeEvidenceHash(`${command}:${outputText.slice(0, 200)}`);
-      await db.gen_automation_runs.put({
-        id: createId('gen'),
-        genNumber: Date.now() % 1000,
-        title: `Bridge PC thực thi: ${command.slice(0, 48)}`,
+      const verifiedRunId = createId('gen');
+      const verifiedTitle = `Bridge PC thực thi: ${command.slice(0, 48)}`;
+      const verifiedHash = await computeEvidenceHash({
+        run_id: verifiedRunId,
+        source: 'local_pc_agent',
         status: 'VERIFIED',
-        machineScore: 100,
-        evidenceSummary: `Sandbox=${activeTask.sandboxMode} · HMAC verified · ${outputText.slice(0, 120)}`,
-        evidenceHash: verifiedHash,
-        guardIds: ['GP-02', 'GP-09'],
+        oracle_passed: true,
+        title: verifiedTitle,
+      });
+      await db.gen_automation_runs.put({
+        run_id: verifiedRunId,
+        source: 'local_pc_agent',
+        title: verifiedTitle,
+        pillar: 'CORE_INFRA',
+        difficulty_tier: 'D3',
+        status: 'VERIFIED',
+        duration_ms: Math.max(15, Date.now() - now),
+        oracle_passed: true,
+        evidence_hash: verifiedHash,
+        note: `Sandbox=${activeTask.sandboxMode} · HMAC verified · ${outputText.slice(0, 120)}`,
         createdAt: Date.now(),
       });
       await logAudit({
@@ -990,20 +1010,14 @@ export const LocalAgent: React.FC<LocalAgentProps> = ({
     await persistTask(nextTask);
     if (nextActive) {
       const learning = extractOwnerLearningCandidate({
-        source: 'human_takeover',
-        ownerAction:
+        id: createId('learn'),
+        triggerKind: 'human_takeover',
+        contextTitle: activeTask.title,
+        ownerInstruction:
           manualGatePrompt.trim() ||
           `Tiếp quản thủ công tác vụ Local PC Agent "${activeTask.title}"`,
-        contextTitle: activeTask.title,
       });
-      await db.knowledge_queue.put({
-        id: learning.id,
-        title: learning.title,
-        content: learning.content,
-        sourceSessionId: activeTask.id,
-        status: 'pending',
-        createdAt: Date.now(),
-      });
+      await db.knowledge_queue.put(learning);
     }
     onNotify(
       nextActive
@@ -1118,7 +1132,10 @@ export const LocalAgent: React.FC<LocalAgentProps> = ({
 
       {showQrCard && (
         <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/80 px-5 py-3">
-          <QrPairingCard bridgeBaseUrl={settings.bridgeBaseUrl} onNotify={onNotify} />
+          <QrPairingCard
+            bridgeBaseUrl={settings.bridgeBaseUrl}
+            onOpenBridgeSettings={onOpenBridgeSettings}
+          />
         </div>
       )}
 
@@ -1157,7 +1174,7 @@ export const LocalAgent: React.FC<LocalAgentProps> = ({
                   type="button"
                   data-testid="remote-companion-approve-all-btn"
                   disabled={!activeTask || pendingBatchedCount === 0}
-                  onClick={() => void handleResolveBatched('approved')}
+                  onClick={() => void handleResolveBatch('approved')}
                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-[11.5px] font-medium text-white disabled:opacity-40"
                 >
                   <CheckCircle2 className="h-3.5 w-3.5" />
@@ -1167,7 +1184,7 @@ export const LocalAgent: React.FC<LocalAgentProps> = ({
                   type="button"
                   data-testid="remote-companion-reject-all-btn"
                   disabled={!activeTask || pendingBatchedCount === 0}
-                  onClick={() => void handleResolveBatched('rejected')}
+                  onClick={() => void handleResolveBatch('rejected')}
                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-[11.5px] font-medium text-red-400 disabled:opacity-40"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -2276,9 +2293,11 @@ export const LocalAgent: React.FC<LocalAgentProps> = ({
                 {activeTab === 'coding' && (
                   <div className="mx-auto max-w-5xl">
                     <ProCodingWorkbenchPanel
-                      workingDir={activeTask.workingDir}
-                      bridgeConnected={bridgeStatus.connected}
-                      onRunCommand={(cmd) => void executeGuardedCommand({ command: cmd })}
+                      workingDirectory={activeTask.workingDirectory}
+                      bridgeConfigured={bridgeStatus.connected}
+                      onRunBridgeCommand={async (cmd: string) => {
+                        await executeGuardedCommand({ command: cmd });
+                      }}
                       onDispatchAutoFixPrompt={(prompt) => {
                         if (onDispatchAutoFixPrompt) {
                           onDispatchAutoFixPrompt(prompt);
@@ -2294,10 +2313,7 @@ export const LocalAgent: React.FC<LocalAgentProps> = ({
                 {/* V5.2 TAB 8: MULTI-AGENT A2A PROTOCOL & SWARM CONTROL BOARD */}
                 {activeTab === 'a2a' && (
                   <div className="mx-auto max-w-5xl">
-                    <MultiAgentA2ABoard
-                      bridgeBaseUrl={settings.bridgeBaseUrl}
-                      onNotify={onNotify}
-                    />
+                    <MultiAgentA2ABoard onNotify={onNotify} />
                   </div>
                 )}
               </div>

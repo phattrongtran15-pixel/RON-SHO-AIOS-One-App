@@ -78,7 +78,7 @@ export const EmailPasswordAuthPanel: React.FC<EmailPasswordAuthPanelProps> = ({
 
   return (
     <div
-      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4 space-y-3"
+      className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/40 p-4 space-y-3"
       data-testid="email-password-auth-panel"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -101,7 +101,7 @@ export const EmailPasswordAuthPanel: React.FC<EmailPasswordAuthPanelProps> = ({
         )}
       </div>
 
-      <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+      <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5">
         {(
           [
             { id: 'signin', label: 'Đăng nhập' },
@@ -141,7 +141,7 @@ export const EmailPasswordAuthPanel: React.FC<EmailPasswordAuthPanelProps> = ({
               onChange={(e) => setDisplayName(e.target.value)}
               placeholder="VD: Ron · Chủ nhân AIOS"
               data-testid="auth-displayname-input"
-              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
             />
           </div>
         )}
@@ -156,7 +156,7 @@ export const EmailPasswordAuthPanel: React.FC<EmailPasswordAuthPanelProps> = ({
             onChange={(e) => setEmail(e.target.value)}
             placeholder="you@domain.com"
             data-testid="auth-email-input"
-            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+            className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
           />
         </div>
 
@@ -175,7 +175,7 @@ export const EmailPasswordAuthPanel: React.FC<EmailPasswordAuthPanelProps> = ({
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
                 data-testid="auth-password-input"
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] pl-3 pr-10 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-3 pr-10 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
               />
               <button
                 type="button"
@@ -212,7 +212,7 @@ export const EmailPasswordAuthPanel: React.FC<EmailPasswordAuthPanelProps> = ({
             type="submit"
             disabled={busy}
             data-testid="auth-submit-btn"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3.5 py-2 text-[12px] font-medium text-white hover:opacity-95 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3.5 py-2 text-[12px] font-medium text-[var(--btn-primary-fg)] hover:opacity-95 disabled:opacity-50"
           >
             <KeyRound className="w-3.5 h-3.5" />
             {busy
@@ -303,7 +303,7 @@ export const PinLockSettingsCard: React.FC<PinLockSettingsCardProps> = ({
 
   return (
     <div
-      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4 space-y-3"
+      className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/40 p-4 space-y-3"
       data-testid="pin-lock-settings-card"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -323,7 +323,7 @@ export const PinLockSettingsCard: React.FC<PinLockSettingsCardProps> = ({
             className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
               pinRecord?.enabled
                 ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
-                : 'border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                : 'border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-muted)]'
             }`}
             data-testid="pin-lock-status-badge"
           >
@@ -335,7 +335,7 @@ export const PinLockSettingsCard: React.FC<PinLockSettingsCardProps> = ({
               type="button"
               onClick={onLockNow}
               data-testid="pin-lock-now-btn"
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
             >
               <Lock className="w-3.5 h-3.5" />
               Khóa màn hình ngay
@@ -358,7 +358,7 @@ export const PinLockSettingsCard: React.FC<PinLockSettingsCardProps> = ({
               onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
               placeholder="Nhập mã PIN đang dùng"
               data-testid="pin-current-input"
-              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
             />
           </div>
         )}
@@ -376,7 +376,7 @@ export const PinLockSettingsCard: React.FC<PinLockSettingsCardProps> = ({
               onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
               placeholder="VD: 2468"
               data-testid="pin-new-input"
-              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
             />
           </div>
           <div>
@@ -391,7 +391,7 @@ export const PinLockSettingsCard: React.FC<PinLockSettingsCardProps> = ({
               onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
               placeholder="Nhập lại mã PIN"
               data-testid="pin-confirm-input"
-              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-[13px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
             />
           </div>
         </div>
@@ -411,7 +411,7 @@ export const PinLockSettingsCard: React.FC<PinLockSettingsCardProps> = ({
               type="submit"
               disabled={busy || newPin.length < 4}
               data-testid="pin-save-btn"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-white hover:opacity-95 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--btn-primary-fg)] hover:opacity-95 disabled:opacity-50"
             >
               <Lock className="w-3.5 h-3.5" />
               {pinRecord?.enabled ? 'Cập nhật mã PIN' : 'Bật khóa PIN'}
@@ -419,7 +419,7 @@ export const PinLockSettingsCard: React.FC<PinLockSettingsCardProps> = ({
             <button
               type="button"
               onClick={() => setShowDigits((prev) => !prev)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
               {showDigits ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
               {showDigits ? 'Ẩn số' : 'Hiện số'}
@@ -520,10 +520,10 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({
         animate={anim.animate}
         exit={anim.exit}
         transition={anim.transition}
-        className="w-full max-w-sm rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-2xl space-y-5"
+        className="w-full max-w-sm rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-6 shadow-2xl space-y-5"
       >
         <div className="text-center space-y-1.5">
-          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--accent)]/15 text-[var(--accent)]">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--accent-primary)]/15 text-[var(--accent-primary)]">
             <Lock className="w-5 h-5" />
           </div>
           <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
@@ -561,7 +561,7 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({
             }}
             placeholder="Nhập mã PIN..."
             data-testid="pin-unlock-input"
-            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-center text-[15px] tracking-[0.35em] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+            className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-center text-[15px] tracking-[0.35em] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-primary)]"
           />
 
           <div className="grid grid-cols-3 gap-2">
@@ -570,7 +570,7 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({
                 key={d}
                 type="button"
                 onClick={() => handleDigit(d)}
-                className="h-11 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-[15px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] active:scale-95 transition"
+                className="h-11 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 text-[15px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] active:scale-95 transition"
               >
                 {d}
               </button>
@@ -578,21 +578,21 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({
             <button
               type="button"
               onClick={() => setPinInput('')}
-              className="h-11 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+              className="h-11 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/30 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
             >
               Xóa
             </button>
             <button
               type="button"
               onClick={() => handleDigit('0')}
-              className="h-11 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-[15px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] active:scale-95 transition"
+              className="h-11 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 text-[15px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] active:scale-95 transition"
             >
               0
             </button>
             <button
               type="button"
               onClick={() => setPinInput((prev) => prev.slice(0, -1))}
-              className="h-11 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+              className="h-11 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/30 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
             >
               ⌫
             </button>
@@ -611,7 +611,7 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({
             type="submit"
             disabled={checking || pinInput.length < 4}
             data-testid="pin-unlock-submit-btn"
-            className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-[13px] font-medium text-white hover:opacity-95 disabled:opacity-50"
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--btn-primary-bg)] px-4 py-2.5 text-[13px] font-medium text-[var(--btn-primary-fg)] hover:opacity-95 disabled:opacity-50"
           >
             <Unlock className="w-4 h-4" />
             {checking ? 'Đang kiểm tra...' : 'Mở khóa ứng dụng'}

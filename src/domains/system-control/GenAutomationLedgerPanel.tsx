@@ -65,7 +65,7 @@ export const GenAutomationLedgerPanel: React.FC<GenAutomationLedgerPanelProps> =
       // Scan active triggers & hooks against all enabled GDPL patterns
       const combinedSurface = [
         ...triggers.map((t) => `${t.name} ${t.url} ${t.headersJson} ${t.bodyJson}`),
-        ...hooks.map((h) => `${h.name} ${h.commandPattern} ${h.message}`),
+        ...hooks.map((h) => `${h.name} ${h.pattern} ${h.message}`),
       ].join('\n');
 
       const check = runGdplMachineCheck(combinedSurface, patterns);

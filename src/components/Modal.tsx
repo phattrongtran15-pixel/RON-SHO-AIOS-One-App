@@ -41,7 +41,7 @@ export const Modal: React.FC<ModalProps> = ({
     <motion.div
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
-      transition={{ duration: modalMotion.enabled ? 0.14 : 0 }}
+      transition={{ duration: prefersReducedMotion ? 0 : 0.14 }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();

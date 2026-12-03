@@ -59,6 +59,7 @@ import type {
 import { usePWAInstall } from '../../core/usePWAInstall';
 import { EmailPasswordAuthPanel, PinLockSettingsCard } from '../../components/AuthPinLockControls';
 import { MasterInstructionsStudio } from '../../components/MasterInstructionsStudio';
+import { MobileNativeSettings } from '../../components/MobileNativeSettings';
 import { QrPairingCard } from '../../components/QrPairingCard';
 
 export type SettingsModalTab =
@@ -406,7 +407,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex h-full w-full max-w-5xl flex-col overflow-hidden border border-[var(--border-hairline)] bg-[var(--bg-canvas)] shadow-[var(--shadow-popover)] sm:h-[86vh] sm:rounded-2xl md:flex-row">
+      <input
+        ref={importInputRef}
+        type="file"
+        accept="application/json"
+        className="hidden"
+        onChange={(e) => void handleImportJson(e)}
+      />
+
+      {/* NATIVE MOBILE SETTINGS (<= 768px · Thumb-zone bottom Search + Round Back/Info Header) */}
+      <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)] md:hidden">
+        <MobileNativeSettings
+          settings={settings}
+          authUser={authUser}
+          serverGeminiConfigured={serverGeminiConfigured}
+          auditLogs={auditLogs}
+          storageStats={storageStats}
+          masterInstructions={masterInstructions}
+          onMasterInstructionsChange={onMasterInstructionsChange}
+          pinRecord={pinRecord}
+          onPinRecordChange={onPinRecordChange}
+          onLockNow={onLockNow}
+          onSignInGoogle={onSignInGoogle}
+          onSignOutGoogle={onSignOutGoogle}
+          onExportJson={handleExportJson}
+          onTriggerImportJson={() => importInputRef.current?.click()}
+          onClose={onClose}
+          onNotify={onNotify}
+          initialSubSection={initialTab === 'personalization' ? 'personalization' : null}
+        />
+      </div>
+
+      {/* DESKTOP SETTINGS PRO (2-Column Layout >= 768px) */}
+      <div className="hidden h-full w-full max-w-5xl flex-col overflow-hidden border border-[var(--border-hairline)] bg-[var(--bg-canvas)] shadow-[var(--shadow-popover)] sm:h-[86vh] sm:rounded-2xl md:flex md:flex-row">
         {/* LEFT NAVIGATION COLUMN */}
         <aside className="flex shrink-0 flex-col border-b border-[var(--border-hairline)] bg-[var(--bg-chrome)] md:w-[270px] md:border-b-0 md:border-r">
           {/* Top-left Clear Back Button */}
@@ -1213,7 +1246,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   {/* Safe Origin-Only QR Pairing for Mobile Remote */}
                   <div className="pt-2">
-                    <QrPairingCard bridgeBaseUrl={settings.bridgeBaseUrl} onNotify={onNotify} />
+                    <QrPairingCard bridgeBaseUrl={settings.bridgeBaseUrl} />
                   </div>
                 </section>
 
@@ -1298,11 +1331,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 {/* V5.1 Email & Password Auth Gate + Local SHA-256 PIN Lock */}
                 <section className="space-y-4 border-b border-[var(--border-hairline)] pb-6">
-                  <EmailPasswordAuthPanel currentUser={authUser} onNotify={onNotify} />
+                  <EmailPasswordAuthPanel currentUser={authUser} onSuccessMessage={onNotify} />
                   <PinLockSettingsCard
                     pinRecord={pinRecord}
                     onPinRecordChange={(rec) => onPinRecordChange?.(rec)}
-                    onLockNow={onLockNow}
+                    onLockNow={() => onLockNow?.()}
                     onNotify={onNotify}
                   />
                 </section>

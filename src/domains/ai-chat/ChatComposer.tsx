@@ -22,7 +22,7 @@ import {
   UserCog,
   X,
 } from 'lucide-react';
-import { GEMINI_MODELS, streamChatReply, transcribeAudioFile } from '../../core/aiGateway';
+import { GEMINI_MODELS, streamAiResponse, transcribeAudioFile } from '../../core/aiGateway';
 import { createId, db, logAudit } from '../../core/db';
 import { filterSlashCommands } from '../../core/logic';
 import { extractTextFromFile, readFileAsDataUrl } from '../../core/pdfExtract';
@@ -466,21 +466,21 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       void (async () => {
         try {
           let acc = '';
-          const res = await streamChatReply({
+          const replyText = await streamAiResponse({
             settings,
-            modelOverride: model,
+            model,
             systemInstruction:
               'Bạn đang trả lời trong luồng phụ /btw (Side Inquiry). Hãy trả lời siêu gọn, trực diện bằng tiếng Việt trong 2-4 dòng, không làm loãng luồng chat chính.',
             messages: [
               {
                 id: 'btw_q',
-                sessionId: sessionId ?? 'btw',
                 role: 'user',
                 content: question,
                 createdAt: Date.now(),
               },
             ],
-            webSearch: false,
+            enableWebSearch: false,
+            enableTools: false,
             onChunk: (chunk) => {
               acc += chunk;
               setBtwThread((prev) => (prev ? { ...prev, answer: acc, loading: true } : null));
@@ -488,7 +488,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           });
           setBtwThread({
             question,
-            answer: res.text.trim() || acc.trim() || 'Đã tiếp nhận câu hỏi bên lề (/btw).',
+            answer: replyText.trim() || acc.trim() || 'Đã tiếp nhận câu hỏi bên lề (/btw).',
             loading: false,
           });
         } catch (err) {

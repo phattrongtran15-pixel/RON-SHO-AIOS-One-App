@@ -6,6 +6,8 @@ export type WorkspaceRole = 'owner' | 'manager' | 'member';
 
 export type ChatWorkspaceView =
   | 'chat'
+  | 'companion'
+  | 'mobile_more'
   | 'document'
   | 'bot_rooms'
   | 'local_agent'
