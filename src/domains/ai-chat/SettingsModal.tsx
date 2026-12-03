@@ -26,7 +26,6 @@ import {
 } from 'lucide-react';
 import {
   GEMINI_MODELS,
-  pingBridgeHealth,
   pingOllamaHealth,
 } from '../../core/aiGateway';
 import { db, exportAllData, importAllData, type FullBackupPayload } from '../../core/db';
@@ -40,6 +39,12 @@ import {
   type SidebarSectionId,
 } from '../../core/sidebarLayout';
 import { computeUsageQuotaSnapshot } from '../../core/securityGovernanceV5';
+import {
+  FALLBACK_MODEL_CHAIN,
+  loadAutoFallbackConfig,
+  saveAutoFallbackConfig,
+  type AutoFallbackConfig,
+} from '../../core/smartOperations';
 import type {
   AccentPresetId,
   AppSettings,
@@ -58,6 +63,7 @@ import type {
 } from '../../core/types';
 import { usePWAInstall } from '../../core/usePWAInstall';
 import { EmailPasswordAuthPanel, PinLockSettingsCard } from '../../components/AuthPinLockControls';
+import { BridgeConnectorSettingsCard } from '../../components/BridgeConnectorSettingsCard';
 import { MasterInstructionsStudio } from '../../components/MasterInstructionsStudio';
 import { MobileNativeSettings } from '../../components/MobileNativeSettings';
 import { QrPairingCard } from '../../components/QrPairingCard';
@@ -92,7 +98,9 @@ interface SettingsModalProps {
   onSignInGoogle: () => Promise<void>;
   onSignOutGoogle: () => Promise<void>;
   auditLogs: AuditLog[];
-  onBridgeStatusChange: (connected: boolean) => void;
+  bridgeConnected?: boolean | null;
+  bridgeLastSyncedAt?: number | null;
+  onBridgeStatusChange: (connected: boolean, syncedAt?: number | null) => void;
   onNotify: (msg: string) => void;
   masterInstructions?: MasterInstructionsConfig;
   onMasterInstructionsChange?: (next: MasterInstructionsConfig) => void;
@@ -197,6 +205,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSignInGoogle,
   onSignOutGoogle,
   auditLogs,
+  bridgeConnected = null,
+  bridgeLastSyncedAt = null,
   onBridgeStatusChange,
   onNotify,
   masterInstructions,
@@ -207,12 +217,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [tab, setTab] = useState<CanonicalSettingsTab>(() => normalizeTab(initialTab));
   const [searchQuery, setSearchQuery] = useState('');
-  const [bridgeStatusMsg, setBridgeStatusMsg] = useState('');
-  const [bridgeChecking, setBridgeChecking] = useState(false);
   const [ollamaStatusMsg, setOllamaStatusMsg] = useState('');
   const [ollamaChecking, setOllamaChecking] = useState(false);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
+  const [fallbackConfig, setFallbackConfig] = useState<AutoFallbackConfig>(() =>
+    loadAutoFallbackConfig(),
+  );
+
+  const updateFallbackConfig = (patch: Partial<AutoFallbackConfig>) => {
+    setFallbackConfig((prev) => {
+      const next = { ...prev, ...patch };
+      saveAutoFallbackConfig(next);
+      return next;
+    });
+  };
   const importInputRef = useRef<HTMLInputElement>(null);
   const shortcutsRef = useRef<HTMLDivElement>(null);
 
@@ -267,15 +286,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             ? 'dark'
             : 'light';
     await updateSettings({ surfaceTheme, theme: resolvedTheme });
-  };
-
-  const handleTestBridge = async () => {
-    setBridgeChecking(true);
-    setBridgeStatusMsg('Đang kiểm tra /api/v2/chatbot/health…');
-    const result = await pingBridgeHealth(settings.bridgeBaseUrl, settings.bridgeToken);
-    setBridgeChecking(false);
-    setBridgeStatusMsg(result.message);
-    onBridgeStatusChange(result.connected);
   };
 
   const handleTestOllama = async () => {
@@ -1117,6 +1127,89 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     </div>
                   </div>
+
+                  {/* Auto-Fallback & 503 Test Controls */}
+                  <div
+                    data-testid="settings-auto-fallback-card"
+                    className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-semibold text-[var(--text-primary)]">
+                          Tự động chuyển Model dự phòng khi lỗi 503 / 429 (Auto-Fallback)
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          Không hiển thị JSON lỗi thô; tự đếm ngược 4 giây và giữ nguyên prompt gốc để không đứt mạch tạo Artifact.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid="settings-auto-fallback-toggle"
+                        onClick={() => {
+                          updateFallbackConfig({ enabled: !fallbackConfig.enabled });
+                          onNotify(
+                            !fallbackConfig.enabled
+                              ? 'Đã bật Auto-Fallback khi model chính quá tải.'
+                              : 'Đã tắt tự động chuyển model dự phòng.',
+                          );
+                        }}
+                        className={`min-h-[30px] rounded-lg border px-3 py-1 text-[11px] font-semibold transition-colors ${
+                          fallbackConfig.enabled
+                            ? 'border-emerald-500/45 bg-emerald-950/50 text-emerald-300'
+                            : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-muted)]'
+                        }`}
+                      >
+                        {fallbackConfig.enabled ? 'Đang bật (4s)' : 'Đang tắt'}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                          Model dự phòng ưu tiên
+                        </label>
+                        <select
+                          data-testid="settings-fallback-model-select"
+                          value={fallbackConfig.preferredFallbackModel}
+                          onChange={(e) =>
+                            updateFallbackConfig({ preferredFallbackModel: e.target.value })
+                          }
+                          className="mt-1 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                        >
+                          {FALLBACK_MODEL_CHAIN.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex flex-col justify-end">
+                        <button
+                          type="button"
+                          data-testid="settings-simulate-503-toggle"
+                          onClick={() => {
+                            const nextVal = !fallbackConfig.simulate503NextTurn;
+                            updateFallbackConfig({ simulate503NextTurn: nextVal });
+                            onNotify(
+                              nextVal
+                                ? 'Đã bật giả lập lỗi 503 cho lượt gửi tin nhắn kế tiếp để kiểm chứng Auto-Fallback.'
+                                : 'Đã tắt giả lập lỗi 503.',
+                            );
+                          }}
+                          className={`min-h-[34px] w-full rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                            fallbackConfig.simulate503NextTurn
+                              ? 'border-rose-500/55 bg-[#2a1518] text-rose-200'
+                              : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {fallbackConfig.simulate503NextTurn
+                            ? 'Đang bật: Giả lập 503 ở lượt gửi tiếp theo'
+                            : 'Bật giả lập test lỗi 503 (Auto-Fallback)'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 </section>
 
                 {/* Environment-Scoped Permissions */}
@@ -1182,36 +1275,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                     Kết nối RON-SHO Bridge PC &amp; Ollama Local
                   </h3>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <input
-                      type="url"
-                      value={settings.bridgeBaseUrl}
-                      onChange={(e) => void updateSettings({ bridgeBaseUrl: e.target.value })}
-                      placeholder="Bridge URL (VD: http://localhost:8080)"
-                      className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
-                    />
-                    <input
-                      type="password"
-                      value={settings.bridgeToken}
-                      onChange={(e) => void updateSettings({ bridgeToken: e.target.value })}
-                      placeholder="X-RON-BRIDGE-TOKEN"
-                      className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
-                    />
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={bridgeChecking}
-                      onClick={() => void handleTestBridge()}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${bridgeChecking ? 'animate-spin' : ''}`} />
-                      <span>Kiểm tra Bridge PC</span>
-                    </button>
-                    {bridgeStatusMsg && (
-                      <span className="text-xs text-[var(--text-secondary)]">{bridgeStatusMsg}</span>
-                    )}
-                  </div>
+                  <BridgeConnectorSettingsCard
+                    bridgeBaseUrl={settings.bridgeBaseUrl}
+                    bridgeToken={settings.bridgeToken}
+                    bridgeConnected={bridgeConnected}
+                    bridgeLastSyncedAt={bridgeLastSyncedAt}
+                    onUpdateBridge={(patch) => updateSettings(patch)}
+                    onBridgeStatusChange={onBridgeStatusChange}
+                    onNotify={onNotify}
+                  />
 
                   <div className="grid grid-cols-1 gap-3 pt-2 sm:grid-cols-2">
                     <input

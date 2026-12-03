@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
 import {
   Camera,
   CameraOff,
+  Cpu,
   Mic,
   MicOff,
   Monitor,
@@ -11,8 +13,17 @@ import {
   Send,
   Volume2,
 } from 'lucide-react';
-import { db } from '../../core/db';
-import type { AppSettings } from '../../core/types';
+import {
+  applyJobControlTransition,
+  buildLiveSessionEvolutionRun,
+  detectLiveArtifactCommand,
+  dispatchWorkerJob,
+} from '../../core/bridgeLiveClient';
+import { createId, db, logAudit } from '../../core/db';
+import { computeEvidenceHash } from '../../core/genAutomationLedger';
+import type { AppSettings, ArtifactItem } from '../../core/types';
+import type { BridgeJobStreamEvent, BridgeWorkerJob } from '../../types/bridgeContract';
+import { LiveParallelStudioPanel } from './LiveParallelStudioPanel';
 
 interface TranscriptTurn {
   role: 'user' | 'assistant';
@@ -22,6 +33,7 @@ interface TranscriptTurn {
 interface LiveVoiceOverlayProps {
   open: boolean;
   settings: AppSettings;
+  bridgeConnected?: boolean | null;
   systemInstruction: string;
   onCloseAndSave: (turns: TranscriptTurn[]) => void;
 }
@@ -60,6 +72,7 @@ function base64Pcm16ToFloat32(base64: string): Float32Array<ArrayBuffer> {
 export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
   open,
   settings,
+  bridgeConnected = null,
   systemInstruction,
   onCloseAndSave,
 }) => {
@@ -74,6 +87,23 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
   const [liveAiCaption, setLiveAiCaption] = useState('');
   const [textTurnInput, setTextTurnInput] = useState('');
   const [audioLevel, setAudioLevel] = useState(0);
+  const [parallelPanelOpen, setParallelPanelOpen] = useState(true);
+  const [workerJobs, setWorkerJobs] = useState<BridgeWorkerJob[]>([]);
+  const [jobTitleInput, setJobTitleInput] = useState('');
+  const [sseConnected, setSseConnected] = useState(false);
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+
+  const allArtifacts = useLiveQuery(() => db.artifacts.orderBy('updatedAt').reverse().toArray(), []) ?? [];
+  const liveArtifact: ArtifactItem | null =
+    allArtifacts.find((a) => a.id === selectedArtifactId) ?? allArtifacts[0] ?? null;
+
+  const sessionStartedAtRef = useRef<number>(Date.now());
+  const appliedDraftJobsRef = useRef<Set<string>>(new Set());
+  const generatedArtifactTitlesRef = useRef<Set<string>>(new Set());
+  const workerJobsRef = useRef<BridgeWorkerJob[]>([]);
+  const artifactWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const dispatchingParallelRef = useRef<boolean>(false);
+  const busyJobIdsRef = useRef<Set<string>>(new Set());
 
   const wsRef = useRef<WebSocket | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
@@ -90,12 +120,263 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
   const aiBufRef = useRef('');
 
   useEffect(() => {
+    workerJobsRef.current = workerJobs;
+  }, [workerJobs]);
+
+  useEffect(() => {
+    if (open) {
+      sessionStartedAtRef.current = Date.now();
+    }
+  }, [open]);
+
+  useEffect(() => {
     setSelectedVoice(settings.liveVoiceName || 'Zephyr');
   }, [settings.liveVoiceName]);
 
   useEffect(() => {
     mutedRef.current = muted;
   }, [muted]);
+
+  const upsertLiveDraftArtifact = (job: BridgeWorkerJob) => {
+    if (!job.artifactDraftContent || appliedDraftJobsRef.current.has(job.jobId)) return;
+    appliedDraftJobsRef.current.add(job.jobId);
+    const draftContent = job.artifactDraftContent;
+
+    // Serialize Dexie artifact updates through a Promise chain mutex so 2 concurrent workers
+    // finishing together produce distinct v2 and v3 versions without overwriting each other.
+    artifactWriteQueueRef.current = artifactWriteQueueRef.current
+      .then(async () => {
+        const existing = job.artifactId ? await db.artifacts.get(job.artifactId) : null;
+        const now = Date.now();
+        if (existing) {
+          const nextVersion = existing.currentVersion + 1;
+          const updated: ArtifactItem = {
+            ...existing,
+            currentVersion: nextVersion,
+            versions: [
+              ...existing.versions,
+              {
+                version: nextVersion,
+                content: draftContent,
+                createdAt: now,
+                note: `Live Studio Worker ${job.workerId} (${job.jobId})`,
+              },
+            ],
+            verificationState: 'UNKNOWN',
+            acceptedByHuman: false,
+            authorityReceipt: null,
+            updatedAt: now,
+          };
+          await db.artifacts.put(updated);
+          setSelectedArtifactId(updated.id);
+          generatedArtifactTitlesRef.current.add(`${updated.title} v${nextVersion}`);
+          return;
+        }
+
+        const newId = createId('art_live');
+        const created: ArtifactItem = {
+          id: newId,
+          sessionId: 'live_parallel_studio',
+          messageId: job.jobId,
+          title: job.title,
+          kind: 'markdown',
+          artifactCategory: 'document',
+          language: 'markdown',
+          versions: [
+            {
+              version: 1,
+              content: draftContent,
+              createdAt: now,
+              note: `Tạo song song từ Parallel Live Studio (${job.workerId})`,
+            },
+          ],
+          currentVersion: 1,
+          verificationState: 'UNKNOWN',
+          acceptedByHuman: false,
+          authorityReceipt: null,
+          workId: job.workId,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await db.artifacts.put(created);
+        setSelectedArtifactId(created.id);
+        generatedArtifactTitlesRef.current.add(`${created.title} v1`);
+      })
+      .catch(() => {
+        appliedDraftJobsRef.current.delete(job.jobId);
+      });
+  };
+
+  // Phase 3: Parallel Async Worker Pool SSE stream (/api/v2/jobs/stream) with exponential backoff reconnect
+  useEffect(() => {
+    if (!open) return;
+    let es: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let retryMs = 1500;
+    let disposed = false;
+
+    const syncSnapshot = async () => {
+      try {
+        const res = await fetch('/api/v2/jobs');
+        if (!res.ok || disposed) return;
+        const data = (await res.json()) as { jobs?: BridgeWorkerJob[] };
+        if (Array.isArray(data.jobs)) {
+          setWorkerJobs(data.jobs.slice(0, 14));
+          for (const j of data.jobs) {
+            if (j.artifactDraftContent) upsertLiveDraftArtifact(j);
+          }
+        }
+      } catch {
+        // ignore offline
+      }
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      try {
+        es = new EventSource('/api/v2/jobs/stream');
+        es.onopen = () => {
+          if (disposed) return;
+          retryMs = 1500;
+          setSseConnected(true);
+        };
+        es.onmessage = (ev) => {
+          if (disposed) return;
+          try {
+            const payload = JSON.parse(ev.data) as BridgeJobStreamEvent;
+            if (payload.type === 'snapshot' && Array.isArray(payload.jobs)) {
+              setWorkerJobs(payload.jobs.slice(0, 14));
+            } else if (payload.job) {
+              const incoming = payload.job;
+              setWorkerJobs((prev) => {
+                const exists = prev.some((j) => j.jobId === incoming.jobId);
+                return exists
+                  ? prev.map((j) => (j.jobId === incoming.jobId ? incoming : j))
+                  : [incoming, ...prev].slice(0, 14);
+              });
+              if (incoming.artifactDraftContent) {
+                upsertLiveDraftArtifact(incoming);
+              }
+            }
+          } catch {
+            // ignore malformed SSE event
+          }
+        };
+        es.onerror = () => {
+          if (disposed) return;
+          setSseConnected(false);
+          es?.close();
+          es = null;
+          if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+          const delay = retryMs;
+          retryMs = Math.min(12000, retryMs * 2);
+          reconnectTimer = window.setTimeout(() => {
+            void syncSnapshot();
+            connect();
+          }, delay);
+        };
+      } catch {
+        setSseConnected(false);
+      }
+    };
+
+    connect();
+    return () => {
+      disposed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      es?.close();
+    };
+  }, [open]);
+
+  const dispatchParallelArtifactJob = async (
+    title: string,
+    kind: 'artifact_build' | 'code_analysis' | 'mcp_tool' | 'live_voice_task' = 'artifact_build',
+  ) => {
+    const created = await dispatchWorkerJob(
+      {
+        title,
+        kind,
+        artifactId: liveArtifact?.id,
+        workerHint: 'worker_parallel_voice_1',
+        stepLabels: [
+          'Nhận lệnh Live & lập kế hoạch (Plan)',
+          'Cập nhật bản nháp Artifact song song (Execute)',
+          'Chốt checkpoint chờ kiểm định GP-07 (Rewind)',
+        ],
+      },
+      {
+        baseUrl: settings.bridgeBaseUrl,
+        token: settings.bridgeToken,
+        connected: bridgeConnected,
+      },
+    );
+    setWorkerJobs((prev) => [created, ...prev.filter((j) => j.jobId !== created.jobId)]);
+    return created;
+  };
+
+  const handleDispatchParallelJob = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (dispatchingParallelRef.current) return;
+    dispatchingParallelRef.current = true;
+    const title = jobTitleInput.trim() || 'Cập nhật Dashboard KPI song song từ Live Studio';
+    setJobTitleInput('');
+    const cmd = detectLiveArtifactCommand(title);
+    turnsRef.current = [
+      ...turnsRef.current,
+      { role: 'user', text: title },
+      {
+        role: 'assistant',
+        text:
+          cmd.ackReply ||
+          `Đã nhận lệnh "${title}" — đang chạy ngầm trên Async Worker Pool và cập nhật Live Artifact Canvas.`,
+      },
+    ];
+    setTurns([...turnsRef.current]);
+    try {
+      await dispatchParallelArtifactJob(title, cmd.kind);
+    } finally {
+      dispatchingParallelRef.current = false;
+    }
+  };
+
+  const handleControlJob = async (
+    job: BridgeWorkerJob,
+    action: 'pause' | 'resume' | 'checkpoint' | 'handoff',
+  ) => {
+    if (busyJobIdsRef.current.has(job.jobId)) return;
+    busyJobIdsRef.current.add(job.jobId);
+    const endpoint =
+      action === 'pause' || action === 'resume'
+        ? `/api/v2/jobs/${encodeURIComponent(job.jobId)}/pause`
+        : action === 'checkpoint'
+          ? `/api/v2/jobs/${encodeURIComponent(job.jobId)}/checkpoint`
+          : `/api/v2/jobs/${encodeURIComponent(job.jobId)}/handoff`;
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action,
+          nextWorkerId: `worker_recovery_${job.handoffCount + 2}`,
+          reason: 'Chuyển giao Checkpoint Recovery từ Parallel Live Studio',
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { job?: BridgeWorkerJob };
+        if (data.job) {
+          setWorkerJobs((prev) => prev.map((j) => (j.jobId === data.job!.jobId ? data.job! : j)));
+          return;
+        }
+      }
+      const localUpdated = applyJobControlTransition(job, action);
+      setWorkerJobs((prev) => prev.map((j) => (j.jobId === localUpdated.jobId ? localUpdated : j)));
+    } catch {
+      const localUpdated = applyJobControlTransition(job, action);
+      setWorkerJobs((prev) => prev.map((j) => (j.jobId === localUpdated.jobId ? localUpdated : j)));
+    } finally {
+      busyJobIdsRef.current.delete(job.jobId);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -246,10 +527,15 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
             setLiveAiCaption(aiBufRef.current);
           } else if (msg.type === 'turnComplete') {
             const appended: TranscriptTurn[] = [];
-            if (userBufRef.current.trim()) {
-              appended.push({ role: 'user', text: userBufRef.current.trim() });
+            const spokenUserText = userBufRef.current.trim();
+            if (spokenUserText) {
+              appended.push({ role: 'user', text: spokenUserText });
               userBufRef.current = '';
               setLiveUserCaption('');
+              const voiceCmd = detectLiveArtifactCommand(spokenUserText);
+              if (voiceCmd.isArtifactCommand) {
+                void dispatchParallelArtifactJob(voiceCmd.suggestedTitle, voiceCmd.kind);
+              }
             }
             if (aiBufRef.current.trim()) {
               appended.push({ role: 'assistant', text: aiBufRef.current.trim() });
@@ -390,19 +676,28 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
   const handleSendTextTurn = (e: React.FormEvent) => {
     e.preventDefault();
     const text = textTurnInput.trim();
-    const ws = wsRef.current;
-    if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!text) return;
 
-    if (outputCtxRef.current?.state === 'suspended') {
-      void outputCtxRef.current.resume().catch(() => {});
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      if (outputCtxRef.current?.state === 'suspended') {
+        void outputCtxRef.current.resume().catch(() => {});
+      }
+      ws.send(JSON.stringify({ type: 'text', text }));
     }
-    ws.send(JSON.stringify({ type: 'text', text }));
-    turnsRef.current = [...turnsRef.current, { role: 'user', text }];
-    setTurns([...turnsRef.current]);
+
+    const cmd = detectLiveArtifactCommand(text);
+    const nextTurns: TranscriptTurn[] = [...turnsRef.current, { role: 'user', text }];
+    if (cmd.isArtifactCommand) {
+      nextTurns.push({ role: 'assistant', text: cmd.ackReply });
+      void dispatchParallelArtifactJob(cmd.suggestedTitle, cmd.kind);
+    }
+    turnsRef.current = nextTurns;
+    setTurns([...nextTurns]);
     setTextTurnInput('');
   };
 
-  const handleHangup = () => {
+  const handleHangup = async () => {
     const finalTurns = [...turnsRef.current];
     if (userBufRef.current.trim()) {
       finalTurns.push({ role: 'user', text: userBufRef.current.trim() });
@@ -410,7 +705,50 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
     if (aiBufRef.current.trim()) {
       finalTurns.push({ role: 'assistant', text: aiBufRef.current.trim() });
     }
+
+    const jobsSnapshot = [...workerJobsRef.current];
+    const artifactTitles = Array.from(generatedArtifactTitlesRef.current);
+    const durationMs = Math.max(1000, Date.now() - sessionStartedAtRef.current);
+
     cleanupMediaAndSocket();
+
+    // Phase 3: Auto-save voice session summary + generated Artifacts/Jobs into Evolution Ledger (GP-07 HOLD)
+    if (finalTurns.length > 0 || jobsSnapshot.length > 0) {
+      const runId = createId('live_evo');
+      const summaryTitle = `Live Voice Studio (${finalTurns.length} lượt thoại · ${jobsSnapshot.length} worker jobs)`;
+      try {
+        let hash = `live_${Date.now().toString(16)}`;
+        try {
+          hash = await computeEvidenceHash({
+            run_id: runId,
+            source: 'routine_bot',
+            status: 'HOLD',
+            oracle_passed: false,
+            title: summaryTitle,
+          });
+        } catch {
+          // fallback deterministic hash when subtle crypto is unavailable
+        }
+        const ledgerEntry = buildLiveSessionEvolutionRun({
+          runId,
+          turnsCount: finalTurns.length,
+          jobsCount: jobsSnapshot.length,
+          artifactTitles,
+          durationMs,
+          evidenceHash: hash,
+        });
+        await db.gen_automation_runs.put(ledgerEntry);
+        await logAudit({
+          action: 'live_studio_evolution_saved',
+          target: summaryTitle,
+          decision: 'executed',
+          detail: `Lưu phiên Parallel Live Studio vào Evolution Ledger (status: HOLD chờ kiểm định GP-07).`,
+        });
+      } catch {
+        // non-fatal ledger persistence error
+      }
+    }
+
     onCloseAndSave(finalTurns);
   };
 
@@ -444,6 +782,20 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
         </div>
 
         <div className="flex items-center gap-3">
+          <button
+            type="button"
+            data-testid="live-parallel-worker-toggle"
+            onClick={() => setParallelPanelOpen((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+              parallelPanelOpen
+                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                : 'border-white/15 bg-white/5 text-neutral-300 hover:bg-white/10'
+            }`}
+          >
+            <Cpu className="h-3.5 w-3.5" />
+            <span>Worker Song Song ({workerJobs.length})</span>
+          </button>
+
           <label className="inline-flex items-center gap-1.5 text-xs text-neutral-400">
             <Volume2 className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span className="sr-only">Chọn giọng nói Gemini Live</span>
@@ -471,90 +823,93 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
         </div>
       </div>
 
-      {/* Center visualizer + optional video preview + live Vietnamese captions */}
-      <div className="flex flex-1 flex-col items-center justify-center gap-6 px-6">
-        {videoMode !== 'off' ? (
-          <div className="w-full max-w-md overflow-hidden rounded-2xl border border-white/10 bg-black">
-            <video
-              ref={videoElRef}
-              muted
-              playsInline
-              className="aspect-video w-full object-cover"
-            />
-          </div>
-        ) : (
-          <div className="relative flex h-36 w-36 items-center justify-center">
-            <div
-              className="absolute inset-0 rounded-full border border-white/15 transition-transform duration-150"
-              style={{ transform: `scale(${1 + audioLevel * 0.35})` }}
-            />
-            <div
-              className="flex h-24 w-24 items-center justify-center rounded-full border border-white/20 bg-white/5 transition-transform duration-150"
-              style={{ transform: `scale(${1 + audioLevel * 0.15})` }}
-            >
-              <span className="text-xl font-semibold tracking-tight text-white">RS</span>
+      {/* Main Split-Screen: Left Live Voice + Right Parallel Async Worker Pool (SSE) */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+        {/* Center visualizer + optional video preview + live Vietnamese captions */}
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-6 overflow-y-auto px-6 py-4">
+          {videoMode !== 'off' ? (
+            <div className="w-full max-w-md overflow-hidden rounded-2xl border border-white/10 bg-black">
+              <video
+                ref={videoElRef}
+                muted
+                playsInline
+                className="aspect-video w-full object-cover"
+              />
             </div>
-          </div>
-        )}
-
-        <div className="w-full max-w-xl text-center">
-          <div className="flex flex-wrap items-center justify-center gap-2.5">
-            <p
-              className={`text-sm ${
-                status === 'error' ? 'text-amber-400' : 'text-neutral-300'
-              }`}
-            >
-              {statusText}
-            </p>
-            {status === 'error' && (
-              <button
-                type="button"
-                onClick={() => setReconnectNonce((n) => n + 1)}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/20"
+          ) : (
+            <div className="relative flex h-36 w-36 items-center justify-center">
+              <div
+                className="absolute inset-0 rounded-full border border-white/15 transition-transform duration-150"
+                style={{ transform: `scale(${1 + audioLevel * 0.35})` }}
+              />
+              <div
+                className="flex h-24 w-24 items-center justify-center rounded-full border border-white/20 bg-white/5 transition-transform duration-150"
+                style={{ transform: `scale(${1 + audioLevel * 0.15})` }}
               >
-                <RefreshCw className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                <span>Thử lại</span>
-              </button>
-            )}
-          </div>
-
-          {(liveUserCaption || liveAiCaption || turns.length > 0) && (
-            <div className="mt-5 max-h-44 space-y-2 overflow-y-auto rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3 text-left text-xs">
-              {turns.slice(-6).map((t, i) => (
-                <div key={i} className="leading-relaxed">
-                  <span className="mr-2 font-medium text-neutral-400">
-                    {t.role === 'user' ? 'Bạn:' : 'AI:'}
-                  </span>
-                  <span className="text-neutral-200">{t.text}</span>
-                </div>
-              ))}
-              {liveUserCaption && (
-                <div className="leading-relaxed text-neutral-300">
-                  <span className="mr-2 font-medium text-neutral-400">Bạn:</span>
-                  {liveUserCaption}
-                </div>
-              )}
-              {liveAiCaption && (
-                <div className="leading-relaxed text-white">
-                  <span className="mr-2 font-medium text-neutral-400">AI:</span>
-                  {liveAiCaption}
-                </div>
-              )}
+                <span className="text-xl font-semibold tracking-tight text-white">RS</span>
+              </div>
             </div>
           )}
 
-          {/* Optional live text input so users without mic can still converse in voice */}
-          {status === 'connected' && (
+          <div className="w-full max-w-xl text-center">
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <p
+                className={`text-sm ${
+                  status === 'error' ? 'text-amber-400' : 'text-neutral-300'
+                }`}
+              >
+                {statusText}
+              </p>
+              {status === 'error' && (
+                <button
+                  type="button"
+                  onClick={() => setReconnectNonce((n) => n + 1)}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/20"
+                >
+                  <RefreshCw className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  <span>Thử lại</span>
+                </button>
+              )}
+            </div>
+
+            {(liveUserCaption || liveAiCaption || turns.length > 0) && (
+              <div className="mt-5 max-h-44 space-y-2 overflow-y-auto rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3 text-left text-xs">
+                {turns.slice(-6).map((t, i) => (
+                  <div key={i} className="leading-relaxed">
+                    <span className="mr-2 font-medium text-neutral-400">
+                      {t.role === 'user' ? 'Bạn:' : 'AI:'}
+                    </span>
+                    <span className="text-neutral-200">{t.text}</span>
+                  </div>
+                ))}
+                {liveUserCaption && (
+                  <div className="leading-relaxed text-neutral-300">
+                    <span className="mr-2 font-medium text-neutral-400">Bạn:</span>
+                    {liveUserCaption}
+                  </div>
+                )}
+                {liveAiCaption && (
+                  <div className="leading-relaxed text-white">
+                    <span className="mr-2 font-medium text-neutral-400">AI:</span>
+                    {liveAiCaption}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Always-available text/command turn input (triggers immediate ack + parallel worker on build commands) */}
             <form onSubmit={handleSendTextTurn} className="mx-auto mt-4 flex max-w-md items-center gap-2">
               <input
                 type="text"
+                data-testid="live-voice-text-turn-input"
                 value={textTurnInput}
                 onChange={(e) => setTextTurnInput(e.target.value)}
-                placeholder="Hoặc gõ câu hỏi để AI trả lời bằng giọng nói…"
+                placeholder="Gõ lệnh thoại (VD: Chỉnh Dashboard KPI…) để chạy song song…"
                 className="h-10 flex-1 rounded-full border border-white/15 bg-white/5 px-4 text-xs text-white placeholder:text-neutral-500 focus:border-white/30 focus:outline-none"
               />
               <button
                 type="submit"
+                data-testid="live-voice-text-turn-send"
                 disabled={!textTurnInput.trim()}
                 aria-label="Gửi tin nhắn vào phiên Live"
                 className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-black transition-opacity hover:opacity-90 disabled:opacity-40"
@@ -562,8 +917,24 @@ export const LiveVoiceOverlay: React.FC<LiveVoiceOverlayProps> = ({
                 <Send className="h-4 w-4" strokeWidth={1.75} />
               </button>
             </form>
-          )}
+          </div>
         </div>
+
+        {/* Right Split Panel: Live Artifact Canvas + Async Worker Pool (SSE) */}
+        {parallelPanelOpen && (
+          <LiveParallelStudioPanel
+            sseConnected={sseConnected}
+            bridgeConnected={bridgeConnected}
+            workerJobs={workerJobs}
+            liveArtifact={liveArtifact}
+            allArtifacts={allArtifacts}
+            onSelectArtifact={setSelectedArtifactId}
+            jobTitleInput={jobTitleInput}
+            onJobTitleInputChange={setJobTitleInput}
+            onDispatchJob={(e) => void handleDispatchParallelJob(e)}
+            onControlJob={(job, action) => void handleControlJob(job, action)}
+          />
+        )}
       </div>
 
       {/* Bottom controls */}

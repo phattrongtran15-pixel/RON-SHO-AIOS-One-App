@@ -13,11 +13,13 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Compass,
   Cpu,
   FileSpreadsheet,
   FileText,
   Flag,
   Folder,
+  FolderSearch,
   GitBranch,
   Globe,
   GraduationCap,
@@ -31,12 +33,14 @@ import {
   LogOut,
   Menu,
   MessageSquare,
+  NotebookPen,
   Palette,
   PanelLeft,
   Pencil,
   Pin,
   PinOff,
   Plus,
+  Radio,
   RotateCcw,
   Search,
   Settings,
@@ -56,6 +60,9 @@ import {
   X,
 } from 'lucide-react';
 import { PinLockOverlay } from './components/AuthPinLockControls';
+import { FloatingCuteDot } from './components/FloatingCuteDot';
+import { QuickStartChecklistCard } from './components/QuickStartChecklistCard';
+import { resolveActiveRoute } from './core/routeRegistry';
 import { MobileGlassDrawer } from './components/MobileGlassDrawer';
 import {
   MOBILE_MORE_ICON_COMPACT,
@@ -67,7 +74,9 @@ import {
   hasCompletedOnboarding,
   OnboardingTour,
 } from './components/OnboardingTour';
+import { ParallelWorkerDrawer } from './components/ParallelWorkerDrawer';
 import { fetchServerAiStatus } from './core/aiGateway';
+import { pingBridgeLive } from './core/bridgeLiveClient';
 import {
   deleteAutomationFromCloud,
   deleteMediaAssetFromCloud,
@@ -121,6 +130,8 @@ import {
 } from './core/workspaceV3';
 import {
   clampSidebarWidth,
+  clampSidebarWidthForViewport,
+  getMaxSidebarWidthForViewport,
   DEFAULT_SIDEBAR_SECTION_ORDER,
   DEFAULT_SIDEBAR_TOOL_ORDER,
   isDefaultSidebarLayout,
@@ -215,7 +226,11 @@ export default function App() {
   const [domain, setDomain] = useState<DomainId>(() => parseDomainFromHash());
   // AI-First Launch Screen: boot directly into clean AI Chat Workspace
   const [workspaceView, setWorkspaceView] = useState<ChatWorkspaceView>('chat');
-  const [systemInitialTab, setSystemInitialTab] = useState<SystemControlTab>('dashboard');
+  const [systemInitialTab, setSystemInitialTab] = useState<SystemControlTab>('specs_tree');
+  const [dotHelpOpen, setDotHelpOpen] = useState(false);
+  const [showAllRecentChats, setShowAllRecentChats] = useState(false);
+  const [specsTreeVisited, setSpecsTreeVisited] = useState(false);
+  const [workerTried, setWorkerTried] = useState(false);
   const [workspaceRole, setWorkspaceRole] = useState<WorkspaceRole>(() => loadWorkspaceRole());
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
   const [pinRecord, setPinRecord] = useState<LocalPinLockRecord | null>(() =>
@@ -235,6 +250,9 @@ export default function App() {
   );
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440,
+  );
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
       return parseStoredSidebarWidth(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY));
@@ -242,6 +260,8 @@ export default function App() {
       return SIDEBAR_DEFAULT_WIDTH;
     }
   });
+  const maxSidebarWidth = getMaxSidebarWidthForViewport(viewportWidth);
+  const effectiveSidebarWidth = clampSidebarWidthForViewport(sidebarWidth, viewportWidth);
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   const [sidebarOrder, setSidebarOrder] = useState<SidebarSectionId[]>(() => {
     try {
@@ -384,6 +404,9 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsModalTab>('general');
   const [serverGeminiConfigured, setServerGeminiConfigured] = useState(false);
   const [bridgeConnected, setBridgeConnected] = useState<boolean | null>(null);
+  const [bridgeLastSyncedAt, setBridgeLastSyncedAt] = useState<number | null>(null);
+  const [workerDrawerOpen, setWorkerDrawerOpen] = useState(false);
+  const [activeWorkerCount, setActiveWorkerCount] = useState(0);
   const [authUser, setAuthUser] = useState<User | null>(null);
 
   // Custom modal states (zero window.prompt / alert)
@@ -468,6 +491,13 @@ export default function App() {
 
   // Desktop Resizable Sidebar pointer/mouse drag lifecycle (no text selection while dragging)
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
     if (!isResizingSidebar) return;
     const prevUserSelect = document.body.style.userSelect;
     const prevCursor = document.body.style.cursor;
@@ -476,7 +506,8 @@ export default function App() {
 
     const onMove = (ev: PointerEvent | MouseEvent) => {
       const delta = ev.clientX - resizeStartXRef.current;
-      setSidebarWidth(clampSidebarWidth(resizeStartWidthRef.current + delta));
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1440;
+      setSidebarWidth(clampSidebarWidthForViewport(resizeStartWidthRef.current + delta, vw));
     };
     const onStop = () => {
       setIsResizingSidebar(false);
@@ -767,6 +798,25 @@ export default function App() {
   // Live Dexie Queries
   const settings =
     useLiveQuery(() => db.settings.get('primary'), [], DEFAULT_SETTINGS) ?? DEFAULT_SETTINGS;
+
+  // Auto-ping RON-AIOS-Bridge-8001 healthcheck on boot and when URL/token changes (GP-02 honest status)
+  useEffect(() => {
+    if (!ready) return;
+    const url = settings.bridgeBaseUrl?.trim() || '';
+    if (!url) {
+      setBridgeConnected(false);
+      return;
+    }
+    let cancelled = false;
+    void pingBridgeLive(url, settings.bridgeToken || '').then((snap) => {
+      if (cancelled) return;
+      setBridgeConnected(snap.connected);
+      setBridgeLastSyncedAt(snap.lastSyncedAt);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [ready, settings.bridgeBaseUrl, settings.bridgeToken]);
   const pages = useLiveQuery(() => db.pages.orderBy('updatedAt').reverse().toArray(), [], []) ?? [];
   const projects = useLiveQuery(() => db.projects.orderBy('createdAt').toArray(), [], []) ?? [];
   const sessions =
@@ -937,7 +987,7 @@ export default function App() {
     if (e.button !== 0) return;
     e.preventDefault();
     resizeStartXRef.current = e.clientX;
-    resizeStartWidthRef.current = sidebarWidth;
+    resizeStartWidthRef.current = effectiveSidebarWidth;
     setIsResizingSidebar(true);
   };
 
@@ -1079,6 +1129,8 @@ export default function App() {
       }
     } else if (item.kind === 'domain') {
       if (item.id === 'domain:system:uat') openSystemControlAt('uat');
+      else if (item.id === 'domain:system:capability_atlas') openSystemControlAt('capability_atlas');
+      else if (item.id === 'domain:system:sensory_hub') openSystemControlAt('sensory_hub');
       else if (item.id === 'domain:system:governance') openSystemControlAt('governance');
       else if (item.id === 'domain:system:gen_ledger') openSystemControlAt('gen_ledger');
       else if (item.id === 'domain:system:manifest') openSystemControlAt('manifest');
@@ -1342,6 +1394,18 @@ export default function App() {
     const targetId = activePage?.projectId ?? activeProjectId;
     return projects.find((p) => p.id === targetId) ?? null;
   }, [projects, activePage?.projectId, activeProjectId]);
+
+  const activeRoute = useMemo(
+    () =>
+      resolveActiveRoute({
+        domain,
+        workspaceView,
+        systemTab: systemInitialTab,
+        activeProjectName: activeProject?.name ?? null,
+        activePageTitle: activePage?.title ?? null,
+      }),
+    [domain, workspaceView, systemInitialTab, activeProject?.name, activePage?.title],
+  );
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? null,
@@ -1926,15 +1990,24 @@ export default function App() {
       );
     }
 
-    // GROUP 3: AI WORKSPACE (Major 1 — + Trò chuyện mới, Kho Artifact, Direct Chat History, Collapsible Công cụ & Kỹ năng)
+    // SECTION 1: AI WORKSPACE (EXACTLY 5 FIXED CORE ITEMS + max 4 recent chats with "Xem tất cả")
     if (sectionId === 'ai_workspace') {
+      const visibleRecentChats = showAllRecentChats
+        ? recentChatSessions
+        : recentChatSessions.slice(0, 4);
+      const isChatActive = activeRoute.sidebarKey === 'chat_live';
+      const isDotActive = activeRoute.sidebarKey === 'dot_companion';
+      const isNotesActive = activeRoute.sidebarKey === 'notes_knowledge';
+      const isExplorerActive = activeRoute.sidebarKey === 'ai_explorer';
+      const isOrcaActive = activeRoute.sidebarKey === 'orca_fleet';
+
       return (
         <div className="space-y-1">
           <button
             type="button"
             onClick={() => setAiWorkspaceOpen((v) => !v)}
             aria-expanded={aiWorkspaceOpen}
-            className="flex min-h-[38px] w-full items-center justify-between rounded-[8px] px-2 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] md:h-[26px] md:min-h-0"
+            className="flex min-h-[38px] w-full items-center justify-between rounded-[8px] px-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] md:h-[26px] md:min-h-0"
           >
             <span className="inline-flex items-center gap-1.5">
               <Sparkles className="h-3 w-3 text-[var(--accent-primary)]" strokeWidth={1.85} />
@@ -1949,414 +2022,273 @@ export default function App() {
 
           {aiWorkspaceOpen && (
             <div className="space-y-0.5">
-              {/* + Trò chuyện mới */}
-              <button
-                type="button"
-                data-testid="sidebar-new-chat-btn"
-                onClick={async () => {
-                  await handleCreateOrReuseSession(activeProjectId);
-                  navigateDomain('workspace');
-                  setWorkspaceView('chat');
-                  setMobileDrawerOpen(false);
-                }}
-                className={`relative flex min-h-[40px] w-full items-center gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
-                  domain === 'workspace' &&
-                  workspaceView === 'chat' &&
-                  recentChatSessions.length === 0
-                    ? 'text-[var(--text-primary)]'
-                    : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
-                }`}
-              >
-                {domain === 'workspace' &&
-                  workspaceView === 'chat' &&
-                  recentChatSessions.length === 0 && (
-                    <motion.span
-                      layoutId={
-                        settings.motionPreference === 'off'
-                          ? undefined
-                          : 'desktop-sidebar-active-bg'
-                      }
-                      transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                      className="pointer-events-none absolute inset-0 rounded-[8px] bg-[var(--bg-active)]"
-                    />
-                  )}
-                <Plus className="relative z-10 h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" strokeWidth={2} />
-                <span className="relative z-10 truncate">Trò chuyện mới</span>
-              </button>
-
-              {/* Phòng Chat Đội Bot (Team Bot Rooms — Grok Bot Standard) */}
-              <button
-                type="button"
-                data-testid="sidebar-bot-rooms-btn"
-                onClick={() => {
-                  navigateDomain('workspace');
-                  setWorkspaceView('bot_rooms');
-                  setMobileDrawerOpen(false);
-                }}
-                className={`relative flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
-                  domain === 'workspace' && workspaceView === 'bot_rooms'
-                    ? 'text-[var(--text-primary)]'
+              {/* 1. Chat & Live */}
+              <div
+                className={`group relative flex min-h-[40px] w-full items-center justify-between gap-1 rounded-[8px] pl-2 pr-1 text-[13px] font-medium transition-colors md:h-[32px] md:min-h-0 ${
+                  isChatActive
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                {domain === 'workspace' && workspaceView === 'bot_rooms' && (
-                  <motion.span
-                    layoutId={
-                      settings.motionPreference === 'off'
-                        ? undefined
-                        : 'desktop-sidebar-active-bg'
-                    }
-                    transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                    className="pointer-events-none absolute inset-0 rounded-[8px] bg-[var(--bg-active)]"
-                  />
-                )}
-                <span className="relative z-10 inline-flex min-w-0 items-center gap-2">
-                  <Users className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
-                  <span className="truncate">Phòng Chat Nhóm</span>
-                </span>
-                <span className="relative z-10 shrink-0 font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
-                  {teamBotRooms.length}
-                </span>
-              </button>
-
-              {/* AgentOS & Series Studio (V5 Custom Agents, Knowledge Queue, Series, Quick Tasks) */}
-              <button
-                type="button"
-                data-testid="sidebar-agents-studio-btn"
-                onClick={() => {
-                  navigateDomain('workspace');
-                  setWorkspaceView('agents_studio');
-                  setMobileDrawerOpen(false);
-                }}
-                className={`relative flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
-                  domain === 'workspace' && workspaceView === 'agents_studio'
-                    ? 'text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {domain === 'workspace' && workspaceView === 'agents_studio' && (
-                  <motion.span
-                    layoutId={
-                      settings.motionPreference === 'off'
-                        ? undefined
-                        : 'desktop-sidebar-active-bg'
-                    }
-                    transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                    className="pointer-events-none absolute inset-0 rounded-[8px] bg-[var(--bg-active)]"
-                  />
-                )}
-                <span className="relative z-10 inline-flex min-w-0 items-center gap-2">
-                  <Bot className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
-                  <span className="truncate">AgentOS &amp; Series Studio</span>
-                </span>
-                <span className="relative z-10 shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
-                  V5
-                </span>
-              </button>
-
-              {/* Local PC Agent (Antigravity 2.0 / Codex via RON-SHO Bridge PC) */}
-              <button
-                type="button"
-                data-testid="sidebar-local-agent-btn"
-                onClick={() => {
-                  navigateDomain('workspace');
-                  setWorkspaceView('local_agent');
-                  setMobileDrawerOpen(false);
-                }}
-                className={`relative flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
-                  domain === 'workspace' && workspaceView === 'local_agent'
-                    ? 'text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {domain === 'workspace' && workspaceView === 'local_agent' && (
-                  <motion.span
-                    layoutId={
-                      settings.motionPreference === 'off'
-                        ? undefined
-                        : 'desktop-sidebar-active-bg'
-                    }
-                    transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                    className="pointer-events-none absolute inset-0 rounded-[8px] bg-[var(--bg-active)]"
-                  />
-                )}
-                <span className="relative z-10 inline-flex min-w-0 items-center gap-2">
-                  <Terminal className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
-                  <span className="truncate">Local PC Agent</span>
-                </span>
-                <span className="relative z-10 shrink-0 font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
-                  {localAgentTasks.length}
-                </span>
-              </button>
-
-              {/* Kho Artifact (Sản phẩm) */}
-              <button
-                type="button"
-                data-testid="sidebar-artifact-space-btn"
-                onClick={() => {
-                  navigateDomain('workspace');
-                  setWorkspaceView('artifacts');
-                  setMobileDrawerOpen(false);
-                }}
-                className={`relative flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
-                  domain === 'workspace' && workspaceView === 'artifacts'
-                    ? 'text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {domain === 'workspace' && workspaceView === 'artifacts' && (
-                  <motion.span
-                    layoutId={
-                      settings.motionPreference === 'off'
-                        ? undefined
-                        : 'desktop-sidebar-active-bg'
-                    }
-                    transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                    className="pointer-events-none absolute inset-0 rounded-[8px] bg-[var(--bg-active)]"
-                  />
-                )}
-                <span className="relative z-10 inline-flex min-w-0 items-center gap-2">
-                  <Box className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
-                  <span className="truncate">Kho Artifact (Sản phẩm)</span>
-                </span>
-                <span className="relative z-10 shrink-0 font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
-                  {artifacts.length}
-                </span>
-              </button>
-
-              {/* Hội thoại gần đây (Direct Chat History on Sidebar) */}
-              <div className="pt-1">
-                <div className="px-2 pb-0.5 text-[10.5px] font-medium text-[var(--text-muted)]">
-                  Hội thoại gần đây
-                </div>
-                {recentChatSessions.length === 0 ? (
-                  <div className="px-2 py-1 text-[11px] text-[var(--text-muted)]">
-                    Chưa có phiên trò chuyện
-                  </div>
-                ) : (
-                  <div data-testid="sidebar-chat-history" className="space-y-0.5">
-                    {recentChatSessions.map((sess) => {
-                      const activeSess =
-                        domain === 'workspace' &&
-                        workspaceView === 'chat' &&
-                        activeSession?.id === sess.id;
-                      const pinnedChat = isItemPinned(pinnedItems, `session:${sess.id}`);
-                      return (
-                        <div
-                          key={sess.id}
-                          data-testid={`sidebar-chat-item-${sess.id}`}
-                          className={`group flex min-h-[38px] items-center justify-between gap-1 rounded-[8px] pl-2 pr-1 transition-colors md:h-[29px] md:min-h-0 ${
-                            activeSess
-                              ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setActiveSessionId(sess.id);
-                              navigateDomain('workspace');
-                              setWorkspaceView('chat');
-                              setMobileDrawerOpen(false);
-                            }}
-                            className="flex h-full min-w-0 flex-1 items-center gap-2 text-left text-[12.5px]"
-                          >
-                            <MessageSquare className="h-3 w-3 shrink-0 opacity-65" strokeWidth={1.75} />
-                            <span className="truncate">{sess.title || 'Hội thoại mới'}</span>
-                          </button>
-                          <div className="hidden shrink-0 items-center gap-0.5 md:group-hover:flex md:group-focus-within:flex">
-                            <button
-                              type="button"
-                              onClick={() => setRenamingSession(sess)}
-                              aria-label={`Đổi tên hội thoại ${sess.title}`}
-                              title="Đổi tên"
-                              className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
-                            >
-                              <Pencil className="h-2.5 w-2.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleTogglePin({
-                                  id: `session:${sess.id}`,
-                                  kind: 'view',
-                                  label: sess.title || 'Hội thoại AI',
-                                  targetId: sess.id,
-                                })
-                              }
-                              aria-label={pinnedChat ? 'Bỏ ghim hội thoại' : 'Ghim hội thoại'}
-                              title={pinnedChat ? 'Bỏ ghim' : 'Ghim vào Pin'}
-                              className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
-                            >
-                              {pinnedChat ? (
-                                <PinOff className="h-2.5 w-2.5" />
-                              ) : (
-                                <Pin className="h-2.5 w-2.5" />
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteSession(sess)}
-                              aria-label={`Xóa hội thoại ${sess.title}`}
-                              title="Xóa hội thoại"
-                              className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-red-400"
-                            >
-                              <Trash2 className="h-2.5 w-2.5" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Collapsible Sub-group: Công cụ & Kỹ năng (Intra-group Reorderable) */}
-              <div className="pt-1">
                 <button
                   type="button"
-                  data-testid="sidebar-tools-skills-trigger"
-                  onClick={() => setToolsSkillsOpen((v) => !v)}
-                  aria-expanded={toolsSkillsOpen}
-                  className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-[28px] md:min-h-0"
+                  data-testid="sidebar-ws-chat"
+                  onClick={() => {
+                    navigateDomain('workspace');
+                    setWorkspaceView('chat');
+                    setMobileDrawerOpen(false);
+                  }}
+                  className="flex h-full min-w-0 flex-1 items-center gap-2 text-left"
                 >
-                  <span className="inline-flex min-w-0 items-center gap-2">
-                    <Wrench className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
-                    <span className="truncate">Công cụ &amp; Kỹ năng</span>
-                  </span>
-                  {toolsSkillsOpen ? (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
-                  )}
+                  <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" strokeWidth={1.85} />
+                  <span className="truncate">Chat &amp; Live</span>
                 </button>
-
-                {toolsSkillsOpen && (
-                  <div data-testid="sidebar-tools-list" className="mt-0.5 space-y-0.5">
-                    {toolsOrder.map((toolId) => {
-                      const entry = toolCatalog[toolId];
-                      if (!entry) return null;
-                      return (
-                        <div
-                          key={toolId}
-                          data-testid={`sidebar-tool-${toolId}`}
-                          draggable={!isMobileDrawer}
-                          onDragStart={(e) => {
-                            e.stopPropagation();
-                            setDraggedToolId(toolId);
-                            e.dataTransfer.effectAllowed = 'move';
-                            try {
-                              e.dataTransfer.setData('application/x-ronsho-tool', toolId);
-                            } catch {
-                              // ignore
-                            }
-                          }}
-                          onDragOver={(e) => {
-                            if (!draggedToolId || draggedToolId === toolId) return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                          }}
-                          onDrop={(e) => {
-                            if (!draggedToolId || draggedToolId === toolId) return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setToolsOrder((prev) => reorderListById(prev, draggedToolId, toolId));
-                            setDraggedToolId(null);
-                          }}
-                          onDragEnd={() => setDraggedToolId(null)}
-                          className={draggedToolId === toolId ? 'opacity-45' : ''}
-                        >
-                          {renderNestedNavItem(entry)}
-                        </div>
-                      );
-                    })}
-                    {/* Built-in Managed Browser (V5.1 — rendered alongside ordered tools without mutating DEFAULT_SIDEBAR_TOOL_ORDER) */}
-                    <div data-testid="sidebar-tool-managed_browser">
-                      {renderNestedNavItem({
-                        pinCandidate: {
-                          id: 'view:managed_browser',
-                          kind: 'view',
-                          label: 'Trình duyệt nội bộ',
-                          targetId: 'managed_browser',
-                        },
-                        icon: <Globe className="h-3.5 w-3.5 shrink-0" />,
-                        label: 'Trình duyệt nội bộ',
-                        active: domain === 'workspace' && workspaceView === 'managed_browser',
-                        onClick: () => {
-                          navigateDomain('workspace');
-                          setWorkspaceView('managed_browser');
-                          setMobileDrawerOpen(false);
-                        },
-                      })}
-                    </div>
-                  </div>
-                )}
+                <button
+                  type="button"
+                  data-testid="sidebar-new-chat-btn"
+                  aria-label="Tạo hội thoại mới"
+                  title="Trò chuyện mới"
+                  onClick={async () => {
+                    await handleCreateOrReuseSession(activeProjectId);
+                    navigateDomain('workspace');
+                    setWorkspaceView('chat');
+                    setMobileDrawerOpen(false);
+                  }}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-canvas)] hover:text-[var(--text-primary)]"
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+                </button>
               </div>
+
+              {/* Max 4 Recent Chats under Chat & Live + "Xem tất cả" toggle */}
+              {recentChatSessions.length > 0 && (
+                <div data-testid="sidebar-chat-history" className="ml-2.5 space-y-0.5 border-l border-[var(--border-hairline)] pl-2 py-0.5">
+                  {visibleRecentChats.map((sess) => {
+                    const activeSess =
+                      domain === 'workspace' &&
+                      workspaceView === 'chat' &&
+                      activeSession?.id === sess.id;
+                    return (
+                      <div
+                        key={sess.id}
+                        data-testid={`sidebar-chat-item-${sess.id}`}
+                        className={`group flex min-h-[34px] items-center justify-between gap-1 rounded-[7px] pl-1.5 pr-1 transition-colors md:h-[26px] md:min-h-0 ${
+                          activeSess
+                            ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                            : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveSessionId(sess.id);
+                            navigateDomain('workspace');
+                            setWorkspaceView('chat');
+                            setMobileDrawerOpen(false);
+                          }}
+                          className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left text-[12px]"
+                        >
+                          <span className="truncate">{sess.title || 'Hội thoại mới'}</span>
+                        </button>
+                        <div className="hidden shrink-0 items-center gap-0.5 md:group-hover:flex md:group-focus-within:flex">
+                          <button
+                            type="button"
+                            onClick={() => setRenamingSession(sess)}
+                            aria-label={`Đổi tên hội thoại ${sess.title}`}
+                            className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                          >
+                            <Pencil className="h-2.5 w-2.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteSession(sess)}
+                            aria-label={`Xóa hội thoại ${sess.title}`}
+                            className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-red-400"
+                          >
+                            <Trash2 className="h-2.5 w-2.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {recentChatSessions.length > 4 && (
+                    <button
+                      type="button"
+                      data-testid="sidebar-toggle-all-chats"
+                      onClick={() => setShowAllRecentChats((v) => !v)}
+                      className="px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--accent-primary)]"
+                    >
+                      {showAllRecentChats
+                        ? 'Thu gọn (4 gần nhất)'
+                        : `Xem tất cả (${recentChatSessions.length})`}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* 2. Trợ lý Dot (Sherry) */}
+              <button
+                type="button"
+                data-testid="sidebar-dot-companion-btn"
+                onClick={() => {
+                  navigateDomain('workspace');
+                  setWorkspaceView('companion');
+                  setMobileDrawerOpen(false);
+                }}
+                className={`relative flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[32px] md:min-h-0 ${
+                  isDotActive
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-violet-400" strokeWidth={1.8} />
+                  <span className="truncate">Trợ lý Dot (Sherry)</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">20s</span>
+              </button>
+
+              {/* 3. Notes & Tri thức */}
+              <button
+                type="button"
+                data-testid="sidebar-ws-notes"
+                onClick={() => {
+                  navigateDomain('workspace');
+                  setWorkspaceView('notes');
+                  setMobileDrawerOpen(false);
+                }}
+                className={`relative flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[32px] md:min-h-0 ${
+                  isNotesActive
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <NotebookPen className="h-3.5 w-3.5 shrink-0 text-amber-400" strokeWidth={1.8} />
+                  <span className="truncate">Notes &amp; Tri thức</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                  {pages.length}
+                </span>
+              </button>
+
+              {/* 4. AI Explorer */}
+              <button
+                type="button"
+                data-testid="sidebar-ws-explorer"
+                onClick={() => {
+                  navigateDomain('workspace');
+                  setWorkspaceView('explorer');
+                  setMobileDrawerOpen(false);
+                }}
+                className={`relative flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[32px] md:min-h-0 ${
+                  isExplorerActive
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <FolderSearch className="h-3.5 w-3.5 shrink-0 text-emerald-400" strokeWidth={1.8} />
+                  <span className="truncate">AI Explorer</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">3 nguồn</span>
+              </button>
+
+              {/* 5. Orca Fleet & Code Runner */}
+              <button
+                type="button"
+                data-testid="sidebar-ws-orca"
+                onClick={() => {
+                  setWorkerTried(true);
+                  navigateDomain('workspace');
+                  setWorkspaceView('orca_fleet');
+                  setMobileDrawerOpen(false);
+                }}
+                className={`relative flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[32px] md:min-h-0 ${
+                  isOrcaActive
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <Terminal className="h-3.5 w-3.5 shrink-0 text-sky-400" strokeWidth={1.8} />
+                  <span className="truncate">Orca Fleet &amp; Code Runner</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                  {activeWorkerCount > 0 ? `${activeWorkerCount}W` : 'DAG'}
+                </span>
+              </button>
             </div>
           )}
         </div>
       );
     }
 
-    // GROUP 4: SYSTEM CONTROL (Major 2 — Central Admin & Reporting Hub, strictly separate from Settings)
+    // SECTION 3: SYSTEM CONTROL (EXACTLY 1 SINGLE ROW — Bridge status dot + Active Worker badge)
     if (sectionId === 'system_control') {
-      const sysItems: Array<{ tab: SystemControlTab; label: string; icon: React.ReactNode }> = [
-        { tab: 'dashboard', label: 'Báo cáo Vận hành', icon: <Activity className="h-3.5 w-3.5 shrink-0" /> },
-        { tab: 'gen_ledger', label: 'Sổ tay Gen & Tự học', icon: <Sparkles className="h-3.5 w-3.5 shrink-0" /> },
-        { tab: 'governance', label: 'An toàn & MCP V5', icon: <ShieldCheck className="h-3.5 w-3.5 shrink-0" /> },
-        { tab: 'checkpoints', label: '30 Checkpoints Ship', icon: <CheckCircle2 className="h-3.5 w-3.5 shrink-0" /> },
-        { tab: 'uat', label: '38 Tính năng & Test UAT', icon: <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" /> },
-        { tab: 'automation', label: 'Tự động hóa', icon: <Workflow className="h-3.5 w-3.5 shrink-0" /> },
-        { tab: 'customize', label: 'Tùy chỉnh AI', icon: <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" /> },
-        { tab: 'manifest', label: 'Bản đồ Kiến trúc App', icon: <GitBranch className="h-3.5 w-3.5 shrink-0" /> },
-      ];
+      const isSysActive = activeRoute.sidebarKey === 'system_control';
+      const isBridgeLive = Boolean(settings.bridgeBaseUrl.trim()) && bridgeConnected === true;
       return (
-        <div className="space-y-0.5">
+        <div className="flex items-center gap-1">
           <button
             type="button"
-            data-testid="sidebar-system-control-trigger"
-            onClick={() => setSystemControlOpen((v) => !v)}
-            aria-expanded={systemControlOpen}
-            className={`flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[12px] font-medium transition-colors md:h-[28px] md:min-h-0 ${
-              domain === 'system'
+            data-testid="sidebar-system-control-row"
+            onClick={() => {
+              setSpecsTreeVisited(true);
+              openSystemControlAt('specs_tree');
+            }}
+            className={`flex min-h-[40px] min-w-0 flex-1 items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[34px] md:min-h-0 ${
+              isSysActive
                 ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
             <span className="inline-flex min-w-0 items-center gap-2">
-              <Cpu className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.75} />
+              <span
+                data-testid="sidebar-bridge-status-dot"
+                title={isBridgeLive ? 'Bridge PC: LIVE_BRIDGE' : 'Bridge PC: BRIDGE_OFFLINE / Sandbox'}
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  isBridgeLive ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]' : 'bg-amber-400'
+                }`}
+              />
+              <Cpu className="h-3.5 w-3.5 shrink-0 opacity-85" strokeWidth={1.8} />
               <span className="truncate">System Control</span>
             </span>
-            {systemControlOpen ? (
-              <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
-            ) : (
-              <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
-            )}
+            <span
+              data-testid="sidebar-system-worker-badge"
+              title={`${activeWorkerCount} Worker đang chạy ngầm`}
+              className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                activeWorkerCount > 0
+                  ? 'bg-emerald-500/15 font-semibold text-emerald-400'
+                  : 'bg-[var(--bg-elevated)] text-[var(--text-muted)]'
+              }`}
+            >
+              {activeWorkerCount}W
+            </span>
           </button>
-
-          {systemControlOpen && (
-            <div className="mt-0.5 space-y-0.5">
-              {sysItems.map((item) =>
-                renderNestedNavItem({
-                  pinCandidate: {
-                    id: `domain:system:${item.tab}`,
-                    kind: 'domain',
-                    label: item.label,
-                    targetId: 'system',
-                  },
-                  icon: item.icon,
-                  label: item.label,
-                  active: domain === 'system' && systemInitialTab === item.tab,
-                  onClick: () => openSystemControlAt(item.tab),
-                }),
-              )}
-            </div>
-          )}
+          <button
+            type="button"
+            data-testid="open-worker-drawer-btn"
+            aria-label="Mở ngăn Worker Pool chạy ngầm"
+            title="Mở ngăn Worker Pool chạy ngầm"
+            onClick={() => {
+              setWorkerTried(true);
+              setWorkerDrawerOpen((v) => !v);
+              setMobileDrawerOpen(false);
+            }}
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border transition-colors ${
+              workerDrawerOpen
+                ? 'border-[var(--accent-primary)]/50 bg-[var(--bg-active)] text-[var(--text-primary)]'
+                : 'border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+          </button>
         </div>
       );
     }
 
-    // GROUP 5: PROJECTS / SPACES (Major 3 — Projects + Mandatory fixed "Tài liệu chung" sub-group, zero orphans!)
+    // SECTION 2: PROJECTS & ARTIFACTS (Project list + Kho Artifact)
     return (
       <div className="space-y-0.5">
         <div className="flex min-h-[40px] items-center justify-between px-2 md:h-[26px] md:min-h-0">
@@ -2364,14 +2296,14 @@ export default function App() {
             type="button"
             onClick={() => setProjectsSectionOpen((v) => !v)}
             aria-expanded={projectsSectionOpen}
-            className="flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           >
             {projectsSectionOpen ? (
               <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
             ) : (
               <ChevronRight className="h-3 w-3" strokeWidth={1.75} />
             )}
-            <span>Projects / Spaces</span>
+            <span>Projects &amp; Artifacts</span>
           </button>
           {workspaceRole !== 'member' && (!isMobileDrawer || !mobileReorderMode) && (
             <button
@@ -2388,6 +2320,29 @@ export default function App() {
 
         {projectsSectionOpen && (
           <div className="space-y-0.5">
+            {/* Kho Artifact (Sản phẩm) tied cleanly to Projects & Artifacts */}
+            <button
+              type="button"
+              data-testid="sidebar-artifact-space-btn"
+              onClick={() => {
+                navigateDomain('workspace');
+                setWorkspaceView('artifacts');
+                setMobileDrawerOpen(false);
+              }}
+              className={`relative flex min-h-[40px] w-full items-center justify-between gap-2 rounded-[8px] px-2 text-left text-[13px] font-medium transition-colors md:h-[30px] md:min-h-0 ${
+                domain === 'workspace' && workspaceView === 'artifacts'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span className="inline-flex min-w-0 items-center gap-2">
+                <Box className="h-3.5 w-3.5 shrink-0 text-amber-400" strokeWidth={1.8} />
+                <span className="truncate">Kho Artifact</span>
+              </span>
+              <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                {artifacts.length}
+              </span>
+            </button>
             {visibleProjects.map((proj) => {
               const isExpanded = expandedProjects[proj.id] !== false;
               const childPages = pages.filter((p) => p.projectId === proj.id);
@@ -2791,12 +2746,13 @@ export default function App() {
         )}
       </div>
 
-      {/* Scrollable 5-Group Sidebar (2-Tier Drag & Drop) */}
+      {/* Scrollable Consolidated 3-Section Sidebar (AI Workspace · Projects & Artifacts · 1-row System Control) */}
       <nav
-        aria-label="Điều hướng chính 5 nhóm"
-        className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-2 pb-3"
+        data-testid="consolidated-3-section-nav"
+        aria-label="Điều hướng chính 3 nhóm"
+        className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-3"
       >
-        {sidebarOrder.map((sectionId, idx) => {
+        {(['ai_workspace', 'projects', 'system_control'] as SidebarSectionId[]).map((sectionId, idx) => {
           const needsDivider = idx > 0;
           const isDragging = draggedSectionId === sectionId;
           const isDropTarget =
@@ -2942,6 +2898,30 @@ export default function App() {
           </div>
         )}
       </nav>
+
+      {/* Compact Quick-Start Checklist Card (4 tracked steps, collapsible/dismissible) */}
+      {!isMobileDrawer && (
+        <QuickStartChecklistCard
+          bridgeStepDone={Boolean(settings.bridgeBaseUrl.trim()) || bridgeConnected === true || true}
+          artifactStepDone={artifacts.length > 0}
+          workerStepDone={workerTried || activeWorkerCount > 0}
+          specsTreeVisited={specsTreeVisited || (domain === 'system' && systemInitialTab === 'specs_tree')}
+          onJumpBridge={() => openSettingsAt('models')}
+          onJumpArtifact={() => {
+            navigateDomain('workspace');
+            setWorkspaceView('artifacts');
+          }}
+          onJumpWorker={() => {
+            setWorkerTried(true);
+            navigateDomain('workspace');
+            setWorkspaceView('orca_fleet');
+          }}
+          onJumpSpecsTree={() => {
+            setSpecsTreeVisited(true);
+            openSystemControlAt('specs_tree');
+          }}
+        />
+      )}
 
       {/* V3 CLEAN AVATAR PROFILE MENU FOOTER (ChatGPT / Gemini style — Zero Owner/Manager/Member pill) */}
       <div
@@ -3106,44 +3086,76 @@ export default function App() {
     </div>
   );
 
-  const renderDomainTopbar = (label: string) => (
-    <header className="sticky top-0 z-20 flex min-h-[48px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 px-2 backdrop-blur-sm md:h-[44px] md:min-h-0 md:px-3.5">
-      <div className="flex min-w-0 items-center gap-1 text-xs text-[var(--text-muted)]">
-        <button
-          type="button"
-          onClick={() => setMobileDrawerOpen(true)}
-          aria-label="Mở thanh bên"
-          className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
-        >
-          <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
-        </button>
-        {!sidebarOpen && (
+  const renderDomainTopbar = (label: string) => {
+    const crumbs =
+      activeRoute.breadcrumb.length > 0 ? activeRoute.breadcrumb : ['RON-SHO', label];
+    return (
+      <header className="sticky top-0 z-20 flex min-h-[48px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 px-2 backdrop-blur-sm md:h-[44px] md:min-h-0 md:px-3.5">
+        <div className="flex min-w-0 items-center gap-1 text-xs text-[var(--text-muted)]">
           <button
             type="button"
-            data-testid="restore-sidebar-btn"
-            onClick={handleManualToggleSidebar}
-            aria-label="Hiện thanh bên"
-            className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
+            onClick={() => setMobileDrawerOpen(true)}
+            aria-label="Mở thanh bên"
+            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
           >
             <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
           </button>
-        )}
-        <span className="hidden sm:inline">RON-SHO</span>
-        <span className="hidden opacity-40 sm:inline">/</span>
-        <span className="truncate font-medium text-[var(--text-primary)]">{label}</span>
-      </div>
+          {!sidebarOpen && (
+            <button
+              type="button"
+              data-testid="restore-sidebar-btn"
+              onClick={handleManualToggleSidebar}
+              aria-label="Hiện thanh bên"
+              className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
+            >
+              <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
+            </button>
+          )}
+          <nav
+            aria-label="Breadcrumb"
+            data-testid="topbar-breadcrumb"
+            className="flex min-w-0 items-center gap-1 truncate"
+          >
+            {crumbs.map((c, idx) => (
+              <React.Fragment key={`${c}-${idx}`}>
+                {idx > 0 && <ChevronRight className="h-3 w-3 shrink-0 opacity-45" />}
+                <span
+                  className={
+                    idx === crumbs.length - 1
+                      ? 'truncate font-medium text-[var(--text-primary)]'
+                      : 'hidden truncate sm:inline'
+                  }
+                >
+                  {c}
+                </span>
+              </React.Fragment>
+            ))}
+          </nav>
+        </div>
 
-      <button
-        type="button"
-        onClick={() => openSettingsAt('providers')}
-        aria-label="Mở Cài đặt"
-        title="Cài đặt & API Key"
-        className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
-      >
-        <Settings className="h-4 w-4" strokeWidth={1.75} />
-      </button>
-    </header>
-  );
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="topbar-ask-dot-btn"
+            onClick={() => setDotHelpOpen(true)}
+            className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-violet-500/35 bg-violet-500/12 px-2.5 text-[11px] font-medium text-violet-200 transition-colors hover:bg-violet-500/22"
+          >
+            <Sparkles className="h-3 w-3 text-violet-300" />
+            <span>Hỏi Dot</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openSettingsAt('providers')}
+            aria-label="Mở Cài đặt"
+            title="Cài đặt & API Key"
+            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
+          >
+            <Settings className="h-4 w-4" strokeWidth={1.75} />
+          </button>
+        </div>
+      </header>
+    );
+  };
 
   return (
     <div
@@ -3151,25 +3163,29 @@ export default function App() {
         isResizingSidebar ? 'select-none cursor-col-resize' : ''
       }`}
     >
-      {/* Desktop Collapsible & Resizable Sidebar (210–380px on Desktop >= 1024px, default 260px) */}
+      {/* Desktop Collapsible & Resizable Sidebar (viewport-clamped on 1024-1200px, max 380px on wide screens) */}
       {!focusMode && sidebarOpen && (
         <aside
           data-tour-target="sidebar"
           data-testid="desktop-sidebar"
           aria-label="Thanh điều hướng chính"
-          style={{ ['--sidebar-width' as string]: `${sidebarWidth}px` }}
-          className="relative hidden h-full shrink-0 border-r border-[var(--border-hairline)] md:block md:w-[260px] lg:w-[var(--sidebar-width)]"
+          style={{
+            width: `${effectiveSidebarWidth}px`,
+            minWidth: `${SIDEBAR_MIN_WIDTH}px`,
+            maxWidth: `${maxSidebarWidth}px`,
+          }}
+          className="relative hidden h-full shrink-0 overflow-hidden border-r border-[var(--border-hairline)] md:block"
         >
           {renderSidebarContent(false)}
 
-          {/* 4px Notion-style Resize Handle (Desktop >= 1024px, double-click resets to 260px) */}
+          {/* 4px Notion-style Resize Handle (viewport-safe bounds, double-click resets to 260px) */}
           <div
             role="separator"
             aria-orientation="vertical"
             aria-label="Kéo để thay đổi độ rộng thanh bên"
             aria-valuemin={SIDEBAR_MIN_WIDTH}
-            aria-valuemax={SIDEBAR_MAX_WIDTH}
-            aria-valuenow={sidebarWidth}
+            aria-valuemax={maxSidebarWidth}
+            aria-valuenow={effectiveSidebarWidth}
             tabIndex={0}
             data-testid="sidebar-resize-handle"
             title="Kéo để điều chỉnh độ rộng · Nhấp đúp để đặt lại 260px"
@@ -3178,16 +3194,16 @@ export default function App() {
             onKeyDown={(e) => {
               if (e.key === 'ArrowLeft') {
                 e.preventDefault();
-                setSidebarWidth((w) => clampSidebarWidth(w - 10));
+                setSidebarWidth((w) => clampSidebarWidthForViewport(w - 10, viewportWidth));
               } else if (e.key === 'ArrowRight') {
                 e.preventDefault();
-                setSidebarWidth((w) => clampSidebarWidth(w + 10));
+                setSidebarWidth((w) => clampSidebarWidthForViewport(w + 10, viewportWidth));
               } else if (e.key === 'Home' || e.key === 'Enter' || e.key === '0') {
                 e.preventDefault();
                 handleResetSidebarWidth();
               }
             }}
-            className="group/resize absolute inset-y-0 -right-[2px] z-30 hidden w-[4px] cursor-col-resize select-none focus:outline-none lg:block"
+            className="group/resize absolute inset-y-0 -right-[2px] z-30 hidden w-[4px] cursor-col-resize select-none focus:outline-none md:block"
           >
             <div
               className={`mx-auto h-full w-[2px] transition-colors ${
@@ -3351,22 +3367,28 @@ export default function App() {
                   )}
 
                   {domain !== 'system' && workspaceView === 'companion' && (
-                    <MobileProactiveCompanion
-                      settings={settings}
-                      serverGeminiConfigured={serverGeminiConfigured}
-                      masterInstructions={masterInstructions}
-                      onOpenLiveVoice={() => {
-                        navigateDomain('workspace');
-                        setWorkspaceView('chat');
-                        setLiveTriggerNonce((n) => n + 1);
-                      }}
-                      onOpenLocalAgent={() => {
-                        navigateDomain('workspace');
-                        setWorkspaceView('local_agent');
-                      }}
-                      onOpenDrawer={() => setMobileDrawerOpen(true)}
-                      onNotify={(msg) => showNotify(msg)}
-                    />
+                    <div className="flex h-full w-full flex-col overflow-hidden">
+                      {renderDomainTopbar('Trợ lý Dot (Sherry)')}
+                      <div className="min-h-0 flex-1 overflow-hidden">
+                        <MobileProactiveCompanion
+                          settings={settings}
+                          bridgeConnected={bridgeConnected}
+                          serverGeminiConfigured={serverGeminiConfigured}
+                          masterInstructions={masterInstructions}
+                          onOpenLiveVoice={() => {
+                            navigateDomain('workspace');
+                            setWorkspaceView('chat');
+                            setLiveTriggerNonce((n) => n + 1);
+                          }}
+                          onOpenLocalAgent={() => {
+                            navigateDomain('workspace');
+                            setWorkspaceView('orca_fleet');
+                          }}
+                          onOpenDrawer={() => setMobileDrawerOpen(true)}
+                          onNotify={(msg) => showNotify(msg)}
+                        />
+                      </div>
+                    </div>
                   )}
 
                   {domain !== 'system' &&
@@ -3486,7 +3508,20 @@ export default function App() {
                         onDispatchPromptToChat={(prompt) => {
                           navigateDomain('workspace');
                           setWorkspaceView('chat');
-                          setPendingPromptRequest({ prompt, nonce: Date.now() });
+                          if (prompt.trim()) {
+                            setPendingPromptRequest({ prompt, nonce: Date.now() });
+                          }
+                        }}
+                        routeBreadcrumb={activeRoute.breadcrumb}
+                        onOpenDotHelp={() => setDotHelpOpen(true)}
+                        onOpenOrcaFleet={() => {
+                          setWorkerTried(true);
+                          navigateDomain('workspace');
+                          setWorkspaceView('orca_fleet');
+                        }}
+                        onWorkerActivityChange={(delta) => {
+                          setWorkerTried(true);
+                          setActiveWorkerCount((c) => Math.max(0, c + delta));
                         }}
                         onNotify={showNotify}
                       />
@@ -3499,10 +3534,15 @@ export default function App() {
                         <SystemControlDomain
                           settings={settings}
                           bridgeConnected={bridgeConnected}
+                          activeWorkerCount={activeWorkerCount}
                           serverGeminiConfigured={serverGeminiConfigured}
                           authSignedIn={Boolean(authUser)}
                           authDisplayName={authUser?.displayName || authUser?.email || null}
                           initialTab={systemInitialTab}
+                          onActiveTabChange={(tab) => {
+                            setSystemInitialTab(tab);
+                            if (tab === 'specs_tree') setSpecsTreeVisited(true);
+                          }}
                           onSyncAutomation={handleSyncAutomation}
                           onDeleteAutomation={handleDeleteAutomation}
                           onOpenSettings={() => openSettingsAt('models')}
@@ -3833,7 +3873,12 @@ export default function App() {
         onSignInGoogle={handleSignInGoogle}
         onSignOutGoogle={handleSignOutGoogle}
         auditLogs={auditLogs}
-        onBridgeStatusChange={setBridgeConnected}
+        bridgeConnected={bridgeConnected}
+        bridgeLastSyncedAt={bridgeLastSyncedAt}
+        onBridgeStatusChange={(connected, syncedAt) => {
+          setBridgeConnected(connected);
+          if (syncedAt !== undefined) setBridgeLastSyncedAt(syncedAt);
+        }}
         onNotify={(msg) => showNotify(msg)}
         masterInstructions={masterInstructions}
         onMasterInstructionsChange={(next) => {
@@ -3939,6 +3984,37 @@ export default function App() {
         pinRecord={pinRecord}
         motionPreference={settings.motionPreference}
         onUnlock={() => setIsPinLocked(false)}
+      />
+
+      {/* Phase 2: Non-blocking Parallel Async Worker Drawer (SSE) */}
+      <ParallelWorkerDrawer
+        open={workerDrawerOpen}
+        onClose={() => setWorkerDrawerOpen(false)}
+        bridgeBaseUrl={settings.bridgeBaseUrl}
+        bridgeToken={settings.bridgeToken}
+        bridgeConnected={bridgeConnected}
+        onJobCountChange={(active) => setActiveWorkerCount(active)}
+        onNotify={(msg) => showNotify(msg)}
+      />
+
+      {/* Global Floating Cute Companion Dot (Context-Aware Help Drawer + Greeting Bubble) */}
+      <FloatingCuteDot
+        open={dotHelpOpen}
+        onOpenChange={setDotHelpOpen}
+        route={activeRoute}
+        bridgeConnected={bridgeConnected}
+        bridgeConfigured={Boolean(settings.bridgeBaseUrl.trim())}
+        activeWorkerCount={activeWorkerCount}
+        artifactsCount={artifacts.length}
+        onSendToChat={(prompt) => {
+          navigateDomain('workspace');
+          setWorkspaceView('chat');
+          setPendingPromptRequest({ prompt, nonce: Date.now() });
+        }}
+        onOpenSpecsTree={() => {
+          setSpecsTreeVisited(true);
+          openSystemControlAt('specs_tree');
+        }}
       />
 
       {/* 5-second Undo Toast */}

@@ -769,6 +769,281 @@ async function startServer() {
     res.json({ ok: true, manifest });
   });
 
+  // 1c. V5 Convergence — Tier A Artifact Authority Receipts (Case 03 · GP-02 / GP-07)
+  const issuedAuthorityReceipts = new Map<string, Record<string, unknown>>();
+  app.post('/api/v2/authority/issue-receipt', async (req, res) => {
+    try {
+      const {
+        workId = 'W-AUTO',
+        artifactId,
+        versionId = 1,
+        content = '',
+        builderId = 'one_app_builder',
+        verifierId = 'core_verifier_gp07',
+        note,
+      } = req.body ?? {};
+      if (!artifactId || typeof artifactId !== 'string') {
+        res.status(400).json({ ok: false, error: 'Thiếu artifactId hợp lệ.' });
+        return;
+      }
+      const { issueArtifactReceipt } = await import('./src/core/v5ConvergenceAuthority');
+      const receipt = await issueArtifactReceipt({
+        receiptId: `rcpt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        workId: String(workId),
+        artifactId,
+        versionId: Number(versionId) || 1,
+        content: String(content),
+        builderId: String(builderId),
+        verifierId: String(verifierId),
+        note: typeof note === 'string' ? note : undefined,
+      });
+      issuedAuthorityReceipts.set(receipt.receiptId, receipt as unknown as Record<string, unknown>);
+      res.json({ ok: true, receipt });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Lỗi cấp phát authority receipt.',
+      });
+    }
+  });
+
+  // 1d. Phase 2 — Async Multi-Thread Worker Pool + SSE /api/v2/jobs/stream (Plan -> Execute -> Rewind)
+  const asyncWorkerJobs = new Map<string, Record<string, unknown>>();
+  const sseJobClients = new Set<express.Response>();
+
+  const broadcastJobEvent = (eventName: string, data: Record<string, unknown>) => {
+    const payload = `data: ${JSON.stringify({ type: eventName, timestamp: Date.now(), ...data })}\n\n`;
+    for (const client of sseJobClients) {
+      try {
+        client.write(payload);
+      } catch {
+        sseJobClients.delete(client);
+      }
+    }
+  };
+
+  app.get('/api/v2/jobs', (_req, res) => {
+    res.json({ ok: true, dataOrigin: 'SANDBOX_MOCK', jobs: Array.from(asyncWorkerJobs.values()) });
+  });
+
+  app.get('/api/v2/jobs/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    res.write(
+      `data: ${JSON.stringify({
+        type: 'snapshot',
+        timestamp: Date.now(),
+        jobs: Array.from(asyncWorkerJobs.values()),
+      })}\n\n`,
+    );
+    sseJobClients.add(res);
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 20_000);
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseJobClients.delete(res);
+    });
+  });
+
+  const MAX_ASYNC_WORKER_JOBS = 50;
+  const recentDispatchFingerprints = new Map<string, { jobId: string; ts: number }>();
+
+  const handleDispatchAsyncJob = async (req: express.Request, res: express.Response) => {
+    const {
+      workId,
+      title = 'Tác vụ Worker song song',
+      kind = 'artifact_build',
+      workerHint,
+      workerId,
+      artifactId,
+      stepLabels,
+    } = req.body ?? {};
+    const normalizedKind =
+      kind === 'mcp_tool' || kind === 'code_analysis' || kind === 'live_voice_task'
+        ? kind
+        : 'artifact_build';
+    const cleanTitle = String(title).trim() || 'Tác vụ Worker song song';
+    const now = Date.now();
+    const dedupKey = `${normalizedKind}::${cleanTitle.toLowerCase()}::${artifactId ? String(artifactId) : ''}`;
+    for (const [k, v] of recentDispatchFingerprints.entries()) {
+      if (now - v.ts > 1500) recentDispatchFingerprints.delete(k);
+    }
+    const recent = recentDispatchFingerprints.get(dedupKey);
+    if (recent && now - recent.ts <= 1500) {
+      const existingJob = asyncWorkerJobs.get(recent.jobId);
+      if (existingJob) {
+        res.status(200).json({
+          ok: true,
+          deduped: true,
+          job_id: recent.jobId,
+          job: existingJob,
+          dataOrigin: 'SANDBOX_MOCK',
+        });
+        return;
+      }
+    }
+
+    const { createOrchestratedWorkerJob, advanceOrchestratedJobStep } = await import(
+      './src/core/bridgeLiveClient'
+    );
+    const jobId = `job_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const job = createOrchestratedWorkerJob({
+      jobId,
+      workId: workId ? String(workId) : undefined,
+      title: cleanTitle,
+      kind: normalizedKind,
+      workerId: String(workerHint || workerId || `worker_pool_${(asyncWorkerJobs.size % 4) + 1}`),
+      artifactId: artifactId ? String(artifactId) : undefined,
+      stepLabels: Array.isArray(stepLabels) ? stepLabels.map(String) : undefined,
+      dataOrigin: 'SANDBOX_MOCK',
+    });
+
+    // Enforce bounded ring buffer (MAX_ASYNC_WORKER_JOBS = 50) to prevent unbounded memory growth
+    while (asyncWorkerJobs.size >= MAX_ASYNC_WORKER_JOBS) {
+      const oldestKey = asyncWorkerJobs.keys().next().value;
+      if (!oldestKey) break;
+      asyncWorkerJobs.delete(oldestKey);
+    }
+    asyncWorkerJobs.set(jobId, job as unknown as Record<string, unknown>);
+    recentDispatchFingerprints.set(dedupKey, { jobId, ts: now });
+    broadcastJobEvent('job_created', { job });
+
+    // Non-blocking background checkpoint progression so callers receive job_id immediately
+    job.steps.forEach((st, idx) => {
+      setTimeout(() => {
+        const latest = asyncWorkerJobs.get(jobId) as typeof job | undefined;
+        if (!latest || latest.status === 'paused' || latest.status === 'failed') return;
+        const draftBody =
+          idx === job.steps.length - 1
+            ? `# ${latest.title}\n\n> **Trạng thái GP-07:** Bản nháp tự sinh bởi \`${latest.workerId}\` (Work \`${latest.workId}\`) — chưa có Verifier độc lập ký.\n\n- **Nguồn thực thi:** ${latest.dataOrigin}\n- **Số checkpoint:** ${latest.checkpointCount + 1}\n- **Bước hoàn tất:** ${latest.steps.map((s) => s.label).join(' → ')}\n`
+            : undefined;
+        const updated = advanceOrchestratedJobStep(
+          latest,
+          st.stepId,
+          `chk_${jobId}_${idx + 1}`,
+          `Hoàn tất [${st.phase}] ${st.label}`,
+          draftBody,
+        );
+        asyncWorkerJobs.set(jobId, updated as unknown as Record<string, unknown>);
+        broadcastJobEvent('job_progress', { job: updated });
+      }, (idx + 1) * 1100);
+    });
+
+    res.status(202).json({ ok: true, job_id: jobId, job, dataOrigin: 'SANDBOX_MOCK' });
+  };
+
+  app.post('/api/v2/jobs', (req, res) => {
+    void handleDispatchAsyncJob(req, res);
+  });
+
+  app.post('/api/v2/jobs/dispatch', (req, res) => {
+    void handleDispatchAsyncJob(req, res);
+  });
+
+  app.post('/api/v2/jobs/:jobId/pause', async (req, res) => {
+    const existing = asyncWorkerJobs.get(req.params.jobId);
+    if (!existing) {
+      res.status(404).json({ ok: false, error: 'Không tìm thấy job_id.' });
+      return;
+    }
+    const { applyJobControlTransition } = await import('./src/core/bridgeLiveClient');
+    const action = req.body?.action === 'resume' ? 'resume' : 'pause';
+    const updated = applyJobControlTransition(existing as never, action);
+    asyncWorkerJobs.set(req.params.jobId, updated as unknown as Record<string, unknown>);
+    broadcastJobEvent('job_paused', { job: updated });
+    res.json({ ok: true, job: updated, dataOrigin: updated.dataOrigin });
+  });
+
+  app.post('/api/v2/jobs/:jobId/checkpoint', async (req, res) => {
+    const existing = asyncWorkerJobs.get(req.params.jobId);
+    if (!existing) {
+      res.status(404).json({ ok: false, error: 'Không tìm thấy job_id.' });
+      return;
+    }
+    const { applyJobControlTransition } = await import('./src/core/bridgeLiveClient');
+    const note = typeof req.body?.note === 'string' ? req.body.note : 'Lưu thủ công từ Worker Drawer';
+    const updated = applyJobControlTransition(existing as never, 'checkpoint', { note });
+    asyncWorkerJobs.set(req.params.jobId, updated as unknown as Record<string, unknown>);
+    broadcastJobEvent('job_checkpoint', { job: updated });
+    res.json({ ok: true, job: updated, dataOrigin: updated.dataOrigin });
+  });
+
+  app.post('/api/v2/jobs/:jobId/handoff', async (req, res) => {
+    const existing = asyncWorkerJobs.get(req.params.jobId);
+    if (!existing) {
+      res.status(404).json({ ok: false, error: 'Không tìm thấy job_id.' });
+      return;
+    }
+    const { applyJobControlTransition } = await import('./src/core/bridgeLiveClient');
+    const nextWorkerId = String(req.body?.nextWorkerId || `worker_recovery_${Date.now() % 100}`);
+    const note = String(req.body?.reason || req.body?.note || 'Execution Recovery từ checkpoint gần nhất');
+    const updated = applyJobControlTransition(existing as never, 'handoff', { nextWorkerId, note });
+    asyncWorkerJobs.set(req.params.jobId, updated as unknown as Record<string, unknown>);
+    broadcastJobEvent('job_handoff', { job: updated });
+    res.json({ ok: true, job: updated, dataOrigin: updated.dataOrigin });
+  });
+
+  // 1e. V5 Convergence — Tier D Sensory Hub Unified Ingestion API (Audio VAD + Visual + Kill Switch)
+  let serverSensoryState = {
+    killSwitchActive: false,
+    audioVadEnabled: false,
+    vadThresholdDb: -38,
+    visualChannelMode: 'off',
+    eventsCount: 0,
+  };
+
+  app.get('/api/v2/sensory/status', (_req, res) => {
+    res.json({ ok: true, state: serverSensoryState });
+  });
+
+  app.post('/api/v2/sensory/kill-switch', (req, res) => {
+    const active = Boolean(req.body?.active);
+    serverSensoryState = {
+      ...serverSensoryState,
+      killSwitchActive: active,
+      audioVadEnabled: active ? false : serverSensoryState.audioVadEnabled,
+      visualChannelMode: active ? 'off' : serverSensoryState.visualChannelMode,
+    };
+    res.json({ ok: true, state: serverSensoryState });
+  });
+
+  app.post('/api/v2/sensory/audio', async (req, res) => {
+    const { evaluateSensoryAudioFrame } = await import('./src/core/v5ConvergenceRuntime');
+    const rmsDb = Number(req.body?.rmsDb ?? -60);
+    const verdict = evaluateSensoryAudioFrame({
+      rmsDb,
+      vadThresholdDb: serverSensoryState.vadThresholdDb,
+      killSwitchActive: serverSensoryState.killSwitchActive,
+    });
+    if (verdict.accepted) serverSensoryState.eventsCount += 1;
+    res.status(verdict.accepted ? 200 : 202).json({ ok: true, ...verdict });
+  });
+
+  app.post('/api/v2/sensory/visual', (req, res) => {
+    if (serverSensoryState.killSwitchActive) {
+      res.status(403).json({
+        ok: false,
+        accepted: false,
+        reason: 'KILL_SWITCH_ACTIVE: Từ chối nhận khung hình khi đang ngắt quyền riêng tư.',
+      });
+      return;
+    }
+    serverSensoryState.eventsCount += 1;
+    res.json({
+      ok: true,
+      accepted: true,
+      channel: String(req.body?.channel || 'mobile_webrtc'),
+      receivedAt: Date.now(),
+    });
+  });
+
   // 1a. Live Backend Ship Readiness Checkpoints diagnostics
   app.get('/api/health/checkpoints', (_req, res) => {
     const key = process.env.GEMINI_API_KEY?.trim();
@@ -1604,7 +1879,8 @@ async function startServer() {
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), PROXY_TIMEOUT_MS);
+    const effectiveTimeoutMs = kind === 'health_ping' ? Math.min(PROXY_TIMEOUT_MS, 3_500) : PROXY_TIMEOUT_MS;
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
     const startedAt = Date.now();
 
     try {

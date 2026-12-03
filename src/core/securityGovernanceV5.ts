@@ -111,9 +111,11 @@ export function detectTranscriptSecrets(text: string): SecretGuardResult {
         maskedSnippet: maskSecretDlp(token),
       });
     }
-    redacted = redacted.replace(new RegExp(spec.re.source, spec.re.flags), (full, g1) =>
-      g1 ? full.replace(g1, '[REDACTED_SECRET]') : '[REDACTED_SECRET]',
-    );
+    redacted = redacted.replace(new RegExp(spec.re.source, spec.re.flags), (...args) => {
+      const full = String(args[0] ?? '');
+      const g1 = typeof args[1] === 'string' ? args[1] : null;
+      return g1 ? full.replace(g1, '[REDACTED_SECRET]') : '[REDACTED_SECRET]';
+    });
   }
 
   return {

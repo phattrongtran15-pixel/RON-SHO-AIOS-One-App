@@ -4,6 +4,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertCircle,
   ArrowDown,
+  BookOpen,
   BookmarkPlus,
   Box,
   Check,
@@ -139,13 +140,12 @@ import { DocumentCanvas } from './DocumentCanvas';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { MissionExecutionPanel } from './MissionExecutionPanel';
 import { NotebookDrawer } from './NotebookDrawer';
+import { NotebookThreeColumnView } from './NotebookThreeColumnView';
 import { SkillLibraryView } from './SkillLibraryView';
 import {
   buildMultiLayerCognitiveInstruction,
   parseMultiLayerResponse,
 } from '../../core/cognitiveLoop';
-import { LocalAgent } from './LocalAgent';
-import { BotRooms } from './BotRooms';
 import {
   AGENT_PROMPTS_GALLERY,
   MEETING_TRANSFORMER_TEMPLATES,
@@ -156,12 +156,26 @@ import {
   type MasterInstructionsConfig,
 } from '../../core/masterInstructions';
 import { parseNaturalScheduleCommand } from '../../core/securityGovernanceV5';
+import {
+  buildStrictGroundedRequest,
+  detectStaleArtifacts,
+} from '../../core/v5ConvergenceAuthority';
+import { SuperModesBar, type ChatSuperMode } from './SuperModesBar';
+import { NotesKnowledgeView } from './NotesKnowledgeView';
+import { AiExplorerView } from './AiExplorerView';
+import { OrcaFleetCodeRunnerView } from './OrcaFleetCodeRunnerView';
+import { FriendlyErrorRetryCard } from './FriendlyErrorRetryCard';
+import { ProactiveAutomationPill } from './ProactiveAutomationPill';
+import {
+  classifyFriendlyApiError,
+  loadAutoFallbackConfig,
+  saveAutoFallbackConfig,
+  type FriendlyApiError,
+  type ProactiveAutomationSuggestion,
+} from '../../core/smartOperations';
 
 const WorkbenchCustomize = lazy(() =>
   import('./WorkbenchCustomize').then((m) => ({ default: m.WorkbenchCustomize })),
-);
-const CustomAgentsSeriesView = lazy(() =>
-  import('./CustomAgentsSeriesView').then((m) => ({ default: m.CustomAgentsSeriesView })),
 );
 const LiveVoiceOverlay = lazy(() =>
   import('./LiveVoiceOverlay').then((m) => ({ default: m.LiveVoiceOverlay })),
@@ -249,6 +263,10 @@ interface WorkspaceDomainProps {
   onToggleMasterInstructions?: () => void;
   onOpenPersonalization?: () => void;
   onDispatchPromptToChat?: (prompt: string) => void;
+  routeBreadcrumb?: string[];
+  onOpenDotHelp?: () => void;
+  onOpenOrcaFleet?: () => void;
+  onWorkerActivityChange?: (delta: number) => void;
   onNotify: (text: string, undoAction?: () => void) => void;
 }
 
@@ -358,8 +376,14 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   onToggleMasterInstructions,
   onOpenPersonalization,
   onDispatchPromptToChat,
+  routeBreadcrumb,
+  onOpenDotHelp,
+  onOpenOrcaFleet,
+  onWorkerActivityChange,
   onNotify,
 }) => {
+  const [chatSuperMode, setChatSuperMode] = useState<ChatSuperMode>('standard');
+  const [focusedCodePath, setFocusedCodePath] = useState<string | null>(null);
   // Co-Pilot layout states (400px default resizable, collapsible, expandable fullscreen)
   const [copilotOpen, setCopilotOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
@@ -409,6 +433,53 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   const stoppedManuallyRef = useRef(false);
   const prevStreamingRef = useRef(false);
 
+  // Smart Operations V5.4: Incognito Mode (strictly ephemeral) & 503 Friendly Error / Auto-Fallback
+  const [incognitoMode, setIncognitoMode] = useState(false);
+  const [incognitoMessages, setIncognitoMessages] = useState<ChatMessage[]>([]);
+  const [incognitoDraft, setIncognitoDraft] = useState('');
+  const [friendlyErrorState, setFriendlyErrorState] = useState<{
+    info: FriendlyApiError;
+    retrySession: Session;
+    retryHistory: ChatMessage[];
+    isIncognito: boolean;
+  } | null>(null);
+
+  const recentMemoryTerms = useMemo(() => {
+    if (incognitoMode) return [];
+    const terms: string[] = [];
+    if (activeProject?.name) terms.push(activeProject.name);
+    for (const a of artifacts.slice(0, 8)) {
+      if (a.title) terms.push(a.title);
+    }
+    for (const p of pages.slice(0, 6)) {
+      if (p.title) terms.push(p.title);
+    }
+    return terms;
+  }, [incognitoMode, activeProject?.name, artifacts, pages]);
+
+  const staleArtifactsCount = useMemo(
+    () => artifacts.filter((a) => a.staleNeedsRecheck).length,
+    [artifacts],
+  );
+
+  const wipeIncognitoState = () => {
+    setIncognitoMessages([]);
+    setIncognitoDraft('');
+    setFriendlyErrorState(null);
+  };
+
+  const handleToggleIncognito = () => {
+    if (incognitoMode) {
+      wipeIncognitoState();
+      setIncognitoMode(false);
+      onNotify('Đã thoát Chế độ Ẩn danh và xóa sạch toàn bộ nội dung tạm thời.');
+    } else {
+      wipeIncognitoState();
+      setIncognitoMode(true);
+      onNotify('Đã bật Chế độ Ẩn danh · Không lưu lịch sử, bộ nhớ hay gửi tín hiệu sang Dot.');
+    }
+  };
+
   const activeApprovalBatch = activeSession
     ? approvalBatchBySession[activeSession.id] ?? null
     : null;
@@ -419,6 +490,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
 
   // Capability drawers & overlays
   const [notebookOpen, setNotebookOpen] = useState(false);
+  const [notebookThreeColOpen, setNotebookThreeColOpen] = useState(false);
   const [liveOpen, setLiveOpen] = useState(false);
   const [openArtifactId, setOpenArtifactId] = useState<string | null>(null);
   const [artifactWidthPercent, setArtifactWidthPercent] = useState(48);
@@ -666,6 +738,32 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     [projectSources],
   );
 
+  // Knowledge Freshness watcher: flag dependent artifacts STALE_NEEDS_RECHECK when source hash changes
+  useEffect(() => {
+    const trackedArtifacts = artifacts.filter(
+      (a) => a.sourceHashes && Object.keys(a.sourceHashes).length > 0,
+    );
+    if (trackedArtifacts.length === 0) return;
+    let cancelled = false;
+    void detectStaleArtifacts(trackedArtifacts, sources).then(async (report) => {
+      if (cancelled) return;
+      for (const art of trackedArtifacts) {
+        const res = report[art.id];
+        if (res?.stale && !art.staleNeedsRecheck) {
+          await db.artifacts.update(art.id, {
+            staleNeedsRecheck: true,
+            verificationState: 'UNKNOWN',
+            acceptedByHuman: false,
+            updatedAt: Date.now(),
+          });
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sources, artifacts]);
+
   const activeRole = useMemo(() => {
     if (!activeSession?.roleId) {
       return roles.find((r) => r.isDefault) ?? roles[0] ?? null;
@@ -818,6 +916,10 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   };
 
   const handleDraftChange = async (val: string) => {
+    if (incognitoMode) {
+      setIncognitoDraft(val);
+      return;
+    }
     const session = await ensureSession();
     await persistSessionDraft(session.id, val);
   };
@@ -1147,9 +1249,18 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     extraContents?: Array<Record<string, unknown>>,
     accumulatedSteps: ToolExecutionStep[] = [],
     toolDepth: number = 0,
+    options?: {
+      modelOverride?: string;
+      skipSimulated503?: boolean;
+      isIncognitoTurn?: boolean;
+      isFallbackAttempt?: boolean;
+    },
   ) => {
+    const isIncognitoTurn = Boolean(options?.isIncognitoTurn ?? incognitoMode);
+    const effectiveModel = options?.modelOverride || session.model || settings.defaultModel;
     const controller = new AbortController();
     abortRef.current = controller;
+    setFriendlyErrorState(null);
     setIsStreaming(true);
     setStreamingContent('');
     setStreamingSources([]);
@@ -1221,8 +1332,19 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     const masterBlock = masterInstructions
       ? buildMasterInstructionsBlock(masterInstructions)
       : '';
-    const masterDirective = masterBlock ? `\n\n${masterBlock}` : '';
-    const systemInstruction = `${baseInstruction}${masterDirective}\n\n${v3Directive}${multiLayerDirective}`;
+    const backgroundSystemPrompt = `${baseInstruction}\n\n${v3Directive}${multiLayerDirective}`;
+
+    // Case 04 Strict Grounding Enforcer at Request Builder level
+    const groundedReq = buildStrictGroundedRequest({
+      strictSourcesOnly: Boolean(session.strictSourcesOnly),
+      userPrompt: latestUserPrompt,
+      history: historyMessages,
+      sources: projectSources,
+      backgroundSystemPrompt,
+      masterInstructionsBlock: masterBlock,
+      enableWebSearch: session.webSearchEnabled,
+      enableTools: settings.enableAgentTools,
+    });
 
     let capturedSources: GroundingSource[] = [];
     let capturedQueries: string[] = [];
@@ -1230,29 +1352,43 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     let rawReply = '';
 
     try {
-      rawReply = await streamAiResponse({
-        settings,
-        serverGeminiConfigured,
-        model: session.model || settings.defaultModel,
-        messages: historyMessages,
-        systemInstruction,
-        enableWebSearch: session.webSearchEnabled,
-        enableTools: settings.enableAgentTools,
-        extraContents,
-        signal: controller.signal,
-        onChunk: (delta) => {
-          setStreamingContent((prev) => prev + delta);
-        },
-        onGrounding: (srcs, qs) => {
-          capturedSources = srcs;
-          capturedQueries = qs;
-          setStreamingSources(srcs);
-          setStreamingQueries(qs);
-        },
-        onFunctionCalls: (proposals) => {
-          capturedProposals = proposals;
-        },
-      });
+      // Optional test hook from Settings to verify 503 Friendly Card & Auto-Fallback immediately
+      const fbCfg = loadAutoFallbackConfig();
+      if (fbCfg.simulate503NextTurn && !options?.skipSimulated503) {
+        saveAutoFallbackConfig({ ...fbCfg, simulate503NextTurn: false });
+        throw new Error(
+          '{"error":{"code":503,"message":"The model is overloaded. Please try again later.","status":"UNAVAILABLE"}}',
+        );
+      }
+
+      if (effectiveModel === 'local_fallback') {
+        rawReply =
+          `**[Chế độ Local Fallback — GP-02]**\n\nModel Cloud đang quá tải tạm thời. Hệ thống đã giữ nguyên yêu cầu gốc của bạn mà không làm gián đoạn luồng làm việc:\n\n> ${latestUserPrompt}\n\n- Bạn có thể tiếp tục chỉnh sửa prompt, mở Kho Artifact hoặc bấm chọn lại model Cloud khi dịch vụ ổn định.\n- Trạng thái trung thực (GP-02): Phản hồi dự phòng cục bộ, chưa gọi mô hình Cloud.`;
+      } else {
+        rawReply = await streamAiResponse({
+          settings,
+          serverGeminiConfigured,
+          model: effectiveModel,
+          messages: groundedReq.messages,
+          systemInstruction: groundedReq.systemInstruction,
+          enableWebSearch: groundedReq.enableWebSearch,
+          enableTools: groundedReq.enableTools,
+          extraContents,
+          signal: controller.signal,
+          onChunk: (delta) => {
+            setStreamingContent((prev) => prev + delta);
+          },
+          onGrounding: (srcs, qs) => {
+            capturedSources = srcs;
+            capturedQueries = qs;
+            setStreamingSources(srcs);
+            setStreamingQueries(qs);
+          },
+          onFunctionCalls: (proposals) => {
+            capturedProposals = proposals;
+          },
+        });
+      }
 
       if (capturedProposals.length > 0) {
         const docProposals = capturedProposals.filter((p) =>
@@ -1345,9 +1481,6 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       // Detect Canvas Artifacts (HTML, substantial code, long markdown)
       const detected = extractArtifactsFromMarkdown(cleanText);
       const savedArtifactIds: string[] = [];
-
-      const latestUserPrompt =
-        [...historyMessages].reverse().find((m) => m.role === 'user')?.content ?? '';
 
       for (const draft of detected) {
         const inferCategory =
@@ -1446,18 +1579,22 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         followUps: followUps.length > 0 ? followUps : undefined,
         toolSteps: accumulatedSteps.length > 0 ? accumulatedSteps : undefined,
         artifactIds: savedArtifactIds.length > 0 ? savedArtifactIds : undefined,
-        modelUsed: session.model || settings.defaultModel,
-        providerUsed: settings.activeProvider,
+        modelUsed: effectiveModel,
+        providerUsed: effectiveModel === 'local_fallback' ? 'ollama' : settings.activeProvider,
         multiLayerTrace: parsedMultiLayer?.trace,
       };
 
-      const latest = await db.sessions.get(session.id);
-      const nextMessages = [...(latest?.messages ?? historyMessages), assistantMsg];
-      await persistSessionUpdate(session.id, { messages: nextMessages });
-      const synced = await db.sessions.get(session.id);
-      if (synced) onSyncSession(synced);
+      if (isIncognitoTurn) {
+        setIncognitoMessages([...historyMessages, assistantMsg]);
+      } else {
+        const latest = await db.sessions.get(session.id);
+        const nextMessages = [...(latest?.messages ?? historyMessages), assistantMsg];
+        await persistSessionUpdate(session.id, { messages: nextMessages });
+        const synced = await db.sessions.get(session.id);
+        if (synced) onSyncSession(synced);
+      }
 
-      setMissionsBySession((prev) => {
+      if (!isIncognitoTurn) setMissionsBySession((prev) => {
         const m = prev[session.id];
         if (!m) return prev;
         let nextMission = recordMissionExecution(m, {
@@ -1494,14 +1631,18 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             content: `${rawReply.trim()}\n\n*(Đã dừng bởi người dùng)*`,
             createdAt: Date.now(),
           };
-          const latest = await db.sessions.get(session.id);
-          await persistSessionUpdate(session.id, {
-            messages: [...(latest?.messages ?? historyMessages), stoppedMsg],
-          });
-          const synced = await db.sessions.get(session.id);
-          if (synced) onSyncSession(synced);
+          if (isIncognitoTurn) {
+            setIncognitoMessages([...historyMessages, stoppedMsg]);
+          } else {
+            const latest = await db.sessions.get(session.id);
+            await persistSessionUpdate(session.id, {
+              messages: [...(latest?.messages ?? historyMessages), stoppedMsg],
+            });
+            const synced = await db.sessions.get(session.id);
+            if (synced) onSyncSession(synced);
+          }
         }
-        setMissionsBySession((prev) => {
+        if (!isIncognitoTurn) setMissionsBySession((prev) => {
           const m = prev[session.id];
           if (!m) return prev;
           return {
@@ -1513,9 +1654,19 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             }),
           };
         });
+      } else if (options?.isFallbackAttempt && effectiveModel !== 'local_fallback') {
+        // Cloud fallback model also failed/unavailable -> honestly cascade to GP-02 Local Fallback
+        setIsStreaming(false);
+        await runAssistantTurn(session, historyMessages, extraContents, accumulatedSteps, toolDepth, {
+          modelOverride: 'local_fallback',
+          skipSimulated503: true,
+          isIncognitoTurn,
+          isFallbackAttempt: true,
+        });
+        return;
       } else if (err instanceof MissingApiKeyError) {
         setKeySetupPromptOpen(true);
-        setMissionsBySession((prev) => {
+        if (!isIncognitoTurn) setMissionsBySession((prev) => {
           const m = prev[session.id];
           if (!m) return prev;
           return {
@@ -1529,22 +1680,15 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
         });
         onNotify('Cần nhập Gemini API Key trong Cài đặt trước khi gửi.');
       } else {
-        const errText =
-          err instanceof Error ? err.message : 'Không thể nhận phản hồi từ nhà cung cấp AI.';
-        const errMsg: ChatMessage = {
-          id: createId('msg'),
-          role: 'assistant',
-          content: '',
-          error: errText,
-          createdAt: Date.now(),
-        };
-        const latest = await db.sessions.get(session.id);
-        await persistSessionUpdate(session.id, {
-          messages: [...(latest?.messages ?? historyMessages), errMsg],
+        const fbCfg = loadAutoFallbackConfig();
+        const friendly = classifyFriendlyApiError(err, effectiveModel, latestUserPrompt, fbCfg);
+        setFriendlyErrorState({
+          info: friendly,
+          retrySession: session,
+          retryHistory: historyMessages,
+          isIncognito: isIncognitoTurn,
         });
-        const synced = await db.sessions.get(session.id);
-        if (synced) onSyncSession(synced);
-        setMissionsBySession((prev) => {
+        if (!isIncognitoTurn) setMissionsBySession((prev) => {
           const m = prev[session.id];
           if (!m) return prev;
           return {
@@ -1552,7 +1696,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             [session.id]: recordMissionExecution(m, {
               status: 'blocked',
               executor: executorLabel,
-              blocker: errText,
+              blocker: friendly.headline,
             }),
           };
         });
@@ -1739,15 +1883,17 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       return;
     }
 
-    // Pre-send guard on GitHub Pages / unconfigured provider: block cleanly before any network request (0 console 404/405)
+    // Pre-send guard on GitHub Pages / unconfigured provider: allow simulated 503 test to proceed cleanly
+    const preFbCfg = loadAutoFallbackConfig();
     if (
+      !preFbCfg.simulate503NextTurn &&
       settings.activeProvider === 'gemini' &&
       !serverGeminiConfigured &&
       !settings.geminiApiKey.trim()
     ) {
       setCopilotOpen(true);
       setKeySetupPromptOpen(true);
-      if (overrideText !== undefined && !session.draft.trim()) {
+      if (!incognitoMode && overrideText !== undefined && !session.draft.trim()) {
         await persistSessionDraft(session.id, content);
       }
       onNotify('Vui lòng nhập Gemini API Key trong Cài đặt để bắt đầu trò chuyện.');
@@ -1763,6 +1909,25 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       attachments: attachments.length > 0 ? [...attachments] : undefined,
       createdAt: Date.now(),
     };
+
+    if (incognitoMode) {
+      const nextIncogMessages = [...incognitoMessages, userMsg];
+      setIncognitoMessages(nextIncogMessages);
+      setIncognitoDraft('');
+      setAttachments([]);
+      requestAnimationFrame(() => scrollToBottom(true));
+      const ephemeralSession: Session = {
+        ...session,
+        id: 'incognito_ephemeral',
+        title: 'Phiên ẩn danh tạm thời',
+        messages: nextIncogMessages,
+        draft: '',
+      };
+      await runAssistantTurn(ephemeralSession, nextIncogMessages, undefined, [], 0, {
+        isIncognitoTurn: true,
+      });
+      return;
+    }
 
     const isFirstMessage = session.messages.length === 0;
     const nextMessages = [...session.messages, userMsg];
@@ -1781,6 +1946,43 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       { ...session, title: nextTitle, messages: nextMessages },
       nextMessages,
     );
+  };
+
+  const handleRetryFriendlyError = () => {
+    if (!friendlyErrorState) return;
+    const { retrySession, retryHistory, isIncognito } = friendlyErrorState;
+    setFriendlyErrorState(null);
+    void runAssistantTurn(retrySession, retryHistory, undefined, [], 0, {
+      skipSimulated503: true,
+      isIncognitoTurn: isIncognito,
+    });
+  };
+
+  const handleFallbackFriendlyError = () => {
+    if (!friendlyErrorState) return;
+    const { info, retrySession, retryHistory, isIncognito } = friendlyErrorState;
+    const targetModelId =
+      !serverGeminiConfigured && !settings.geminiApiKey.trim()
+        ? 'local_fallback'
+        : info.fallbackModelId;
+    setFriendlyErrorState(null);
+    if (!isIncognito && targetModelId !== 'local_fallback') {
+      void updateActiveSession({ model: targetModelId });
+    }
+    onNotify(`Đã chuyển sang ${targetModelId === 'local_fallback' ? 'Chế độ Local Fallback' : info.fallbackModelLabel} và giữ nguyên prompt gốc.`);
+    void runAssistantTurn(retrySession, retryHistory, undefined, [], 0, {
+      modelOverride: targetModelId,
+      skipSimulated503: true,
+      isIncognitoTurn: isIncognito,
+      isFallbackAttempt: true,
+    });
+  };
+
+  const handleScheduleFromAutomationPill = async (suggestion: ProactiveAutomationSuggestion) => {
+    const cmd = suggestion.promptText.startsWith('/schedule')
+      ? suggestion.promptText
+      : `/schedule ${suggestion.scheduleLabel || 'Mỗi thứ Tư 09:00 VN'}: ${suggestion.shortLine}`;
+    await handleSendPrompt(cmd, true);
   };
 
   // Run external prompt dispatched from Ctrl+K Command Palette ("Hỏi AI về mục này")
@@ -2350,50 +2552,190 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     </div>
   );
 
-  const renderSubviewTopbar = (sectionLabel: string) => (
-    <header className="sticky top-0 z-20 flex min-h-[48px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 px-2 backdrop-blur-sm md:h-[44px] md:min-h-0 md:px-3.5">
-      <div className="flex min-w-0 items-center gap-1 text-xs text-[var(--text-muted)]">
-        <button
-          type="button"
-          onClick={onOpenMobileDrawer}
-          aria-label="Mở thanh bên"
-          className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
-        >
-          <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
-        </button>
-        {!sidebarOpen && (
+  const renderSubviewTopbar = (sectionLabel: string) => {
+    const crumbs = routeBreadcrumb && routeBreadcrumb.length > 0 ? routeBreadcrumb : ['AI Workspace', sectionLabel];
+    return (
+      <header className="sticky top-0 z-20 flex min-h-[48px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/95 px-2 backdrop-blur-sm md:h-[44px] md:min-h-0 md:px-3.5">
+        <div className="flex min-w-0 items-center gap-1 text-xs text-[var(--text-muted)]">
           <button
             type="button"
-            onClick={onToggleSidebar}
-            aria-label="Hiện thanh bên"
-            title="Hiện thanh bên"
-            className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
+            onClick={onOpenMobileDrawer}
+            aria-label="Mở thanh bên"
+            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
           >
             <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
           </button>
-        )}
-        <button
-          type="button"
-          onClick={onOpenDocumentView}
-          className="hidden rounded-[8px] px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] sm:inline"
-        >
-          Workspace
-        </button>
-        <span className="hidden opacity-40 sm:inline">/</span>
-        <span className="truncate font-medium text-[var(--text-primary)]">{sectionLabel}</span>
-      </div>
+          {!sidebarOpen && (
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              aria-label="Hiện thanh bên"
+              title="Hiện thanh bên"
+              className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:flex"
+            >
+              <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
+            </button>
+          )}
+          <nav aria-label="Breadcrumb" data-testid="topbar-breadcrumb" className="flex min-w-0 items-center gap-1 truncate">
+            {crumbs.map((c, idx) => (
+              <React.Fragment key={`${c}-${idx}`}>
+                {idx > 0 && <ChevronRight className="h-3 w-3 shrink-0 opacity-45" />}
+                <span
+                  className={
+                    idx === crumbs.length - 1
+                      ? 'truncate font-medium text-[var(--text-primary)]'
+                      : 'hidden truncate sm:inline'
+                  }
+                >
+                  {c}
+                </span>
+              </React.Fragment>
+            ))}
+          </nav>
+        </div>
 
-      <button
-        type="button"
-        onClick={onOpenSettings}
-        aria-label="Mở Cài đặt"
-        title="Cài đặt & API Key"
-        className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
-      >
-        <Settings className="h-4 w-4" strokeWidth={1.75} />
-      </button>
-    </header>
-  );
+        <div className="flex shrink-0 items-center gap-1.5">
+          {onOpenDotHelp && (
+            <button
+              type="button"
+              data-testid="topbar-ask-dot-btn"
+              onClick={onOpenDotHelp}
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-violet-500/35 bg-violet-500/12 px-2.5 text-[11px] font-medium text-violet-200 transition-colors hover:bg-violet-500/22"
+            >
+              <Sparkles className="h-3 w-3 text-violet-300" />
+              <span>Hỏi Dot</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="Mở Cài đặt"
+            title="Cài đặt & API Key"
+            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-[8px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:hidden"
+          >
+            <Settings className="h-4 w-4" strokeWidth={1.75} />
+          </button>
+        </div>
+      </header>
+    );
+  };
+
+  if (workspaceView === 'notes') {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        {renderSubviewTopbar('Notes & Tri thức')}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <NotesKnowledgeView
+            pages={pages}
+            projects={projects}
+            activeProjectId={scopedProjectId}
+            onCreatePage={onCreatePage}
+            onUpdatePage={onUpdatePage}
+            onDeletePage={onDeletePage}
+            onOpenNotebook3Col={() => {
+              setNotebookThreeColOpen(true);
+              if (onDispatchPromptToChat) {
+                onDispatchPromptToChat('');
+              }
+            }}
+            onSendNoteToChat={(prompt) => {
+              if (onDispatchPromptToChat) {
+                onDispatchPromptToChat(prompt);
+              } else {
+                void updateActiveSession({ draft: prompt });
+                onNotify('Đã gửi ghi chú sang Chat & Live.');
+              }
+            }}
+            onNotify={(msg) => onNotify(msg)}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (workspaceView === 'explorer') {
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        {renderSubviewTopbar('AI Explorer')}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <AiExplorerView
+            settings={settings}
+            bridgeConnected={bridgeConnected}
+            activeProjectId={scopedProjectId}
+            onAttachContextToChat={(title, content) => {
+              if (onDispatchPromptToChat) {
+                onDispatchPromptToChat(content);
+              } else {
+                void updateActiveSession({ draft: content });
+              }
+              onNotify(`Đã gắn "${title}" vào ngữ cảnh Chat & Nguồn dự án.`);
+            }}
+            onSendToCodeRunner={(filePath) => {
+              setFocusedCodePath(filePath);
+              onOpenOrcaFleet?.();
+              onNotify(`Đã chuyển "${filePath}" sang Orca Code Runner.`);
+            }}
+            onOpenSettings={onOpenSettings}
+            onNotify={(msg) => onNotify(msg)}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (
+    workspaceView === 'orca_fleet' ||
+    workspaceView === 'bot_rooms' ||
+    workspaceView === 'agents_studio' ||
+    workspaceView === 'local_agent'
+  ) {
+    const initialSubTab =
+      workspaceView === 'bot_rooms'
+        ? 'bot_rooms'
+        : workspaceView === 'agents_studio'
+          ? 'agent_os'
+          : workspaceView === 'local_agent'
+            ? 'local_agent'
+            : focusedCodePath
+              ? 'code_runner'
+              : 'orchestrator';
+    return (
+      <div className="flex h-full w-full flex-col overflow-hidden">
+        {renderSubviewTopbar('Orca Fleet & Code Runner')}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <OrcaFleetCodeRunnerView
+            initialTab={initialSubTab}
+            settings={settings}
+            bridgeConnected={bridgeConnected}
+            projects={projects}
+            pages={pages}
+            activeProjectId={scopedProjectId}
+            serverGeminiConfigured={serverGeminiConfigured}
+            authUser={authUser}
+            focusedCodePath={focusedCodePath}
+            onOpenSettings={onOpenSettings}
+            onCreateWorkspacePage={async (title, content) => {
+              await onCreatePage(scopedProjectId, title, content);
+            }}
+            onOpenPage={(pageId) => {
+              onSelectPage?.(pageId);
+              onOpenDocumentView();
+            }}
+            onDispatchPromptToChat={(prompt) => {
+              if (onDispatchPromptToChat) {
+                onDispatchPromptToChat(prompt);
+              } else {
+                void updateActiveSession({ draft: prompt });
+                onNotify('Đã đưa prompt vào ô nhập Chat AI.');
+              }
+            }}
+            onWorkerActivityChange={onWorkerActivityChange}
+            onNotify={(msg) => onNotify(msg)}
+          />
+        </div>
+      </div>
+    );
+  }
 
   if (workspaceView === 'automation') {
     return (
@@ -2444,29 +2786,6 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     );
   }
 
-  if (workspaceView === 'agents_studio') {
-    return (
-      <div className="flex h-full w-full flex-col overflow-hidden">
-        <Suspense fallback={renderLazyFallback('AgentOS & Series Studio')}>
-          <CustomAgentsSeriesView
-            pages={pages}
-            projects={projects}
-            activeProjectId={scopedProjectId}
-            settings={settings}
-            onCreateWorkspacePage={async (title, content) => {
-              await onCreatePage(scopedProjectId, title, content);
-            }}
-            onOpenPage={(pageId) => {
-              onSelectPage?.(pageId);
-              onOpenDocumentView();
-            }}
-            onNotify={(msg) => onNotify(msg)}
-          />
-        </Suspense>
-      </div>
-    );
-  }
-
   if (workspaceView === 'studio') {
     return (
       <div className="flex h-full w-full flex-col overflow-hidden">
@@ -2510,62 +2829,26 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     );
   }
 
-  if (workspaceView === 'bot_rooms') {
-    return (
-      <div className="flex h-full w-full flex-col overflow-hidden">
-        <BotRooms
-          settings={settings}
-          projects={projects}
-          pages={pages}
-          activeProjectId={scopedProjectId}
-          serverGeminiConfigured={serverGeminiConfigured}
-          authUser={authUser}
-          onNotify={(msg) => onNotify(msg)}
-        />
-      </div>
-    );
-  }
-
-  if (workspaceView === 'local_agent') {
-    return (
-      <div className="flex h-full w-full flex-col overflow-hidden">
-        <LocalAgent
-          settings={settings}
-          projects={projects}
-          activeProjectId={scopedProjectId}
-          authUser={authUser}
-          onOpenBridgeSettings={onOpenSettings}
-          onDispatchAutoFixPrompt={(prompt) => {
-            if (onDispatchPromptToChat) {
-              onDispatchPromptToChat(prompt);
-            } else {
-              void updateActiveSession({ draft: prompt });
-              onNotify('Đã đưa prompt Auto-Fix vào ô nhập Chat AI.');
-            }
-          }}
-          onNotify={(msg) => onNotify(msg)}
-        />
-      </div>
-    );
-  }
-
   if (workspaceView === 'managed_browser') {
     return (
       <div className="flex h-full w-full flex-col overflow-hidden">
-        <Suspense
-          fallback={
-            <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Đang mở Trình duyệt nội bộ…</span>
-            </div>
-          }
-        >
-          <ManagedBrowserView
-            settings={settings}
-            onOpenSettings={onOpenSettings}
-            onNotify={(msg) => onNotify(msg)}
-          />
-        </Suspense>
+        {renderSubviewTopbar('Trình duyệt nội bộ')}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <Suspense
+            fallback={
+              <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>Đang mở Trình duyệt nội bộ…</span>
+              </div>
+            }
+          >
+            <ManagedBrowserView
+              settings={settings}
+              onOpenSettings={onOpenSettings}
+              onNotify={(msg) => onNotify(msg)}
+            />
+          </Suspense>
+        </div>
       </div>
     );
   }
@@ -2573,7 +2856,9 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
   if (workspaceView === 'artifacts') {
     return (
       <div className="flex h-full w-full flex-col overflow-hidden">
-        <ArtifactSpaceView
+        {renderSubviewTopbar('Kho Artifact')}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <ArtifactSpaceView
           artifacts={artifacts}
           projects={projects}
           selectedArtifactId={selectedArtifactId}
@@ -2599,7 +2884,8 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             onNotify('Đã đưa Artifact vào ô nhập Chat AI để tiếp tục tinh chỉnh.');
           }}
           onNotify={(msg) => onNotify(msg)}
-        />
+          />
+        </div>
       </div>
     );
   }
@@ -2633,7 +2919,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
     );
   }
 
-  const messages = activeSession?.messages ?? [];
+  const messages = incognitoMode ? incognitoMessages : activeSession?.messages ?? [];
 
   const liveMasterBlock = masterInstructions
     ? buildMasterInstructionsBlock(masterInstructions)
@@ -2738,7 +3024,9 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
       <div
         ref={containerRef}
         data-testid="ai-first-chat-view"
-        className="relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]"
+        className={`relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)] ${
+          incognitoMode ? 'ring-2 ring-inset ring-slate-400/40' : ''
+        }`}
       >
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
           {/* Serene Minimal Header */}
@@ -2763,23 +3051,48 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                   <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
                 </button>
               )}
-              <span className="truncate text-sm font-medium text-[var(--text-primary)]">
-                {activeSession && activeSession.messages.length > 0
-                  ? activeSession.title
-                  : 'RON-SHO AI Workspace'}
-              </span>
+              <nav aria-label="Breadcrumb" data-testid="topbar-breadcrumb" className="flex min-w-0 items-center gap-1 text-xs">
+                {(routeBreadcrumb && routeBreadcrumb.length > 0
+                  ? routeBreadcrumb
+                  : ['AI Workspace', 'Chat & Live']
+                ).map((c, idx, arr) => (
+                  <React.Fragment key={`${c}-${idx}`}>
+                    {idx > 0 && <ChevronRight className="h-3 w-3 shrink-0 opacity-45" />}
+                    <span
+                      className={
+                        idx === arr.length - 1
+                          ? 'truncate text-sm font-medium text-[var(--text-primary)]'
+                          : 'hidden truncate text-[var(--text-muted)] sm:inline'
+                      }
+                    >
+                      {c}
+                    </span>
+                  </React.Fragment>
+                ))}
+              </nav>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1.5">
+              {onOpenDotHelp && (
+                <button
+                  type="button"
+                  data-testid="topbar-ask-dot-btn"
+                  onClick={onOpenDotHelp}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-violet-500/35 bg-violet-500/12 px-2.5 text-xs font-medium text-violet-200 transition-colors hover:bg-violet-500/22"
+                >
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                  <span>Hỏi Dot</span>
+                </button>
+              )}
               {checkpoints.length > 0 && (
                 <button
                   type="button"
                   data-testid="chat-rewind-btn"
                   onClick={() => void handleRewindCheckpoint()}
                   title={`Quay lại mốc: ${checkpoints[0].label}`}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                 >
-                  <RotateCcw className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  <RotateCcw className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
                   <span>Rewind</span>
                 </button>
               )}
@@ -2788,37 +3101,51 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                 data-testid="chat-templates-gallery-btn"
                 onClick={() => setTemplatesGalleryOpen((v) => !v)}
                 title="12 Mẫu biến đổi ghi chú họp & Thư viện Prompt AgentOS"
-                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors ${
                   templatesGalleryOpen
                     ? 'border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]'
                     : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Mẫu họp &amp; Prompt</span>
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden xl:inline">Mẫu họp &amp; Prompt</span>
+              </button>
+              <button
+                type="button"
+                data-testid="chat-notebook-3col-toggle"
+                onClick={() => setNotebookThreeColOpen((v) => !v)}
+                title="Mở Sổ ghi chú 3 cột (Nguồn · Grounded Chat · Studio)"
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                  notebookThreeColOpen
+                    ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/12 text-[var(--accent-primary)]'
+                    : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <BookOpen className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">Sổ 3 cột</span>
               </button>
               <button
                 type="button"
                 data-testid="chat-aux-pane-toggle"
                 onClick={() => setAuxPaneOpen((v) => !v)}
                 title="Ngăn phụ: Xem nhanh Slide Deck, Artifact & Terminal song song khung Chat"
-                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors ${
                   auxPaneOpen
                     ? 'border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]'
                     : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <PanelRight className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">Ngăn phụ</span>
+                <PanelRight className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden xl:inline">Ngăn phụ</span>
               </button>
               {onOpenArtifacts && (
                 <button
                   type="button"
                   onClick={onOpenArtifacts}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
-                  <Box className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Kho Artifact</span>
+                  <Box className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden lg:inline">Kho Artifact</span>
                   <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
                     {artifacts.length}
                   </span>
@@ -2826,14 +3153,59 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
               )}
               <button
                 type="button"
-                onClick={() => void onCreateOrReuseSession(scopedProjectId)}
-                className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                data-testid="chat-incognito-toggle-btn"
+                aria-pressed={incognitoMode}
+                onClick={handleToggleIncognito}
+                title="Bật/tắt chế độ Phòng chat Ẩn danh (không lưu lịch sử, bộ nhớ hay tín hiệu Dot)"
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                  incognitoMode
+                    ? 'border-slate-300/60 bg-slate-800 text-slate-100'
+                    : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
               >
-                <Plus className="h-3.5 w-3.5" />
+                <span>{incognitoMode ? 'Ẩn danh · Bật' : 'Ẩn danh'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="chat-new-session-btn"
+                onClick={() => {
+                  if (incognitoMode) {
+                    wipeIncognitoState();
+                    onNotify('Đã làm mới phiên Ẩn danh và xóa sạch nội dung tạm thời.');
+                  } else {
+                    setFriendlyErrorState(null);
+                    void onCreateOrReuseSession(scopedProjectId);
+                  }
+                }}
+                className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--border-hairline)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Plus className="h-3.5 w-3.5 shrink-0" />
                 <span className="hidden sm:inline">Chat mới</span>
               </button>
             </div>
           </header>
+
+          {/* Incognito Ephemeral Session Banner */}
+          {incognitoMode && (
+            <div
+              data-testid="incognito-mode-banner"
+              className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-500/35 bg-[#151922] px-4 py-2 text-[11.5px] text-slate-200 sm:px-6"
+            >
+              <div className="flex items-center gap-2">
+                <span className="h-2 w-2 rounded-full bg-slate-300" />
+                <span className="font-mono text-[11px] font-semibold tracking-wide text-slate-100">
+                  PHIÊN TẠM THỜI · KHÔNG LƯU LỊCH SỬ &amp; BỘ NHỚ
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleToggleIncognito}
+                className="rounded-md border border-slate-500/45 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+              >
+                Thoát &amp; xóa sạch
+              </button>
+            </div>
+          )}
 
           {/* V5 Goal Loop Banner (/goal) & Side-Thread Card (/btw) & Templates Gallery Drawer */}
           {(activeGoalLoop || btwCard || templatesGalleryOpen) && (
@@ -3008,8 +3380,26 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             </div>
           )}
 
-          {/* Main Area: Centered Spacious Hero on Empty Chat, or Clean Thread on Active Chat */}
-          {isEmptyChat ? (
+          {/* Main Area: Gemini Notebook 3-Column Mode OR Centered Hero / Clean Thread */}
+          {notebookThreeColOpen ? (
+            <div className="min-h-0 flex-1 overflow-hidden">
+              <NotebookThreeColumnView
+                projectId={scopedProjectId}
+                projectName={activeProject?.name || 'RON-SHO 8-Block Architecture'}
+                sources={projectSources}
+                messages={messages}
+                artifacts={artifacts}
+                strictSourcesOnly={activeSession?.strictSourcesOnly ?? false}
+                isStreaming={isStreaming}
+                streamingContent={streamingContent}
+                onToggleStrict={(val) => void updateActiveSession({ strictSourcesOnly: val })}
+                onSendGroundedPrompt={(q) => void handleSendPrompt(q)}
+                onOpenArtifact={(artId) => setOpenArtifactId(artId)}
+                onCloseNotebookMode={() => setNotebookThreeColOpen(false)}
+                onNotify={onNotify}
+              />
+            </div>
+          ) : isEmptyChat ? (
             <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-6 sm:px-8">
               <div className="w-full max-w-2xl space-y-5">
                 <div className="text-center">
@@ -3076,9 +3466,30 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                   </div>
                 )}
 
+                <SuperModesBar
+                  activeMode={chatSuperMode}
+                  onChangeMode={setChatSuperMode}
+                  bridgeConnected={bridgeConnected}
+                  activeSessionId={activeSession?.id ?? null}
+                  onDispatchPrompt={(p) => void handleSendPrompt(p)}
+                  onOpenLiveVoice={() => setLiveOpen(true)}
+                  onOpenArtifact={(artId) => setOpenArtifactId(artId)}
+                  onNotify={(msg) => onNotify(msg)}
+                />
+
+                {friendlyErrorState && (
+                  <FriendlyErrorRetryCard
+                    errorInfo={friendlyErrorState.info}
+                    autoRetryEnabled={loadAutoFallbackConfig().enabled}
+                    onRetryNow={handleRetryFriendlyError}
+                    onSwitchFallback={handleFallbackFriendlyError}
+                    onDismiss={() => setFriendlyErrorState(null)}
+                  />
+                )}
+
                 <ChatComposer
-                  sessionId={activeSession?.id ?? null}
-                  draft={activeSession?.draft ?? ''}
+                  sessionId={incognitoMode ? 'incognito_ephemeral' : activeSession?.id ?? null}
+                  draft={incognitoMode ? incognitoDraft : activeSession?.draft ?? ''}
                   onDraftChange={handleDraftChange}
                   attachments={attachments}
                   onAttachmentsChange={setAttachments}
@@ -3126,8 +3537,22 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                     void updateActiveSession({ multiLayerGp07: !multiLayerGp07Enabled })
                   }
                   runtimeSnapshot={runtimeSnapshot}
+                  recentMemoryTerms={recentMemoryTerms}
+                  incognitoMode={incognitoMode}
                   onNotify={(msg) => onNotify(msg)}
                 />
+
+                {!incognitoMode && (
+                  <ProactiveAutomationPill
+                    bridgeConnected={bridgeConnected}
+                    artifactsCount={artifacts.length}
+                    activeWorkerCount={recentLocalTasks.filter((t) => t.status === 'running').length}
+                    staleArtifactsCount={staleArtifactsCount}
+                    onFillPrompt={(p) => void handleDraftChange(p)}
+                    onRunNow={(p) => void handleSendPrompt(p)}
+                    onScheduleRecurring={(s) => void handleScheduleFromAutomationPill(s)}
+                  />
+                )}
 
                 {/* Quiet Quick Starter Actions (Zero-Pill Clean Grid) */}
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -3323,8 +3748,12 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                             )}
                             {renderMultiLayerTraceCard(msg)}
                             {msg.error ? (
-                              <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-500">
-                                {msg.error}
+                              <div className="rounded-xl border border-rose-500/35 bg-[#251317] px-3.5 py-2.5 text-xs text-rose-100">
+                                {classifyFriendlyApiError(
+                                  msg.error,
+                                  activeSession?.model ?? settings.defaultModel,
+                                  '',
+                                ).headline}
                               </div>
                             ) : (
                               <div className="ron-markdown">
@@ -3459,9 +3888,32 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                     </div>
                   )}
 
+                  <SuperModesBar
+                    activeMode={chatSuperMode}
+                    onChangeMode={setChatSuperMode}
+                    bridgeConnected={bridgeConnected}
+                    activeSessionId={activeSession?.id ?? null}
+                    onDispatchPrompt={(p) => void handleSendPrompt(p)}
+                    onOpenLiveVoice={() => setLiveOpen(true)}
+                    onOpenArtifact={(artId) => setOpenArtifactId(artId)}
+                    onNotify={(msg) => onNotify(msg)}
+                  />
+
+                  {friendlyErrorState && (
+                    <div className="mb-2">
+                      <FriendlyErrorRetryCard
+                        errorInfo={friendlyErrorState.info}
+                        autoRetryEnabled={loadAutoFallbackConfig().enabled}
+                        onRetryNow={handleRetryFriendlyError}
+                        onSwitchFallback={handleFallbackFriendlyError}
+                        onDismiss={() => setFriendlyErrorState(null)}
+                      />
+                    </div>
+                  )}
+
                   <ChatComposer
-                    sessionId={activeSession?.id ?? null}
-                    draft={activeSession?.draft ?? ''}
+                    sessionId={incognitoMode ? 'incognito_ephemeral' : activeSession?.id ?? null}
+                    draft={incognitoMode ? incognitoDraft : activeSession?.draft ?? ''}
                     onDraftChange={handleDraftChange}
                     attachments={attachments}
                     onAttachmentsChange={setAttachments}
@@ -3509,8 +3961,22 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
                       void updateActiveSession({ multiLayerGp07: !multiLayerGp07Enabled })
                     }
                     runtimeSnapshot={runtimeSnapshot}
+                    recentMemoryTerms={recentMemoryTerms}
+                    incognitoMode={incognitoMode}
                     onNotify={(msg) => onNotify(msg)}
                   />
+
+                  {!incognitoMode && (
+                    <ProactiveAutomationPill
+                      bridgeConnected={bridgeConnected}
+                      artifactsCount={artifacts.length}
+                      activeWorkerCount={recentLocalTasks.filter((t) => t.status === 'running').length}
+                      staleArtifactsCount={staleArtifactsCount}
+                      onFillPrompt={(p) => void handleDraftChange(p)}
+                      onRunNow={(p) => void handleSendPrompt(p)}
+                      onScheduleRecurring={(s) => void handleScheduleFromAutomationPill(s)}
+                    />
+                  )}
                 </div>
               </div>
             </>
@@ -3659,6 +4125,22 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
               void db.artifacts.update(artId, { currentVersion: ver });
             }}
             onUpdateArtifact={(updated) => onSyncArtifact?.(updated)}
+            onVerifyArtifact={(artId) => {
+              void db.artifacts.update(artId, {
+                verificationState: 'VERIFIED',
+                reworkRequestedNote: undefined,
+                updatedAt: Date.now(),
+              });
+              onNotify('Đã xác minh VERIFIED bằng receipt độc lập từ Core.');
+            }}
+            onAcceptArtifact={(artId) => {
+              void db.artifacts.update(artId, {
+                acceptedByHuman: true,
+                reworkRequestedNote: undefined,
+                updatedAt: Date.now(),
+              });
+              onNotify('Con người đã Chấp nhận (ACCEPTED) Artifact này.');
+            }}
             onRequestAiEdit={(art, content) => {
               void updateActiveSession({
                 draft: `Chỉnh sửa Artifact "${art.title}" (v${art.currentVersion}):\n\n\`\`\`${art.language}\n${content.slice(0, 5000)}\n\`\`\``,
@@ -3682,6 +4164,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
             <LiveVoiceOverlay
               open={liveOpen}
               settings={settings}
+              bridgeConnected={bridgeConnected}
               systemInstruction={liveSystemInstruction}
               onCloseAndSave={handleLiveCloseAndSave}
             />
@@ -4956,6 +5439,7 @@ export const WorkspaceDomain: React.FC<WorkspaceDomainProps> = ({
           <LiveVoiceOverlay
             open={liveOpen}
             settings={settings}
+            bridgeConnected={bridgeConnected}
             systemInstruction={liveSystemInstruction}
             onCloseAndSave={handleLiveCloseAndSave}
           />

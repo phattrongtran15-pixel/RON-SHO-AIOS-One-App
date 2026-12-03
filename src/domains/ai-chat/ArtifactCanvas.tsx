@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Code2,
@@ -11,6 +12,8 @@ import {
   FileSearch,
   GitBranch,
   GitCompare,
+  KeyRound,
+  Loader2,
   Lock,
   RotateCcw,
   ShieldAlert,
@@ -27,6 +30,11 @@ import {
 import { db, logAudit } from '../../core/db';
 import { buildSandboxedArtifactHtml } from '../../core/securityPolicy';
 import { computeLineDiff } from '../../core/workspaceV3';
+import {
+  evaluateArtifactAuthorityGate,
+  issueArtifactReceipt,
+  type AuthorityGateEvaluation,
+} from '../../core/v5ConvergenceAuthority';
 import type { ArtifactItem } from '../../core/types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
@@ -87,8 +95,46 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
   }, [artifact.versions, activeVersionObj]);
 
   const content = activeVersionObj?.content ?? '';
-  const verificationState = artifact.verificationState ?? 'UNKNOWN';
   const needsReconsent = requiresPermissionReconsent(artifact);
+  const activeWorkId = artifact.authorityReceipt?.workId || artifact.sessionId || `work_${artifact.id}`;
+
+  const [authorityGate, setAuthorityGate] = useState<AuthorityGateEvaluation>({
+    state: 'UNKNOWN',
+    canVerify: false,
+    canAccept: false,
+    receiptValid: false,
+    stale: Boolean(artifact.staleNeedsRecheck),
+    reason: 'GP-02: Đang kiểm tra chữ ký receipt kiểm chứng độc lập từ Core…',
+  });
+  const [issuingReceipt, setIssuingReceipt] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void evaluateArtifactAuthorityGate({
+      workId: activeWorkId,
+      artifactId: artifact.id,
+      currentVersion: artifact.currentVersion,
+      currentContent: content,
+      receipt: artifact.authorityReceipt ?? null,
+      acceptedByHuman: Boolean(artifact.acceptedByHuman),
+      staleSourceDetected: Boolean(artifact.staleNeedsRecheck),
+    }).then((result) => {
+      if (!cancelled) setAuthorityGate(result);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeWorkId,
+    artifact.id,
+    artifact.currentVersion,
+    artifact.authorityReceipt,
+    artifact.acceptedByHuman,
+    artifact.staleNeedsRecheck,
+    content,
+  ]);
+
+  const verificationState = authorityGate.state;
 
   const lineDiff = useMemo(() => {
     if (!previousVersionObj) return null;
@@ -98,6 +144,108 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
   const persistUpdatedArtifact = async (updated: ArtifactItem) => {
     await db.artifacts.put(updated);
     await onUpdateArtifact?.(updated);
+  };
+
+  const handleRequestIndependentReceipt = async () => {
+    if (issuingReceipt) return;
+    setIssuingReceipt(true);
+    try {
+      const builderId = artifact.sourceModel || 'builder_agent_oneapp';
+      const verifierId = 'core_verifier_gp07';
+      let receipt: ArtifactItem['authorityReceipt'] = null;
+      let serverError = '';
+      try {
+        const res = await fetch('/api/v2/authority/issue-receipt', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            workId: activeWorkId,
+            artifactId: artifact.id,
+            versionId: artifact.currentVersion,
+            content,
+            builderId,
+            verifierId,
+            note: `Kiểm chứng độc lập v${artifact.currentVersion} bởi Core Verifier (GP-07)`,
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { ok?: boolean; receipt?: ArtifactItem['authorityReceipt'] };
+          if (data.ok && data.receipt) receipt = data.receipt;
+        } else {
+          serverError = `HTTP ${res.status}`;
+        }
+      } catch {
+        serverError = 'OFFLINE';
+      }
+      // GP-02 / GP-07 Hardening: NEVER forge a local VERIFIED receipt when independent server Verifier is unreachable.
+      if (!receipt) {
+        const holdReceipt = await issueArtifactReceipt({
+          receiptId: `rcpt_hold_${Date.now().toString(36)}`,
+          workId: activeWorkId,
+          artifactId: artifact.id,
+          versionId: artifact.currentVersion,
+          content,
+          builderId,
+          verifierId: builderId, // intentionally triggers GP-07 HOLD (no independent verifier available)
+          note: `GP-02 HOLD (${serverError || 'BRIDGE_OFFLINE'}): Không kết nối được Core Verifier độc lập — không tự cấp VERIFIED.`,
+        });
+        const held: ArtifactItem = {
+          ...artifact,
+          authorityReceipt: holdReceipt,
+          verificationState: 'HOLD',
+          acceptedByHuman: false,
+          updatedAt: Date.now(),
+        };
+        await persistUpdatedArtifact(held);
+        await logAudit({
+          action: 'artifact_independent_receipt_hold',
+          target: `${artifact.title} (v${artifact.currentVersion})`,
+          decision: 'denied',
+          detail: holdReceipt.note || 'Core Verifier không khả dụng — khóa ở trạng thái HOLD.',
+        });
+        return;
+      }
+      const next: ArtifactItem = {
+        ...artifact,
+        authorityReceipt: receipt,
+        verificationState: receipt.status === 'VERIFIED' ? 'VERIFIED' : 'HOLD',
+        acceptedByHuman: false,
+        staleNeedsRecheck: false,
+        updatedAt: Date.now(),
+      };
+      await persistUpdatedArtifact(next);
+      await logAudit({
+        action: 'artifact_independent_receipt',
+        target: `${artifact.title} (v${artifact.currentVersion})`,
+        decision: receipt.status === 'VERIFIED' ? 'approved' : 'denied',
+        detail: `Verifier ${receipt.verifierId} ký receipt ${receipt.receiptId} (SHA-256 ${receipt.contentSha256.slice(0, 12)})`,
+      });
+    } finally {
+      setIssuingReceipt(false);
+    }
+  };
+
+  const handleVersionSwitchSafe = async (targetVer: number) => {
+    if (targetVer === artifact.currentVersion) return;
+    const targetObj = artifact.versions.find((v) => v.version === targetVer);
+    const gateForTarget = await evaluateArtifactAuthorityGate({
+      workId: activeWorkId,
+      artifactId: artifact.id,
+      currentVersion: targetVer,
+      currentContent: targetObj?.content ?? '',
+      receipt: artifact.authorityReceipt ?? null,
+      acceptedByHuman: false,
+      staleSourceDetected: Boolean(artifact.staleNeedsRecheck),
+    });
+    const next: ArtifactItem = {
+      ...artifact,
+      currentVersion: targetVer,
+      verificationState: gateForTarget.receiptValid ? 'VERIFIED' : 'UNKNOWN',
+      acceptedByHuman: false,
+      updatedAt: Date.now(),
+    };
+    await persistUpdatedArtifact(next);
+    onSelectVersion(artifact.id, targetVer);
   };
 
   const handleGrantConsent = async () => {
@@ -134,13 +282,20 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
       return;
     }
 
-    const evolved = evolveArtifactVersion(artifact, nextContent, noteText);
+    const evolvedRaw = evolveArtifactVersion(artifact, nextContent, noteText);
+    const evolved: ArtifactItem = {
+      ...evolvedRaw,
+      verificationState: 'UNKNOWN',
+      acceptedByHuman: false,
+      authorityReceipt: undefined,
+      staleNeedsRecheck: false,
+    };
     await persistUpdatedArtifact(evolved);
     await logAudit({
       action: 'artifact_evolve_version',
       target: `${artifact.title} (v${artifact.currentVersion} → v${evolved.currentVersion})`,
       decision: 'executed',
-      detail: noteText,
+      detail: `${noteText} · Tự động đưa trạng thái về UNKNOWN (GP-07)`,
     });
     setPatchTarget('');
     setPatchReplacement('');
@@ -235,12 +390,25 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
             <span className="uppercase">{artifact.artifactCategory || artifact.kind}</span>
             <span>·</span>
-            <span>
-              {artifact.acceptedByHuman
-                ? 'Đã nghiệm thu'
+            <span
+              data-testid="artifact-authority-state-badge"
+              className={`font-mono font-medium ${
+                verificationState === 'ACCEPTED'
+                  ? 'text-emerald-400'
+                  : verificationState === 'VERIFIED'
+                    ? 'text-sky-400'
+                    : verificationState === 'HOLD'
+                      ? 'text-red-400'
+                      : 'text-amber-400'
+              }`}
+            >
+              {verificationState === 'ACCEPTED'
+                ? 'ACCEPTED (Đã nghiệm thu)'
                 : verificationState === 'VERIFIED'
-                  ? 'Đã kiểm chứng'
-                  : 'Đang phát triển'}
+                  ? 'VERIFIED (Đã kiểm chứng)'
+                  : verificationState === 'HOLD'
+                    ? 'HOLD (Chặn GP-07)'
+                    : 'UNKNOWN (Chưa có Receipt)'}
             </span>
             {artifact.versions.length > 1 && (
               <>
@@ -250,7 +418,8 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
                     <button
                       key={v.version}
                       type="button"
-                      onClick={() => onSelectVersion(artifact.id, v.version)}
+                      data-testid={`artifact-version-btn-v${v.version}`}
+                      onClick={() => void handleVersionSwitchSafe(v.version)}
                       className={`rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
                         v.version === artifact.currentVersion
                           ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
@@ -367,27 +536,85 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
         </div>
       </div>
 
-      {/* Action Strip */}
+      {/* Knowledge Freshness STALE_NEEDS_RECHECK Warning Banner */}
+      {authorityGate.stale && (
+        <div
+          data-testid="artifact-stale-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/12 px-4 py-2 text-xs text-amber-300"
+        >
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>STALE_NEEDS_RECHECK — Tài liệu nguồn đã đổi hash, căn cứ kiểm chứng cũ đã bị vô hiệu hóa.</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleRequestIndependentReceipt()}
+            className="rounded-md border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30"
+          >
+            Kiểm chứng lại v{artifact.currentVersion}
+          </button>
+        </div>
+      )}
+
+      {/* Action Strip (Case 03 Authority Gate: GP-02 & GP-07 Enforced) */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/40 px-4 py-1.5 text-[11px]">
         <div className="flex flex-wrap items-center gap-2">
-          {onVerifyArtifact && verificationState !== 'VERIFIED' && (
+          {!authorityGate.receiptValid && (
             <button
               type="button"
-              onClick={() => onVerifyArtifact(artifact.id)}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              data-testid="artifact-request-receipt-btn"
+              disabled={issuingReceipt}
+              onClick={() => void handleRequestIndependentReceipt()}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-primary)]/45 bg-[var(--accent-primary)]/10 px-2.5 py-1 font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20 disabled:opacity-50"
             >
-              <ShieldCheck className="h-3 w-3 text-[var(--accent-primary)]" />
-              <span>Đánh dấu Đã kiểm chứng</span>
+              {issuingReceipt ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <KeyRound className="h-3 w-3" />
+              )}
+              <span>Yêu cầu Verifier độc lập ký Receipt</span>
             </button>
           )}
-          {onAcceptArtifact && !artifact.acceptedByHuman && (
+          {onVerifyArtifact && verificationState !== 'VERIFIED' && verificationState !== 'ACCEPTED' && (
             <button
               type="button"
-              onClick={() => onAcceptArtifact(artifact.id)}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              data-testid="artifact-verify-btn"
+              disabled={!authorityGate.canVerify}
+              title={authorityGate.reason}
+              onClick={() => {
+                if (authorityGate.canVerify) onVerifyArtifact(artifact.id);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
             >
-              <CheckCircle2 className="h-3 w-3 text-emerald-500" />
-              <span>Nghiệm thu</span>
+              {authorityGate.canVerify ? (
+                <ShieldCheck className="h-3 w-3 text-[var(--accent-primary)]" />
+              ) : (
+                <Lock className="h-3 w-3 text-amber-400" />
+              )}
+              <span>Xác minh (VERIFIED)</span>
+            </button>
+          )}
+          {onAcceptArtifact && verificationState !== 'ACCEPTED' && (
+            <button
+              type="button"
+              data-testid="artifact-accept-btn"
+              disabled={!authorityGate.canAccept}
+              title={
+                authorityGate.canAccept
+                  ? 'Đủ điều kiện VERIFIED — con người có thể Chấp nhận (ACCEPTED)'
+                  : 'GP-07: Khóa Chấp nhận khi Artifact chưa đạt VERIFIED hợp lệ.'
+              }
+              onClick={() => {
+                if (authorityGate.canAccept) onAcceptArtifact(artifact.id);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {authorityGate.canAccept ? (
+                <CheckCircle2 className="h-3 w-3 text-emerald-500" />
+              ) : (
+                <Lock className="h-3 w-3 text-amber-400" />
+              )}
+              <span>Chấp nhận (ACCEPTED)</span>
             </button>
           )}
           {onSaveAsPage && (
@@ -674,6 +901,23 @@ export const ArtifactCanvas: React.FC<ArtifactCanvasProps> = ({
                       : `Đã cấp phép tới v${artifact.consentedVersion ?? '—'} · Hiện tại v${artifact.currentVersion}`}
                   </div>
                 </div>
+              </div>
+
+              <div
+                data-testid="artifact-authority-receipt-card"
+                className="border-t border-[var(--border-hairline)] pt-3"
+              >
+                <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                  Artifact Authority Gate (Case 03 · GP-02 &amp; GP-07)
+                </div>
+                <p className="mt-1 text-[11.5px] text-[var(--text-primary)]">{authorityGate.reason}</p>
+                {artifact.authorityReceipt && (
+                  <div className="mt-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                    <div>Receipt: {artifact.authorityReceipt.receiptId} · Work: {artifact.authorityReceipt.workId}</div>
+                    <div>Builder: {artifact.authorityReceipt.builderId} → Verifier: {artifact.authorityReceipt.verifierId}</div>
+                    <div>SHA-256 (v{artifact.authorityReceipt.versionId}): {artifact.authorityReceipt.contentSha256.slice(0, 24)}…</div>
+                  </div>
+                )}
               </div>
             </div>
           </div>

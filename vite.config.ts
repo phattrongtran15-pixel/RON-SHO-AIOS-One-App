@@ -114,13 +114,23 @@ export default defineConfig(() => {
       },
     ],
     build: {
+      chunkSizeWarningLimit: 1200,
       rollupOptions: {
         output: {
           manualChunks(id) {
+            // Keep all application source modules (including V5.2/V5.3 lazy chunks)
+            // out of manualChunks so Rollup/Rolldown resolves dynamic imports without cycles.
             if (!id.includes('node_modules')) return undefined;
-            if (id.includes('firebase')) return 'vendor-firebase';
-            if (id.includes('xlsx') || id.includes('docx') || id.includes('mammoth')) return 'vendor-office';
-            if (id.includes('mermaid')) return 'vendor-mermaid';
+            if (id.includes('/firebase/') || id.includes('/@firebase/')) return 'vendor-firebase';
+            if (id.includes('/xlsx/') || id.includes('/docx/') || id.includes('/mammoth/')) {
+              return 'vendor-office';
+            }
+            if (id.includes('/mermaid/') || id.includes('/katex/') || id.includes('/cytoscape/')) {
+              return 'vendor-mermaid';
+            }
+            if (id.includes('/motion/') || id.includes('/framer-motion/')) return 'vendor-motion';
+            if (id.includes('/dexie/')) return 'vendor-dexie';
+            if (id.includes('/lucide-react/')) return 'vendor-icons';
             return undefined;
           },
         },

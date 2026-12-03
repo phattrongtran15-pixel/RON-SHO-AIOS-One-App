@@ -208,8 +208,14 @@ export function extractArtifactsFromMarkdown(markdown: string): DetectedArtifact
 
   if (results.length === 0) {
     const headingCount = (markdown.match(/^#{1,3}\s+.+$/gm) || []).length;
-    if (markdown.length >= 900 && headingCount >= 2) {
-      const firstHeading = markdown.match(/^#{1,3}\s+(.+)$/m)?.[1]?.trim();
+    const firstHeading = markdown.match(/^#{1,3}\s+(.+)$/m)?.[1]?.trim() ?? '';
+    const lowerMd = markdown.toLowerCase();
+    const looksConversationalQa =
+      /\b(anh ron|cái em đọc được|em không đọc được|em có đọc|muốn soi lỗi|dán đoạn code\/log)\b/i.test(
+        lowerMd,
+      ) || /^1\.\s*(cái em|điều em|phần em)/i.test(firstHeading);
+    const hasMarkdownTable = /^\|.+\|\s*\n\|[\s:|-]+\|/m.test(markdown);
+    if (markdown.length >= 900 && headingCount >= 2 && (!looksConversationalQa || hasMarkdownTable)) {
       results.push({
         title: firstHeading ? firstHeading.slice(0, 64) : 'Tài liệu Markdown',
         kind: 'markdown',

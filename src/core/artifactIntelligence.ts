@@ -65,8 +65,9 @@ export function evolveArtifactVersion(
     requiredPermissions: options?.requiredPermissions ?? artifact.requiredPermissions ?? [],
     // Keep consentedVersion as-is (old version) so nextVersion requires explicit re-consent
     consentedVersion: artifact.consentedVersion ?? null,
+    authorityReceipt: null,
     acceptedByHuman: false,
-    verificationState: 'IN_PROCESS',
+    verificationState: 'UNKNOWN',
     updatedAt: now,
   };
 }

@@ -256,7 +256,7 @@ export interface CompanionProfile {
 export function createDefaultCompanionProfile(): CompanionProfile {
   return {
     name: 'RON Companion',
-    onboarded: false,
+    onboarded: true,
     messages: [
       {
         id: 'cmp_welcome_1',

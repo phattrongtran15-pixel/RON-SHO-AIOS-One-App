@@ -9,8 +9,10 @@ import {
 import { createId, db } from '../../core/db';
 import { formatViDateTime } from '../../core/logic';
 import { requiresPermissionReconsent } from '../../core/artifactIntelligence';
+import { evaluateArtifactAuthorityGate } from '../../core/v5ConvergenceAuthority';
 import type { ArtifactCategory, ArtifactItem, Project } from '../../core/types';
 import { ArtifactCanvas } from './ArtifactCanvas';
+import { FeatureExplainerButton } from '../../components/FeatureExplainerModal';
 
 interface ArtifactSpaceViewProps {
   artifacts: ArtifactItem[];
@@ -174,15 +176,47 @@ th{background:#242429;color:#a1a1aa}
   const handleVerifyArtifact = async (artifactId: string) => {
     const target = artifacts.find((a) => a.id === artifactId);
     if (!target) return;
+    const activeVer =
+      target.versions.find((v) => v.version === target.currentVersion) ??
+      target.versions[target.versions.length - 1];
+    const gate = await evaluateArtifactAuthorityGate({
+      workId: target.authorityReceipt?.workId || target.sessionId || `work_${target.id}`,
+      artifactId: target.id,
+      currentVersion: target.currentVersion,
+      currentContent: activeVer?.content ?? '',
+      receipt: target.authorityReceipt ?? null,
+      acceptedByHuman: false,
+      staleSourceDetected: Boolean(target.staleNeedsRecheck),
+    });
+    if (!gate.canVerify || !gate.receiptValid) {
+      onNotify(`GP-07 Chặn xác minh: ${gate.reason}`);
+      return;
+    }
     const next: ArtifactItem = { ...target, verificationState: 'VERIFIED', updatedAt: Date.now() };
     await db.artifacts.put(next);
     onSyncArtifact?.(next);
-    onNotify('Đã đánh dấu Artifact đã kiểm chứng.');
+    onNotify('Đã xác nhận Artifact đạt chuẩn VERIFIED kèm receipt độc lập.');
   };
 
   const handleAcceptArtifact = async (artifactId: string) => {
     const target = artifacts.find((a) => a.id === artifactId);
     if (!target) return;
+    const activeVer =
+      target.versions.find((v) => v.version === target.currentVersion) ??
+      target.versions[target.versions.length - 1];
+    const gate = await evaluateArtifactAuthorityGate({
+      workId: target.authorityReceipt?.workId || target.sessionId || `work_${target.id}`,
+      artifactId: target.id,
+      currentVersion: target.currentVersion,
+      currentContent: activeVer?.content ?? '',
+      receipt: target.authorityReceipt ?? null,
+      acceptedByHuman: false,
+      staleSourceDetected: Boolean(target.staleNeedsRecheck),
+    });
+    if (!gate.canAccept || !gate.receiptValid) {
+      onNotify(`GP-07 Chặn nghiệm thu: ${gate.reason}`);
+      return;
+    }
     const next: ArtifactItem = {
       ...target,
       acceptedByHuman: true,
@@ -191,7 +225,7 @@ th{background:#242429;color:#a1a1aa}
     };
     await db.artifacts.put(next);
     onSyncArtifact?.(next);
-    onNotify('Đã nghiệm thu Artifact.');
+    onNotify('Đã nghiệm thu Artifact (ACCEPTED · có receipt độc lập).');
   };
 
   return (
@@ -213,15 +247,18 @@ th{background:#242429;color:#a1a1aa}
           </p>
         </div>
 
-        <button
-          type="button"
-          data-testid="create-artifact-btn"
-          onClick={() => void handleCreateInteractiveArtifact()}
-          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--btn-primary-fg)] hover:opacity-92"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          <span>Tạo Artifact mới</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <FeatureExplainerButton featureId="artifact_canvas" compact />
+          <button
+            type="button"
+            data-testid="create-artifact-btn"
+            onClick={() => void handleCreateInteractiveArtifact()}
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--btn-primary-fg)] hover:opacity-92"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Tạo Artifact mới</span>
+          </button>
+        </div>
       </header>
 
       {/* Main Split Workspace */}

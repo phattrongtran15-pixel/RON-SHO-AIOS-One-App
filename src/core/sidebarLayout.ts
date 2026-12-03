@@ -66,6 +66,28 @@ export function clampSidebarWidth(width: number): number {
   return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(width)));
 }
 
+/**
+ * Prevents the desktop sidebar from crushing or overflowing main content
+ * on intermediate 768px-1200px viewports (caps width to <= 28% of viewport,
+ * while preserving the 210px minimum and 380px wide-screen ceiling).
+ */
+export function getMaxSidebarWidthForViewport(viewportWidth: number): number {
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return SIDEBAR_MAX_WIDTH;
+  if (viewportWidth < 1024) {
+    return Math.min(248, Math.max(SIDEBAR_MIN_WIDTH, Math.floor(viewportWidth * 0.28)));
+  }
+  if (viewportWidth <= 1200) {
+    return Math.min(300, Math.max(SIDEBAR_MIN_WIDTH, Math.floor(viewportWidth * 0.26)));
+  }
+  return SIDEBAR_MAX_WIDTH;
+}
+
+export function clampSidebarWidthForViewport(width: number, viewportWidth: number): number {
+  const maxAllowed = getMaxSidebarWidthForViewport(viewportWidth);
+  if (!Number.isFinite(width)) return Math.min(SIDEBAR_DEFAULT_WIDTH, maxAllowed);
+  return Math.min(maxAllowed, Math.max(SIDEBAR_MIN_WIDTH, Math.round(width)));
+}
+
 export function parseStoredSidebarWidth(raw: string | null | undefined): number {
   if (!raw) return SIDEBAR_DEFAULT_WIDTH;
   const parsed = Number(raw);

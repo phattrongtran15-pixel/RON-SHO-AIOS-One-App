@@ -30,6 +30,10 @@ import {
   detectTranscriptSecrets,
   type SecretGuardResult,
 } from '../../core/securityGovernanceV5';
+import {
+  repairVoiceTranscriptWithMemory,
+  type VoiceRepairResult,
+} from '../../core/smartOperations';
 import type {
   AiExperienceMode,
   AiRole,
@@ -89,6 +93,8 @@ interface ChatComposerProps {
   multiLayerGp07?: boolean;
   onToggleMultiLayerGp07?: () => void;
   runtimeSnapshot?: RuntimeProbeSnapshot;
+  recentMemoryTerms?: string[];
+  incognitoMode?: boolean;
   onNotify: (msg: string) => void;
 }
 
@@ -135,6 +141,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   multiLayerGp07 = false,
   onToggleMultiLayerGp07,
   runtimeSnapshot,
+  recentMemoryTerms = [],
+  incognitoMode = false,
   onNotify,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -144,6 +152,13 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const speechRecRef = useRef<{
+    stop: () => void;
+    abort?: () => void;
+  } | null>(null);
+  const voiceBaseDraftRef = useRef<string>('');
+  const voiceRawTranscriptRef = useRef<string>('');
+  const voiceTier2AppliedRef = useRef<boolean>(false);
 
   // Synchronous local draft prevents async IndexedDB/useLiveQuery feedback loops that jump cursor & break Vietnamese IME
   const [localDraft, setLocalDraft] = useState(draft);
@@ -223,6 +238,12 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const [slashIndex, setSlashIndex] = useState(0);
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [voiceRepairInfo, setVoiceRepairInfo] = useState<{
+    originalFullDraft: string;
+    repairedFullDraft: string;
+    appliedFixes: VoiceRepairResult['appliedFixes'];
+  } | null>(null);
+  const [voiceStreamStatus, setVoiceStreamStatus] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -606,17 +627,184 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     }
   };
 
+  const applyTier2ContextRepair = (rawSpoken: string, basePrefix: string) => {
+    const cleanRaw = rawSpoken.trim();
+    if (!cleanRaw) return;
+    const rawCombined = basePrefix ? `${basePrefix.trimEnd()} ${cleanRaw}` : cleanRaw;
+    const memoryTerms = incognitoMode ? [] : recentMemoryTerms;
+    const repaired = repairVoiceTranscriptWithMemory(cleanRaw, memoryTerms);
+    const finalCombined = basePrefix
+      ? `${basePrefix.trimEnd()} ${repaired.repairedText}`
+      : repaired.repairedText;
+
+    setLocalDraft(finalCombined);
+    schedulePersistDraft(finalCombined, true);
+
+    if (repaired.changed || repaired.appliedFixes.length > 0) {
+      setVoiceRepairInfo({
+        originalFullDraft: rawCombined,
+        repairedFullDraft: finalCombined,
+        appliedFixes: repaired.appliedFixes,
+      });
+    } else {
+      setVoiceRepairInfo({
+        originalFullDraft: rawCombined,
+        repairedFullDraft: finalCombined,
+        appliedFixes: [],
+      });
+    }
+  };
+
+  const handleUndoVoiceRepair = () => {
+    if (!voiceRepairInfo) return;
+    setLocalDraft(voiceRepairInfo.originalFullDraft);
+    schedulePersistDraft(voiceRepairInfo.originalFullDraft, true);
+    setVoiceRepairInfo(null);
+    onNotify('Đã hoàn tác về bản ghi âm gốc.');
+  };
+
   const toggleVoiceDictation = async () => {
     if (isTranscribing) return;
 
-    if (isRecording && mediaRecorderRef.current) {
-      mediaRecorderRef.current.stop();
+    // Stop active Tier 1 Streaming Web Speech Recognition
+    if (isRecording && speechRecRef.current) {
+      voiceTier2AppliedRef.current = true;
+      speechRecRef.current.stop();
+      speechRecRef.current = null;
       setIsRecording(false);
+      setVoiceStreamStatus(null);
+      if (voiceRawTranscriptRef.current.trim()) {
+        applyTier2ContextRepair(voiceRawTranscriptRef.current, voiceBaseDraftRef.current);
+      } else if (localDraftRef.current.trim()) {
+        applyTier2ContextRepair(localDraftRef.current, '');
+      }
       return;
     }
 
+    // Stop active MediaRecorder fallback
+    if (isRecording && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
+      setIsRecording(false);
+      setVoiceStreamStatus(null);
+      return;
+    }
+
+    // Tier 1: Streaming Web Speech API (Real-time text into composer while speaking)
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((ev: {
+          resultIndex: number;
+          results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+        }) => void) | null;
+        onerror: ((ev: { error?: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((ev: {
+          resultIndex: number;
+          results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+        }) => void) | null;
+        onerror: ((ev: { error?: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+    };
+
+    const SpeechRecCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (SpeechRecCtor) {
+      try {
+        const rec = new SpeechRecCtor();
+        rec.lang = 'vi-VN';
+        rec.continuous = true;
+        rec.interimResults = true;
+        voiceBaseDraftRef.current = localDraftRef.current;
+        voiceRawTranscriptRef.current = '';
+        voiceTier2AppliedRef.current = false;
+        setVoiceRepairInfo(null);
+
+        rec.onresult = (event) => {
+          let combinedSpoken = '';
+          let hasFinalPause = false;
+          for (let i = 0; i < event.results.length; i += 1) {
+            const item = event.results[i];
+            combinedSpoken += item[0].transcript;
+            if (item.isFinal) hasFinalPause = true;
+          }
+          voiceRawTranscriptRef.current = combinedSpoken;
+          const base = voiceBaseDraftRef.current;
+          const liveText = base
+            ? `${base.trimEnd()} ${combinedSpoken.trim()}`
+            : combinedSpoken.trim();
+          setLocalDraft(liveText);
+          if (hasFinalPause) {
+            voiceTier2AppliedRef.current = true;
+            applyTier2ContextRepair(combinedSpoken, base);
+          }
+        };
+
+        rec.onerror = (ev) => {
+          setIsRecording(false);
+          setVoiceStreamStatus(null);
+          speechRecRef.current = null;
+          if (!voiceTier2AppliedRef.current && !voiceRawTranscriptRef.current.trim() && localDraftRef.current.trim()) {
+            voiceTier2AppliedRef.current = true;
+            applyTier2ContextRepair(localDraftRef.current, '');
+            onNotify('Không truy cập được micro trực tiếp — đã chạy Tầng 2 hiệu đính ngữ cảnh RON-SHO trên nội dung đang nhập.');
+            return;
+          }
+          if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+            onNotify('Trình duyệt chưa cấp quyền micro để ghi âm trực tiếp.');
+          }
+        };
+
+        rec.onend = () => {
+          setIsRecording(false);
+          setVoiceStreamStatus(null);
+          speechRecRef.current = null;
+          if (voiceTier2AppliedRef.current) return;
+          voiceTier2AppliedRef.current = true;
+          if (voiceRawTranscriptRef.current.trim()) {
+            applyTier2ContextRepair(voiceRawTranscriptRef.current, voiceBaseDraftRef.current);
+          } else if (localDraftRef.current.trim()) {
+            applyTier2ContextRepair(localDraftRef.current, '');
+          }
+        };
+
+        speechRecRef.current = rec;
+        rec.start();
+        setIsRecording(true);
+        setVoiceStreamStatus('Đang nghe trực tiếp (Tầng 1 STT · vi-VN/en) — bấm micro để dừng & hiệu đính');
+        return;
+      } catch {
+        speechRecRef.current = null;
+        if (localDraftRef.current.trim()) {
+          applyTier2ContextRepair(localDraftRef.current, '');
+          onNotify('Đã chạy Tầng 2 hiệu đính ngữ cảnh RON-SHO trên nội dung đang nhập.');
+          return;
+        }
+      }
+    }
+
+    // Fallback: MediaRecorder + transcribeAudioFile + Tier 2 Context Repair
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      onNotify('Trình duyệt hiện tại không hỗ trợ ghi âm micro.');
+      // Allow manual Tier 2 repair on current draft if user already has text
+      if (localDraftRef.current.trim()) {
+        applyTier2ContextRepair(localDraftRef.current, '');
+        onNotify('Trình duyệt không hỗ trợ micro trực tiếp — đã chạy Tầng 2 hiệu đính ngữ cảnh trên nội dung đang nhập.');
+      } else {
+        onNotify('Trình duyệt hiện tại không hỗ trợ Web Speech / ghi âm micro.');
+      }
       return;
     }
 
@@ -631,6 +819,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         ? new MediaRecorder(stream, { mimeType: preferredMime })
         : new MediaRecorder(stream);
 
+      voiceBaseDraftRef.current = localDraftRef.current;
       audioChunksRef.current = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
@@ -662,10 +851,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           });
 
           if (result.text.trim()) {
-            const current = localDraftRef.current;
-            const nextVal = current ? `${current.trimEnd()} ${result.text.trim()}` : result.text.trim();
-            setLocalDraft(nextVal);
-            schedulePersistDraft(nextVal, true);
+            applyTier2ContextRepair(result.text.trim(), voiceBaseDraftRef.current);
           } else {
             onNotify('Không nhận diện được lời nói trong đoạn ghi âm.');
           }
@@ -679,8 +865,14 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
       mediaRecorderRef.current = recorder;
       recorder.start();
       setIsRecording(true);
+      setVoiceStreamStatus('Đang ghi âm micro — bấm lần nữa để dừng & hiệu đính ngữ cảnh');
     } catch {
-      onNotify('Không thể truy cập micro. Hãy kiểm tra quyền micro của trình duyệt.');
+      if (localDraftRef.current.trim()) {
+        applyTier2ContextRepair(localDraftRef.current, '');
+        onNotify('Không thể mở micro — đã chạy Tầng 2 hiệu đính ngữ cảnh trực tiếp trên bản nháp.');
+      } else {
+        onNotify('Không thể truy cập micro. Hãy kiểm tra quyền micro của trình duyệt.');
+      }
     }
   };
 
@@ -1222,11 +1414,79 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             aria-label="Nhập tin nhắn cho AI"
             className="max-h-[200px] min-h-[44px] w-full resize-none bg-transparent text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus-visible:outline-none"
           />
+
+          {/* 2-Tier Voice Live STT & Context-Aware Repair Status Strip */}
+          {(voiceStreamStatus || voiceRepairInfo) && (
+            <div
+              data-testid="voice-2tier-status-bar"
+              className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/85 px-2.5 py-1 text-[11px]"
+            >
+              {voiceStreamStatus ? (
+                <div className="flex items-center gap-2 text-rose-300">
+                  <span className="h-2 w-2 rounded-full bg-rose-500" />
+                  <span>{voiceStreamStatus}</span>
+                </div>
+              ) : voiceRepairInfo ? (
+                <div className="flex min-w-0 flex-wrap items-center gap-2 text-[var(--text-secondary)]">
+                  <span
+                    data-testid="voice-repaired-badge"
+                    className="font-medium text-emerald-400"
+                  >
+                    Đã hiệu đính theo ngữ cảnh
+                  </span>
+                  {voiceRepairInfo.appliedFixes.length > 0 && (
+                    <span className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                      {voiceRepairInfo.appliedFixes
+                        .slice(0, 3)
+                        .map((f) => `${f.from} → ${f.to}`)
+                        .join(' · ')}
+                    </span>
+                  )}
+                </div>
+              ) : null}
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                {voiceStreamStatus && (
+                  <button
+                    type="button"
+                    data-testid="voice-stop-stt-btn"
+                    onClick={() => void toggleVoiceDictation()}
+                    className="rounded border border-rose-500/40 bg-rose-950/60 px-2 py-0.5 font-medium text-rose-200 hover:bg-rose-900/70"
+                  >
+                    Dừng ghi âm
+                  </button>
+                )}
+                {voiceRepairInfo && !voiceStreamStatus && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="voice-repair-undo-btn"
+                      onClick={handleUndoVoiceRepair}
+                      className="rounded border border-[var(--border-hairline)] px-2 py-0.5 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      Hoàn tác bản gốc
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVoiceRepairInfo(null)}
+                      aria-label="Ẩn trạng thái hiệu đính"
+                      className="px-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    >
+                      X
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Notion AI Minimal Single-Row Bottom Toolbar: + (Attach/Voice) · Sliders (All AI Controls) | Auto v · Send */}
-        <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1">
-          <div className="flex items-center gap-0.5">
+        <div
+          data-testid="composer-bottom-toolbar"
+          className="flex min-w-0 items-center justify-between gap-1 px-2 pb-2 pt-1 sm:gap-2 sm:px-2.5"
+        >
+          <div className="flex shrink-0 items-center gap-0.5">
             {/* + Quick Attach & Voice Menu */}
             <div ref={plusMenuRef} className="relative">
               <button
@@ -1239,7 +1499,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 aria-expanded={plusOpen}
                 aria-label="Đính kèm tệp hoặc giọng nói"
                 title="Đính kèm tệp, ảnh hoặc giọng nói"
-                className={`flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[8px] transition-colors md:min-h-0 md:min-w-0 md:h-7 md:w-7 ${
+                className={`flex min-h-[36px] min-w-[36px] items-center justify-center rounded-[8px] transition-colors sm:min-h-[40px] sm:min-w-[40px] md:min-h-0 md:min-w-0 md:h-7 md:w-7 ${
                   isRecording
                     ? 'bg-red-500/15 text-red-400'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -1583,7 +1843,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           </div>
 
           {/* Right: Multi-Layer GP-07 · Plan Mode · Model Picker · Direct Live Voice · Send / Stop */}
-          <div className="flex items-center gap-1">
+          <div className="flex min-w-0 flex-1 items-center justify-end gap-0.5 sm:flex-initial sm:gap-1">
             {onToggleMultiLayerGp07 && (
               <button
                 type="button"
@@ -1591,7 +1851,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 onClick={onToggleMultiLayerGp07}
                 aria-pressed={multiLayerGp07}
                 title="Tư duy đa lớp GP-07: (1) Nhập vai phân tích → (2) Tự phản biện lỗ hổng & giả định ẩn → (3) Chốt kết luận kèm độ tin cậy"
-                className={`inline-flex min-h-[38px] items-center gap-1 rounded-[8px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:h-8 md:min-h-0 ${
+                className={`inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:min-h-[38px] sm:px-2 md:h-8 md:min-h-0 ${
                   multiLayerGp07
                     ? 'bg-amber-500/15 text-amber-400'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -1609,7 +1869,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 onClick={onTogglePlanMode}
                 aria-pressed={planModeEnabled}
                 title="Chế độ Lập kế hoạch trước khi thực thi (Plan–Execute–Rewind)"
-                className={`inline-flex min-h-[38px] items-center gap-1 rounded-[8px] px-2 text-xs font-medium transition-colors whitespace-nowrap md:h-8 md:min-h-0 ${
+                className={`inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-[8px] px-1.5 text-xs font-medium transition-colors whitespace-nowrap sm:min-h-[38px] sm:px-2 md:h-8 md:min-h-0 ${
                   planModeEnabled
                     ? 'bg-[var(--accent-forest-soft)] text-[var(--accent-primary)]'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
@@ -1620,15 +1880,15 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               </button>
             )}
 
-            <div ref={modelMenuRef} className="relative">
+            <div ref={modelMenuRef} className="relative min-w-0 shrink">
               <button
                 type="button"
                 onClick={() => setModelOpen((v) => !v)}
                 aria-expanded={modelOpen}
                 aria-label="Chọn mô hình AI"
-                className="inline-flex min-h-[40px] items-center gap-1 rounded-[8px] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap md:min-h-0 md:h-8 md:px-2"
+                className="inline-flex min-h-[36px] max-w-full items-center gap-0.5 rounded-[8px] px-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap sm:min-h-[38px] sm:gap-1 sm:px-2 sm:text-xs md:min-h-0 md:h-8 md:px-2"
               >
-                <span className="max-w-[120px] truncate">{currentModelLabel}</span>
+                <span className="max-w-[78px] truncate sm:max-w-[126px]">{currentModelLabel}</span>
                 <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" strokeWidth={1.75} />
               </button>
 
@@ -1672,6 +1932,33 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               )}
             </div>
 
+            {/* 2-Tier Voice Input (Streaming STT + Context-Aware Repair) */}
+            <button
+              type="button"
+              data-testid="composer-voice-stt-btn"
+              onClick={() => void toggleVoiceDictation()}
+              aria-pressed={isRecording}
+              title={
+                isRecording
+                  ? 'Dừng ghi âm giọng nói & chạy hiệu đính ngữ cảnh'
+                  : 'Ghi âm 2 tầng: Chuyển lời nói trực tiếp + Hiệu đính thuật ngữ RON-SHO'
+              }
+              aria-label={isRecording ? 'Dừng ghi âm giọng nói' : 'Ghi âm giọng nói 2 tầng'}
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors sm:h-9 sm:w-9 md:h-8 md:w-8 ${
+                isRecording
+                  ? 'border-rose-500/60 bg-rose-950/70 text-rose-300'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {isTranscribing ? (
+                <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.85} />
+              ) : isRecording ? (
+                <MicOff className="h-4 w-4" strokeWidth={1.85} />
+              ) : (
+                <Mic className="h-4 w-4" strokeWidth={1.85} />
+              )}
+            </button>
+
             {/* Direct Live Voice / Đàm thoại button right inside Input Box */}
             <button
               type="button"
@@ -1679,13 +1966,13 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               onClick={onOpenLive}
               title="Đàm thoại trực tiếp (Live Voice)"
               aria-label="Đàm thoại trực tiếp (Live Voice)"
-              className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-8 md:w-8 md:min-h-0 md:min-w-0"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] sm:h-9 sm:w-9 md:h-8 md:w-8"
             >
               <AudioLines className="h-4 w-4" strokeWidth={1.85} />
             </button>
 
             {isStreaming ? (
-              <div className="ml-0.5 flex items-center gap-1">
+              <div className="ml-0.5 flex shrink-0 items-center gap-1">
                 {onQueueMessage && localDraft.trim().length > 0 && (
                   <button
                     type="button"
@@ -1693,7 +1980,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                     onClick={triggerSend}
                     title={`Đưa vào hàng đợi tin nhắn đang chờ (Enter)${queuedCount > 0 ? ` · Đang chờ: ${queuedCount}` : ''}`}
                     aria-label="Đưa vào hàng đợi tin nhắn đang chờ"
-                    className="flex min-h-[40px] items-center gap-1 rounded-full border border-[var(--accent-primary)]/45 bg-[var(--accent-primary)]/15 px-2.5 text-[11.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/25 md:h-8 md:min-h-0"
+                    className="flex h-9 items-center gap-1 rounded-full border border-[var(--accent-primary)]/45 bg-[var(--accent-primary)]/15 px-2 text-[11.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/25 md:h-8"
                   >
                     <Clock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
                     <span className="hidden sm:inline">Chờ gửi</span>
@@ -1704,7 +1991,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                   data-testid="composer-stop-btn"
                   onClick={onStop}
                   aria-label="Dừng phản hồi"
-                  className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 md:min-h-0 md:min-w-0 md:h-8 md:w-8"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 md:h-8 md:w-8"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" strokeWidth={1.75} />
                 </button>
@@ -1716,7 +2003,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 onClick={triggerSend}
                 disabled={!canSend}
                 aria-label="Gửi tin nhắn"
-                className="ml-0.5 flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-30 md:min-h-0 md:min-w-0 md:h-8 md:w-8"
+                className="ml-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-30 md:h-8 md:w-8"
               >
                 <ArrowUp className="h-4 w-4" strokeWidth={2} />
               </button>

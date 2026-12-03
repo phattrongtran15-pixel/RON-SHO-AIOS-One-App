@@ -5,10 +5,12 @@ import {
   ArrowLeft,
   Check,
   CheckCircle2,
+  Compass,
   Copy,
   FileSpreadsheet,
   GitBranch,
   Loader2,
+  Radio,
   RefreshCw,
   Server,
   ShieldCheck,
@@ -30,6 +32,8 @@ import type {
   TriggerItem,
 } from '../../core/types';
 import { ShipCheckpointsPanel } from '../../components/ShipCheckpointsPanel';
+import { LivingSpecsTree } from '../../components/LivingSpecsTree';
+import { FeatureExplainerButton } from '../../components/FeatureExplainerModal';
 
 const ProductCatalogUatPanel = lazy(() =>
   import('../../components/ProductCatalogUatPanel').then((m) => ({
@@ -61,15 +65,29 @@ const GenAutomationLedgerPanel = lazy(() =>
   })),
 );
 
+const CapabilityAtlasPanel = lazy(() =>
+  import('./CapabilityAtlasPanel').then((m) => ({
+    default: m.CapabilityAtlasPanel,
+  })),
+);
+
+const SensoryHubPanel = lazy(() =>
+  import('./SensoryHubPanel').then((m) => ({
+    default: m.SensoryHubPanel,
+  })),
+);
+
 export type { SystemControlTab };
 
 interface SystemControlDomainProps {
   settings: AppSettings;
   bridgeConnected: boolean | null;
+  activeWorkerCount?: number;
   serverGeminiConfigured?: boolean;
   authSignedIn?: boolean;
   authDisplayName?: string | null;
   initialTab?: SystemControlTab;
+  onActiveTabChange?: (tab: SystemControlTab) => void;
   onSyncAutomation?: (kind: 'pipeline' | 'trigger', item: Pipeline | TriggerItem) => void;
   onDeleteAutomation?: (itemId: string) => void;
   onOpenSettings: () => void;
@@ -80,10 +98,12 @@ interface SystemControlDomainProps {
 export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
   settings,
   bridgeConnected,
+  activeWorkerCount = 0,
   serverGeminiConfigured = false,
   authSignedIn = false,
   authDisplayName,
-  initialTab = 'dashboard',
+  initialTab = 'specs_tree',
+  onActiveTabChange,
   onSyncAutomation,
   onDeleteAutomation,
   onOpenSettings,
@@ -91,6 +111,10 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
   onNotify,
 }) => {
   const [activeTab, setActiveTab] = useState<SystemControlTab>(initialTab);
+  const handleSelectTab = (tab: SystemControlTab) => {
+    setActiveTab(tab);
+    onActiveTabChange?.(tab);
+  };
   const [manifest, setManifest] = useState<AppArchitectureManifest>(() =>
     buildAppArchitectureManifest({
       serverGeminiConfigured,
@@ -113,6 +137,8 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
       sessions,
       projects,
       artifacts,
+      verifiedArtifacts,
+      skillsCount,
       pipelines,
       pipelineRuns,
       triggers,
@@ -125,6 +151,8 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
       db.sessions.count(),
       db.projects.count(),
       db.artifacts.count(),
+      db.artifacts.filter((a) => a.verificationState === 'VERIFIED' || a.acceptedByHuman === true).count(),
+      db.skill_tree_nodes.count(),
       db.pipelines.toArray(),
       db.pipeline_runs.orderBy('createdAt').reverse().limit(25).toArray(),
       db.triggers.toArray(),
@@ -138,6 +166,8 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
       sessions,
       projects,
       artifacts,
+      verifiedArtifacts,
+      skillsCount,
       pipelines,
       pipelineRuns,
       triggers,
@@ -217,16 +247,32 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
     }
   };
 
-  const tabs: Array<{ id: SystemControlTab; label: string; icon: React.ReactNode }> = [
-    { id: 'dashboard', label: 'Báo cáo Vận hành', icon: <Activity className="h-3.5 w-3.5" /> },
+  const tabs: Array<{ id: SystemControlTab; label: string; icon: React.ReactNode; matches?: SystemControlTab[] }> = [
+    { id: 'specs_tree', label: 'Specs Tree (Cây Phả Hệ)', icon: <GitBranch className="h-3.5 w-3.5" /> },
+    { id: 'capability_atlas', label: 'Bản đồ Năng lực & Tiến hóa', icon: <Compass className="h-3.5 w-3.5" /> },
+    { id: 'sensory_hub', label: 'Sensor Hub 24/7', icon: <Radio className="h-3.5 w-3.5" /> },
     { id: 'gen_ledger', label: 'Sổ tay Gen & Tự học', icon: <Sparkles className="h-3.5 w-3.5" /> },
-    { id: 'governance', label: 'An toàn & MCP V5', icon: <ShieldCheck className="h-3.5 w-3.5" /> },
-    { id: 'checkpoints', label: '30 Checkpoints Ship', icon: <CheckCircle2 className="h-3.5 w-3.5" /> },
-    { id: 'uat', label: '38 Tính năng & UAT', icon: <FileSpreadsheet className="h-3.5 w-3.5" /> },
-    { id: 'automation', label: 'Tự động hóa', icon: <Workflow className="h-3.5 w-3.5" /> },
-    { id: 'customize', label: 'Tùy chỉnh AI', icon: <Sliders className="h-3.5 w-3.5" /> },
-    { id: 'manifest', label: 'Bản đồ Kiến trúc App', icon: <GitBranch className="h-3.5 w-3.5" /> },
+    { id: 'governance', label: 'An toàn & MCP', icon: <ShieldCheck className="h-3.5 w-3.5" /> },
+    {
+      id: 'checkpoints',
+      label: 'Checkpoints & UAT',
+      icon: <CheckCircle2 className="h-3.5 w-3.5" />,
+      matches: ['checkpoints', 'uat', 'dashboard', 'manifest'],
+    },
+    {
+      id: 'customize',
+      label: 'Tùy chỉnh AI',
+      icon: <Sliders className="h-3.5 w-3.5" />,
+      matches: ['customize', 'automation'],
+    },
   ];
+
+  const isCheckpointsGroup =
+    activeTab === 'checkpoints' ||
+    activeTab === 'uat' ||
+    activeTab === 'dashboard' ||
+    activeTab === 'manifest';
+  const isCustomizeGroup = activeTab === 'customize' || activeTab === 'automation';
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -238,24 +284,25 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
         <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <h1 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">
-              System Control — Quản trị &amp; Báo cáo Hệ thống
+              System Control — Trung tâm Quản trị &amp; Cây Phả Hệ Sống
             </h1>
             <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-              Trung tâm vận hành tách biệt hoàn toàn khỏi Cài đặt cá nhân: Dashboard, Ship Checkpoints, UAT, Tự động hóa, Roles &amp; Self-Aware Manifest.
+              Hợp nhất 7 phân khu quản trị lõi: Specs Tree live, Bản đồ Năng lực, Sensor Hub 24/7, Sổ tay Gen, An toàn MCP, Checkpoints &amp; Tùy chỉnh AI.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <FeatureExplainerButton featureId="capability_atlas" compact />
             <button
               type="button"
               onClick={onOpenSettings}
-              className="min-h-[38px] rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+              className="min-h-[36px] rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
             >
               Cài đặt kết nối
             </button>
             <button
               type="button"
               onClick={onReturnToWorkspace}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
             >
               <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>Về AI Chat</span>
@@ -263,38 +310,113 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
           </div>
         </div>
 
-        {/* 6 System Control Sub-tabs */}
+        {/* 7 Clean Consolidated Horizontal Tabs */}
         <div className="mx-auto mt-3 w-full max-w-6xl overflow-x-auto">
           <div
             role="tablist"
             aria-label="Phân mục System Control"
             className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1"
           >
-            {tabs.map((item) => (
+            {tabs.map((item) => {
+              const isSelected = item.matches
+                ? item.matches.includes(activeTab)
+                : activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  data-testid={`system-tab-${item.id}`}
+                  aria-selected={isSelected}
+                  onClick={() => handleSelectTab(item.id)}
+                  className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    isSelected
+                      ? 'bg-[var(--bg-canvas)] text-[var(--text-primary)] shadow-xs'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Clean sub-selector inside Checkpoints & UAT or Tùy chỉnh AI */}
+        {isCheckpointsGroup && (
+          <div className="mx-auto mt-2 flex w-full max-w-6xl flex-wrap items-center gap-1.5 text-xs">
+            {(
+              [
+                { id: 'checkpoints', label: '30 Checkpoints Ship', icon: <CheckCircle2 className="h-3 w-3" /> },
+                { id: 'uat', label: '38 Tính năng & UAT', icon: <FileSpreadsheet className="h-3 w-3" /> },
+                { id: 'dashboard', label: 'Báo cáo Vận hành', icon: <Activity className="h-3 w-3" /> },
+                { id: 'manifest', label: 'Self-Aware Manifest', icon: <GitBranch className="h-3 w-3" /> },
+              ] as const
+            ).map((sub) => (
               <button
-                key={item.id}
+                key={sub.id}
                 type="button"
-                role="tab"
-                data-testid={`system-tab-${item.id}`}
-                aria-selected={activeTab === item.id}
-                onClick={() => setActiveTab(item.id)}
-                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                  activeTab === item.id
-                    ? 'bg-[var(--bg-canvas)] text-[var(--text-primary)] shadow-xs'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                data-testid={`system-subtab-${sub.id}`}
+                onClick={() => handleSelectTab(sub.id)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  activeTab === sub.id
+                    ? 'border-[var(--accent-primary)]/60 bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                    : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
                 }`}
               >
-                {item.icon}
-                <span>{item.label}</span>
+                {sub.icon}
+                <span>{sub.label}</span>
               </button>
             ))}
           </div>
-        </div>
+        )}
+
+        {isCustomizeGroup && (
+          <div className="mx-auto mt-2 flex w-full max-w-6xl flex-wrap items-center gap-1.5 text-xs">
+            {(
+              [
+                { id: 'customize', label: 'Roles, Context & Slash Commands', icon: <Sliders className="h-3 w-3" /> },
+                { id: 'automation', label: 'Tự động hóa (Pipelines & Triggers)', icon: <Workflow className="h-3 w-3" /> },
+              ] as const
+            ).map((sub) => (
+              <button
+                key={sub.id}
+                type="button"
+                data-testid={`system-subtab-${sub.id}`}
+                onClick={() => handleSelectTab(sub.id)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  activeTab === sub.id
+                    ? 'border-[var(--accent-primary)]/60 bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                    : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                }`}
+              >
+                {sub.icon}
+                <span>{sub.label}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Independent Scrollable Body */}
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 pb-20 sm:px-8 md:pb-8">
         <div className="mx-auto w-full max-w-6xl space-y-6">
+          {/* TAB 0 (DEFAULT): LIVING SPECS TREE */}
+          {activeTab === 'specs_tree' && (
+            <LivingSpecsTree
+              bridgeConfigured={Boolean(settings.bridgeBaseUrl.trim())}
+              bridgeConnected={bridgeConnected}
+              bridgeBaseUrl={settings.bridgeBaseUrl}
+              bridgeToken={settings.bridgeToken}
+              activeWorkerCount={activeWorkerCount}
+              artifactsCount={liveMetrics?.artifacts ?? 0}
+              verifiedArtifactsCount={liveMetrics?.verifiedArtifacts ?? 0}
+              skillsCount={liveMetrics?.skillsCount ?? 12}
+              onNotify={(m) => onNotify?.(m)}
+            />
+          )}
+
           {/* TAB 1: EXECUTIVE DASHBOARD */}
           {activeTab === 'dashboard' && (
             <div data-testid="system-dashboard-panel" className="space-y-6">
@@ -402,6 +524,41 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
                 </div>
               </div>
             </div>
+          )}
+
+          {/* TAB 1A-0: LIVE CAPABILITY ATLAS & AUTO EVOLUTION LEDGER */}
+          {activeTab === 'capability_atlas' && (
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center gap-2 py-16 text-xs text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Đang tải Bản đồ Năng lực &amp; Sổ tiến hóa…</span>
+                </div>
+              }
+            >
+              <CapabilityAtlasPanel
+                manifest={manifest}
+                bridgeBaseUrl={settings.bridgeBaseUrl}
+                bridgeToken={settings.bridgeToken}
+                bridgeConnected={bridgeConnected}
+                onOpenSettings={onOpenSettings}
+                onNotify={(m) => onNotify?.(m)}
+              />
+            </Suspense>
+          )}
+
+          {/* TAB 1A-1: SENSORY HUB 24/7 (AUDIO VAD + VISUAL + KILL SWITCH) */}
+          {activeTab === 'sensory_hub' && (
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center gap-2 py-16 text-xs text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Đang tải Sensor Hub 24/7…</span>
+                </div>
+              }
+            >
+              <SensoryHubPanel onNotify={(m) => onNotify?.(m)} />
+            </Suspense>
           )}
 
           {/* TAB 1A: GEN AUTOMATION LEDGER & GDPL */}
@@ -517,21 +674,39 @@ export const SystemControlDomain: React.FC<SystemControlDomainProps> = ({
             <div data-testid="system-manifest-panel" className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-4">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Server className="h-4 w-4 text-[var(--accent-primary)]" />
                     <h2 className="text-sm font-semibold text-[var(--text-primary)]">
                       Self-Aware App Manifest ({manifest.version})
                     </h2>
+                    <span
+                      data-testid="manifest-origin-badge"
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                        bridgeConnected === true
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : 'bg-amber-500/15 text-amber-400'
+                      }`}
+                    >
+                      {bridgeConnected === true ? 'LIVE_BRIDGE' : 'BRIDGE_OFFLINE · STATIC_DECLARATION'}
+                    </span>
                   </div>
                   <p className="mt-1 text-xs text-[var(--text-secondary)]">
                     Nguồn dữ liệu:{' '}
                     <strong>
                       {manifestSource === 'server'
                         ? 'Live Express Introspection (GET /api/system/manifest)'
-                        : 'Client Architecture Registry'}
+                        : 'STATIC_DECLARATION (Client Architecture Registry)'}
                     </strong>{' '}
-                    · AI Co-Pilot có thể gọi công cụ <code className="font-mono">inspect_app_architecture</code> để đọc trực tiếp bản đồ này.
+                    · Đồng bộ: <span className="font-mono">{formatViDateTime(Date.now())}</span> · AI Co-Pilot có thể gọi <code className="font-mono">inspect_app_architecture</code>.
                   </p>
+                  {bridgeConnected !== true && (
+                    <div
+                      data-testid="manifest-bridge-offline-warning"
+                      className="mt-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300"
+                    >
+                      Cảnh báo GP-02: Bridge PC đang <strong>BRIDGE_OFFLINE</strong> (bridgeConfigured: {String(Boolean(settings.bridgeBaseUrl.trim()))}) — Manifest đang dùng khai báo tĩnh, chưa đồng bộ từ Bridge 8001.
+                    </div>
+                  )}
                 </div>
                 <div className="flex items-center gap-2">
                   <button

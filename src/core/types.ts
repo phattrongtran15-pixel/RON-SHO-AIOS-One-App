@@ -7,6 +7,9 @@ export type WorkspaceRole = 'owner' | 'manager' | 'member';
 export type ChatWorkspaceView =
   | 'chat'
   | 'companion'
+  | 'notes'
+  | 'explorer'
+  | 'orca_fleet'
   | 'mobile_more'
   | 'document'
   | 'bot_rooms'
@@ -21,6 +24,7 @@ export type ChatWorkspaceView =
   | 'skills';
 
 export type SystemControlTab =
+  | 'specs_tree'
   | 'dashboard'
   | 'checkpoints'
   | 'uat'
@@ -28,6 +32,8 @@ export type SystemControlTab =
   | 'customize'
   | 'governance'
   | 'gen_ledger'
+  | 'capability_atlas'
+  | 'sensory_hub'
   | 'manifest';
 
 export type AiExperienceMode =
@@ -295,6 +301,21 @@ export interface ArtifactItem {
   acceptedByHuman?: boolean;
   reworkRequestedNote?: string;
   workId?: string;
+  authorityReceipt?: {
+    receiptId: string;
+    workId: string;
+    artifactId: string;
+    versionId: number;
+    contentSha256: string;
+    builderId: string;
+    verifierId: string;
+    issuedAt: number;
+    signatureHex: string;
+    status: 'VERIFIED' | 'HOLD' | 'REJECTED';
+    note?: string;
+  } | null;
+  sourceHashes?: Record<string, string>;
+  staleNeedsRecheck?: boolean;
   sourceModel?: string;
   createdAt?: number;
   updatedAt: number;

@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   clampSidebarWidth,
+  clampSidebarWidthForViewport,
   DEFAULT_SIDEBAR_SECTION_ORDER,
   DEFAULT_SIDEBAR_TOOL_ORDER,
+  getMaxSidebarWidthForViewport,
   isDefaultSidebarLayout,
   moveItemInList,
   moveSidebarSectionByOffset,
@@ -113,4 +115,16 @@ test('isDefaultSidebarLayout detects customized width or section order', () => {
     ),
     false,
   );
+});
+
+test('clampSidebarWidthForViewport protects 1024px-1200px intermediate screens from sidebar overflow', () => {
+  assert.equal(getMaxSidebarWidthForViewport(1024), 266);
+  assert.equal(getMaxSidebarWidthForViewport(1200), 300);
+  assert.equal(getMaxSidebarWidthForViewport(1440), SIDEBAR_MAX_WIDTH);
+
+  // Stored 380px wide-screen width is safely clamped down on 1024px and 1200px screens
+  assert.equal(clampSidebarWidthForViewport(380, 1024), 266);
+  assert.equal(clampSidebarWidthForViewport(380, 1200), 300);
+  assert.equal(clampSidebarWidthForViewport(380, 1440), 380);
+  assert.equal(clampSidebarWidthForViewport(140, 1024), SIDEBAR_MIN_WIDTH);
 });
